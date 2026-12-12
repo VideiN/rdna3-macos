@@ -9,6 +9,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+#include "amd/reg_base.hpp"
+
 class RDNA3Graphics : public IOService {
 	OSDeclareDefaultStructors(RDNA3Graphics)
 
@@ -42,5 +44,17 @@ private:
 	// amdgpu_device_mm_access(read) equivalent. pos/bytes must be 4-byte aligned.
 	bool readVramIndirect(uint64_t pos, uint32_t *buf, uint32_t bytes);
 
+	// Phase 1.1 (read-only). Access path of the last rreg32Any(): direct BAR5 or indirect (RSMU index/data).
+	enum class Path { Direct, Indirect, Failed };
+	// amdgpu_device_indirect_rreg(): RSMU_INDEX <- addr, read back RSMU_INDEX, value <- RSMU_DATA (under the lock).
+	bool rreg32Smn(uint32_t smnByteAddr, uint32_t *out);
+	// amdgpu_device_rreg(): direct if (dw * 4) < BAR5 size, else pcie_rd32(dw * 4) via rreg32Smn.
+	uint32_t rreg32Any(uint32_t dw, Path *path);
+
 	void runDiscovery();
+	void runHwProbe();
+
+	rdna3::IpRegTable *regs_ = nullptr;   // IOMalloc'd; valid when regsOk_
+	bool regsOk_ = false;
+	uint32_t rsmuIndexDw_ = 0, rsmuDataDw_ = 0;
 };

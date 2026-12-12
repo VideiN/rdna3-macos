@@ -12,7 +12,8 @@ Golden format (Linux amdgpu sysfs ip_discovery dump, one block per attribute):
   <value lines>          (base_addr: one 0x%08X per line; may be empty)
 
 Compared per (die, hw_id, instance): major, minor, revision, num_base_addresses, every base address,
-harvest. Instances present on only one side are mismatches. Exit 0 only when MISMATCH == 0.
+harvest. Instances present on only one side are mismatches. Exit 0 only when MISMATCH == 0 and both sides
+parsed at least one instance (an empty or swapped input is a FAIL, never a vacuous match).
 Note on harvest: sysfs harvest is derived by amdgpu from driver masks (amdgpu_discovery_get_harvest_info),
 the kext reports the blob's harvest nibble; both are compared and any difference is counted.
 """
@@ -79,6 +80,14 @@ def main():
         return 2
     golden = load_golden(sys.argv[2] if len(sys.argv) > 2 else DEFAULT_GOLDEN)
     kext, dups = load_kext(sys.argv[1])
+    if not golden or not kext:
+        # An empty side would compare nothing and "match" vacuously (Report 009 review): refuse.
+        print(f"golden instances : {len(golden)}")
+        print(f"kext instances   : {len(kext)}")
+        print("FAIL: no IP instances parsed from the " + ("golden dump" if not golden else "kext log") +
+              " (empty file or arguments swapped?)")
+        print("RESULT: FAIL")
+        return 1
     mismatches = []
     for key in sorted(set(golden) | set(kext)):
         g, k = golden.get(key), kext.get(key)

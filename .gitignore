@@ -4,6 +4,7 @@ vm/*.img
 vm/*.img.bak
 vm/*.fd
 vm/*.fd.bak
+vm/*.bak
 vm/*.log
 vm/qemu.pid
 vm/monitor.sock

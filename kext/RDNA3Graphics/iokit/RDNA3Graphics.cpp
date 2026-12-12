@@ -19,6 +19,7 @@
 OSDefineMetaClassAndStructors(RDNA3Graphics, IOService)
 
 using namespace rdna3;
+using rdna3::IpRegTable;
 
 namespace {
 // RX 7900 XTX: RCC_CONFIG_MEMSIZE reports 24560 MiB (24 GiB minus 16 MiB), identical to Linux amdgpu
@@ -84,10 +85,12 @@ bool RDNA3Graphics::start(IOService *provider)
 	putNumber(this, "RDNA3Bar5Phys", bar5_.phys, 64);
 	putNumber(this, "RDNA3Bar5Size", bar5_.size, 64);
 
-	if (mmio_ && mmioIdxLock_)
+	if (mmio_ && mmioIdxLock_) {
 		runDiscovery();
-	else
+		runHwProbe();
+	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
+	}
 
 	registerService();
 	LOG("start done");
@@ -108,6 +111,11 @@ void RDNA3Graphics::stop(IOService *provider)
 void RDNA3Graphics::free()
 {
 	unmapBars();
+	if (regs_) {
+		IOFree(regs_, sizeof(*regs_));
+		regs_ = nullptr;
+		regsOk_ = false;
+	}
 	if (mmioIdxLock_) {
 		IOLockFree(mmioIdxLock_);
 		mmioIdxLock_ = nullptr;
@@ -271,9 +279,13 @@ void RDNA3Graphics::runDiscovery()
 		// One IOLog per IP; base list built into a fixed buffer (16 x "0x%08X," = 176 bytes max).
 		char bases[discovery::kMaxBases * 11 + 1];
 		size_t at = 0;
-		for (uint8_t k = 0; k < e.basesStored; k++)
-			at += (size_t)snprintf(bases + at, sizeof(bases) - at, "%s0x%08X", k ? "," : "", e.base[k]);
-		bases[at < sizeof(bases) ? at : sizeof(bases) - 1] = 0;
+		bases[0] = 0;
+		for (uint8_t k = 0; k < e.basesStored && at < sizeof(bases) - 1; k++) {
+			const int w = snprintf(bases + at, sizeof(bases) - at, "%s0x%08X", k ? "," : "", e.base[k]);
+			if (w <= 0) break;
+			at += (size_t)w;
+			if (at >= sizeof(bases)) at = sizeof(bases) - 1;  // truncated: snprintf already NUL-terminated
+		}
 		LOG("IP die=%u hw_id=%u inst=%u ver=%u.%u.%u harvest=0x%X nbase=%u base=%s", e.die, e.hwId, e.instance,
 		    e.major, e.minor, e.revision, e.harvest, e.numBases, bases);
 
@@ -310,6 +322,15 @@ void RDNA3Graphics::runDiscovery()
 	ok = true;
 	LOG("IP discovery done: count=%u", count);
 
+	if (!regs_) regs_ = static_cast<IpRegTable *>(IOMalloc(sizeof(IpRegTable)));
+	if (regs_) {
+		const uint32_t keys = regs_->build(*res);
+		regsOk_ = keys > 0;
+		LOG("IpRegTable: %u (hw_id, instance) keys, %u replaced duplicates", keys, regs_->replaced());
+	} else {
+		LOG("IpRegTable: allocation failed");
+	}
+
 out:
 	setProperty("RDNA3DiscoveryOk", ok);
 	putNumber(this, "RDNA3DiscoverySig", sig, 32);
@@ -320,4 +341,160 @@ out:
 	}
 	if (res) IOFree(res, sizeof(discovery::Result));
 	if (bin) IOFree(bin, len);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 1.1: indirect register access + read-only hardware probe
+// ---------------------------------------------------------------------------------------------------------------
+
+bool RDNA3Graphics::rreg32Smn(uint32_t smnByteAddr, uint32_t *out)
+{
+	if (!out || !rsmuIndexDw_ || !regInRange(rsmuIndexDw_) || !regInRange(rsmuDataDw_))
+		return false;
+	IOLockLock(mmioIdxLock_);
+	wreg32(rsmuIndexDw_, smnByteAddr);  // index register only (the sole write besides MM_INDEX/_HI)
+	(void)rreg32(rsmuIndexDw_);         // posting read, as amdgpu_device_indirect_rreg()
+	*out = rreg32(rsmuDataDw_);
+	IOLockUnlock(mmioIdxLock_);
+	return true;
+}
+
+uint32_t RDNA3Graphics::rreg32Any(uint32_t dw, Path *path)
+{
+	if (regInRange(dw)) {
+		if (path) *path = Path::Direct;
+		return rreg32(dw);
+	}
+	uint32_t v = 0xFFFFFFFFu;
+	if (dw <= 0x3FFFFFFFu && rreg32Smn(dw * 4u, &v)) {
+		if (path) *path = Path::Indirect;
+		return v;
+	}
+	if (path) *path = Path::Failed;
+	return 0xFFFFFFFFu;
+}
+
+namespace {
+const char *pathName(int p) { return p == 0 ? "direct" : p == 1 ? "indirect" : "failed"; }
+
+void dictNum(OSDictionary *d, const char *k, uint64_t v, unsigned bits = 32)
+{
+	OSNumber *n = OSNumber::withNumber(v, bits);
+	if (n) {
+		d->setObject(k, n);
+		n->release();
+	}
+}
+
+void dictStr(OSDictionary *d, const char *k, const char *v)
+{
+	OSString *s = OSString::withCString(v);
+	if (s) {
+		d->setObject(k, s);
+		s->release();
+	}
+}
+}  // namespace
+
+void RDNA3Graphics::runHwProbe()
+{
+	if (!regsOk_ || !regs_) {
+		LOG("hwprobe: no IpRegTable (discovery failed); skipping");
+		return;
+	}
+	const IpRegTable &t = *regs_;
+	OSDictionary *probe = OSDictionary::withCapacity(48);
+	OSDictionary *self = OSDictionary::withCapacity(8);
+	if (!probe || !self) {
+		if (probe) probe->release();
+		if (self) self->release();
+		return;
+	}
+	uint32_t selfFail = 0;
+	auto check = [&](const char *key, bool ok, uint32_t got, uint32_t exp) {
+		OSDictionary *c = OSDictionary::withCapacity(3);
+		if (c) {
+			c->setObject("ok", ok ? kOSBooleanTrue : kOSBooleanFalse);
+			dictNum(c, "got", got);
+			dictNum(c, "expected", exp);
+			self->setObject(key, c);
+			c->release();
+		}
+		if (!ok) selfFail++;
+		LOG("hwprobe self-check %s: got 0x%x expected 0x%x %s", key, got, exp, ok ? "PASS" : "FAIL");
+	};
+
+	// 1. dynamic offsets vs. the hardcoded pre-discovery constants
+	uint32_t dw = 0;
+	bool okr = t.regOffset(hwid::kNbif, 0, 2, 0x00c3, &dw);
+	check("NBIF_RCC_CONFIG_MEMSIZE_eq_0xDE3", okr && dw == regs::kRccConfigMemsize, okr ? dw : 0xFFFFFFFFu, regs::kRccConfigMemsize);
+	okr = t.regOffset(hwid::kMp0, 0, 0, 0x0061, &dw);
+	check("MP0_C2PMSG_33_eq_0x16061", okr && dw == regs::kMp0SmnC2pmsg33, okr ? dw : 0xFFFFFFFFu, regs::kMp0SmnC2pmsg33);
+	okr = t.regOffset(hwid::kNbif, 0, regs::kNbifRsmuSeg, regs::kRsmuIndexLocal, &rsmuIndexDw_);
+	check("NBIF_RSMU_INDEX_eq_0x14", okr && rsmuIndexDw_ == regs::kRsmuIndexExpected, okr ? rsmuIndexDw_ : 0xFFFFFFFFu, regs::kRsmuIndexExpected);
+	okr = okr && t.regOffset(hwid::kNbif, 0, regs::kNbifRsmuSeg, regs::kRsmuDataLocal, &rsmuDataDw_);
+	check("NBIF_RSMU_DATA_eq_0x15", okr && rsmuDataDw_ == regs::kRsmuDataExpected, okr ? rsmuDataDw_ : 0xFFFFFFFFu, regs::kRsmuDataExpected);
+	if (rsmuIndexDw_ != regs::kRsmuIndexExpected || rsmuDataDw_ != regs::kRsmuDataExpected)
+		rsmuIndexDw_ = rsmuDataDw_ = 0;  // never drive an unverified index register
+	{
+		bool same = true;
+		for (uint8_t sg = 0; sg < 4; sg++) {
+			uint32_t gc = 0, s0 = 1, s1 = 2;
+			same = same && t.base(hwid::kGc, 0, sg, &gc) && t.base(hwid::kSdma0, 0, sg, &s0) &&
+			       t.base(hwid::kSdma1, 0, sg, &s1) && gc == s0 && gc == s1;
+		}
+		check("SDMA0_SDMA1_bases_eq_GC", same, same, 1);
+	}
+
+	// 2. probe registers (all reads)
+	uint32_t n = 0, nFail = 0;
+	for (const auto &p : regs::kProbeRegs) {
+		uint32_t off = 0;
+		const bool okOff = t.regOffset(p.hwId, p.instance, p.seg, p.local, &off);
+		Path path = Path::Failed;
+		uint32_t v = 0xFFFFFFFFu;
+		if (okOff && off == p.expectDword) v = rreg32Any(off, &path);
+		else nFail++;
+		char key[80];
+		snprintf(key, sizeof(key), "%s.%s", p.ip, p.name);
+		OSDictionary *e = OSDictionary::withCapacity(8);
+		if (e) {
+			dictNum(e, "hw_id", p.hwId);
+			dictNum(e, "inst", p.instance);
+			dictNum(e, "base_idx", p.seg);
+			dictNum(e, "local", p.local);
+			dictNum(e, "dword", okOff ? off : 0xFFFFFFFFu);
+			dictStr(e, "path", okOff && off == p.expectDword ? pathName((int)path) : "offset-mismatch");
+			dictNum(e, "value", v);
+			probe->setObject(key, e);
+			e->release();
+		}
+		LOG("hwprobe %-6s %-45s hw_id=%u inst=%u idx=%u dword=0x%05x %-8s = 0x%08x", p.ip, p.name, p.hwId, p.instance,
+		    p.seg, okOff ? off : 0xFFFFFFFFu, okOff && off == p.expectDword ? pathName((int)path) : "BADOFF", v);
+		n++;
+	}
+
+	// 3. documented SMN read: smu_v13_0_check_fw_status() RREG32_PCIE(MP1_Public | smnMP1_FIRMWARE_FLAGS)
+	{
+		uint32_t v = 0xFFFFFFFFu;
+		const bool okS = rreg32Smn(regs::kSmnMp1FirmwareFlags, &v);
+		OSDictionary *e = OSDictionary::withCapacity(4);
+		if (e) {
+			dictNum(e, "smn_addr", regs::kSmnMp1FirmwareFlags);
+			dictStr(e, "path", okS ? "smn" : "failed");
+			dictNum(e, "value", v);
+			probe->setObject("MP1.SMN_MP1_FIRMWARE_FLAGS(MP1_Public)", e);
+			e->release();
+		}
+		LOG("hwprobe MP1    SMN MP1_Public|smnMP1_FIRMWARE_FLAGS smn=0x%08x %-8s = 0x%08x (INTERRUPTS_ENABLED=%u)",
+		    regs::kSmnMp1FirmwareFlags, okS ? "smn" : "failed", v, v & 1u);
+	}
+
+	setProperty("RDNA3HwProbe", probe);
+	setProperty("RDNA3HwProbeSelfTest", self);
+	putNumber(this, "RDNA3HwProbeCount", n, 32);
+	setProperty("RDNA3HwProbeSelfTestOk", selfFail == 0 && nFail == 0);
+	LOG("hwprobe done: %u registers, %u offset failures, %u self-check failures", n, nFail, selfFail);
+	probe->release();
+	self->release();
 }

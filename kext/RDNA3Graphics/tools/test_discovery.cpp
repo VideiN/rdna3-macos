@@ -9,6 +9,8 @@
 //   - checksums, signatures, truncation and die/offset corruption are rejected without out-of-bounds reads
 // --emit prints the parsed v1 result as kext-style "[RDNA3] IP ..." lines (input for verify_discovery.py).
 #include "../amd/discovery.hpp"
+#include "../amd/navi31_regs.hpp"
+#include "../amd/reg_base.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -151,6 +153,69 @@ void negative(const std::vector<Golden> &g)
 	CHECK(checksum16((const uint8_t *)"\xff\xff\x02", 3) == 0x0200, "checksum wraps at 16 bits");
 }
 
+void regTable(const std::vector<Golden> &g)
+{
+	using namespace rdna3;
+	static Result r;
+	auto bin = build(g, 1, false);
+	CHECK(parse(bin.data(), bin.size(), &r) == kOk, "parse for reg table");
+	static IpRegTable t;
+	const uint32_t n = t.build(r);
+	CHECK(n == g.size(), "distinct keys %u != %zu", n, g.size());
+	CHECK(t.replaced() == 0, "no duplicate keys in golden");
+
+	uint32_t dw = 0;
+	// cross-check: dynamic NBIF base[2] + regRCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE == hardcoded mmRCC_CONFIG_MEMSIZE
+	CHECK(t.regOffset(hwid::kNbif, 0, 2, 0x00c3, &dw) && dw == regs::kRccConfigMemsize, "NBIF memsize 0x%x", dw);
+	CHECK(t.regOffset(hwid::kMp0, 0, 0, 0x0061, &dw) && dw == regs::kMp0SmnC2pmsg33, "MP0 C2PMSG_33 0x%x", dw);
+	CHECK(t.regOffset(hwid::kNbif, 0, regs::kNbifRsmuSeg, regs::kRsmuIndexLocal, &dw) && dw == regs::kRsmuIndexExpected, "RSMU_INDEX 0x%x", dw);
+	CHECK(t.regOffset(hwid::kNbif, 0, regs::kNbifRsmuSeg, regs::kRsmuDataLocal, &dw) && dw == regs::kRsmuDataExpected, "RSMU_DATA 0x%x", dw);
+	// MP1 FIRMWARE_FLAGS: beyond BAR5, byte address == smnMP1_FIRMWARE_FLAGS
+	CHECK(t.regOffset(hwid::kMp1, 0, 0, regs::kMp1FirmwareFlagsLocal, &dw) && dw * 4u == 0x3010024u, "MP1 fw flags 0x%x", dw);
+	// every probe register resolves to its hand-computed dword
+	for (const auto &p : regs::kProbeRegs) {
+		uint32_t d = 0;
+		CHECK(t.regOffset(p.hwId, p.instance, p.seg, p.local, &d) && d == p.expectDword, "probe %s.%s -> 0x%x (exp 0x%x)", p.ip, p.name, d, p.expectDword);
+	}
+	// SDMA0/SDMA1 discovery entries carry the GC bases (sdma_v6_0 addresses through GC_HWIP)
+	for (uint8_t sgm = 0; sgm < 4; sgm++) {
+		uint32_t gc = 0, s0 = 1, s1 = 2;
+		CHECK(t.base(hwid::kGc, 0, sgm, &gc) && t.base(hwid::kSdma0, 0, sgm, &s0) && t.base(hwid::kSdma1, 0, sgm, &s1) && gc == s0 && gc == s1, "SDMA bases == GC seg %u", sgm);
+	}
+	// failures never fall back to 0
+	dw = 0xA5A5A5A5u;
+	CHECK(!t.regOffset(999, 0, 0, 0, &dw) && dw == 0xA5A5A5A5u, "unknown hw_id rejected");
+	CHECK(!t.regOffset(hwid::kGc, 7, 0, 0, &dw), "unknown instance rejected");
+	CHECK(!t.regOffset(hwid::kGc, 0, 4, 0, &dw), "segment >= num_base_address rejected");
+	CHECK(!t.regOffset(hwid::kNbif, 0, 5, 0xFFFFFFFFu, &dw), "u32 overflow rejected");
+	CHECK(!t.regOffset(hwid::kGc, 0, 0, 0, nullptr), "null out rejected");
+	CHECK(t.regOffset(hwid::kHdp, 0, 0, 0, &dw), "HDP present");
+	CHECK(t.regOffset(hwid::kDmu, 0, 2, 0, &dw) && dw == 0x34C0, "DMU base[2] 0x%x", dw);
+	CHECK(!t.regOffset(hwid::kVcn, 2, 0, 0, &dw) && t.regOffset(hwid::kVcn, 1, 0, 0, &dw), "VCN has instances 0,1 only");
+	// Linux semantics: a later duplicate (hw_id, instance) replaces the earlier one
+	{
+		static Result r2;
+		r2 = r;
+		if (r2.ipCount < kMaxIps) {
+			IpEntry dup = r2.ips[0];
+			dup.base[0] ^= 0x100;
+			r2.ips[r2.ipCount++] = dup;
+			static IpRegTable t2;
+			t2.build(r2);
+			uint32_t b = 0;
+			CHECK(t2.replaced() == 1 && t2.count() == n && t2.base(dup.hwId, dup.instance, 0, &b) && b == dup.base[0], "duplicate key: last wins");
+		}
+	}
+	// a failed parse builds an empty table
+	{
+		static Result bad;
+		auto b2 = bin; b2[0] ^= 1;
+		parse(b2.data(), b2.size(), &bad);
+		static IpRegTable t3;
+		CHECK(t3.build(bad) == 0 && !t3.regOffset(hwid::kGc, 0, 0, 0, &dw), "empty table on parse failure");
+	}
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
@@ -164,6 +229,7 @@ int main(int argc, char **argv)
 	roundTrip(g, 2, false);
 	roundTrip(g, 1, true);
 	negative(g);
+	regTable(g);
 
 	if (emit) {
 		static Result r;

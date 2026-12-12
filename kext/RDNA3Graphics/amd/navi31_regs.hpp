@@ -38,6 +38,83 @@ constexpr uint32_t kDriverScratch2   = 0x0096;
 constexpr uint32_t kMmIndexVramFlag = 0x80000000u;
 constexpr unsigned kMmIndexHiShift  = 31;
 
+// ---- Phase 1.1: indirect / SMN access ------------------------------------------------------------------------
+// amdgpu_reg_access.c amdgpu_device_rreg(): if (reg * 4) < rmmio_size -> readl(rmmio + reg * 4),
+//   else amdgpu_reg_pcie_rd32(adev, reg * 4)  (NOT MM_INDEX: MM_INDEX/MM_DATA is only used for VRAM, bit 31 = 1).
+// soc21.c soc21_common_early_init(): adev->reg.pcie.rreg = amdgpu_device_indirect_rreg, which does
+//   writel(addr, rmmio + pcie_index * 4); readl(rmmio + pcie_index * 4); r = readl(rmmio + pcie_data * 4);
+// nbio_v4_3.c: pcie_index = SOC15_REG_OFFSET(NBIO, 0, regBIF_BX_PF0_RSMU_INDEX),
+//              pcie_data  = SOC15_REG_OFFSET(NBIO, 0, regBIF_BX_PF0_RSMU_DATA)
+// nbio_4_3_0_offset.h: regBIF_BX_PF0_RSMU_INDEX 0x0000 / RSMU_DATA 0x0001, BASE_IDX 1; NBIF base[1] = 0x14
+//   (NBIO 4.3.0 has no regBIF_BX_PF0_PCIE_INDEX2/PCIE_DATA2.)
+constexpr uint8_t  kNbifRsmuSeg       = 1;
+constexpr uint32_t kRsmuIndexLocal    = 0x0000;
+constexpr uint32_t kRsmuDataLocal     = 0x0001;
+constexpr uint32_t kRsmuIndexExpected = 0x0014;  // golden NBIF base[1] 0x14 + 0
+constexpr uint32_t kRsmuDataExpected  = 0x0015;
+
+// smu_v13_0.c smu_v13_0_check_fw_status(): RREG32_PCIE(MP1_Public | (smnMP1_FIRMWARE_FLAGS & 0xffffffff))
+// smu_v13_0.h: MP1_Public 0x03b00000, smnMP1_FIRMWARE_FLAGS 0x3010024
+// mp_13_0_2_sh_mask.h: MP1_FIRMWARE_FLAGS__INTERRUPTS_ENABLED_MASK 0x1 (Linux: 1 = SMU firmware running)
+constexpr uint32_t kSmnMp1FirmwareFlags = 0x03b00000u | 0x3010024u;  // = 0x03B10024
+// mp_13_0_0_offset.h: regMP1_FIRMWARE_FLAGS 0xbee009, BASE_IDX 0 -> MP1 base[0] 0x16000 + 0xbee009 = 0xC04009,
+// beyond the 1 MiB BAR5 (0x40000 dwords): amdgpu_device_rreg() reads it via pcie_rd32(0xC04009 * 4 = 0x3010024).
+constexpr uint32_t kMp1FirmwareFlagsLocal = 0xbee009;
+
+// ---- Phase 1.1: read-only probe set ---------------------------------------------------------------------------
+// (hw_id, instance, BASE_IDX, local dword offset) from torvalds/linux 368c8aaaef5e drivers/gpu/drm/amd/include/asic_reg/:
+//   gc/gc_11_0_0_offset.h, mmhub/mmhub_3_0_0_offset.h, mp/mp_13_0_0_offset.h, oss/osssys_6_0_0_offset.h,
+//   dcn/dcn_3_2_0_offset.h, nbio/nbio_4_3_0_offset.h. IP <-> hw_id as Linux maps it (amdgpu_discovery.c hw_id_map):
+//   SDMA 6.0 registers live in the GC block: sdma_v6_0.c sdma_v6_0_get_reg_offset() uses reg_offset[GC_HWIP][0][0|1]
+//   and adds SDMA1_REG_OFFSET 0x600 (or SDMA1_HYP_DEC_REG_OFFSET 0x20 for 0x5880..0x589a) for instance 1, which is
+//   what the SDMA1_* entries of gc_11_0_0_offset.h already encode. DCN registers use DCE_HWIP = DMU_HWID 271.
+struct ProbeReg {
+	const char *ip;
+	const char *name;
+	uint16_t hwId;
+	uint8_t instance;
+	uint8_t seg;       // BASE_IDX
+	uint32_t local;    // reg* value
+	uint32_t expectDword;  // final dword computed by hand from the golden dump (host test + kext self-check)
+	const char *source;    // Linux user of the register
+};
+
+constexpr ProbeReg kProbeRegs[] = {
+	{"NBIF", "RCC_CONFIG_MEMSIZE",                     108, 0, 2, 0x00c3, 0x00DE3, "nbio_v4_3_get_memsize"},
+	{"GC",   "GRBM_STATUS",                             11, 0, 0, 0x0da4, 0x02004, "gc_11_0_0_offset.h"},
+	{"GC",   "GRBM_STATUS2",                            11, 0, 0, 0x0da2, 0x02002, "gc_11_0_0_offset.h"},
+	{"GC",   "CP_STAT",                                 11, 0, 0, 0x0f40, 0x021A0, "gc_11_0_0_offset.h"},
+	{"GC",   "RLC_CNTL",                                11, 0, 1, 0x4c00, 0x0EC00, "gc_11_0_0_offset.h"},
+	{"GC",   "GCMC_VM_FB_LOCATION_BASE",                11, 0, 0, 0x1678, 0x028D8, "gc_11_0_0_offset.h"},
+	{"GC",   "GCMC_VM_FB_LOCATION_TOP",                 11, 0, 0, 0x1679, 0x028D9, "gc_11_0_0_offset.h"},
+	{"MMHUB","MMMC_VM_FB_LOCATION_BASE",                34, 0, 0, 0x08ec, 0x1A8EC, "mmhub_3_0_0_offset.h"},
+	{"MMHUB","MMMC_VM_FB_LOCATION_TOP",                 34, 0, 0, 0x08ed, 0x1A8ED, "mmhub_3_0_0_offset.h"},
+	{"MMHUB","MMMC_VM_AGP_BASE",                        34, 0, 0, 0x08f0, 0x1A8F0, "mmhub_3_0_0_offset.h"},
+	{"MMHUB","MMMC_VM_AGP_TOP",                         34, 0, 0, 0x08ee, 0x1A8EE, "mmhub_3_0_0_offset.h"},
+	{"MMHUB","MMMC_VM_AGP_BOT",                         34, 0, 0, 0x08ef, 0x1A8EF, "mmhub_3_0_0_offset.h"},
+	{"MP0",  "MP0_SMN_C2PMSG_33",                      255, 0, 0, 0x0061, 0x16061, "psp_v13_0 wait_for_bootloader (IFWI ready bit31)"},
+	{"MP0",  "MP0_SMN_C2PMSG_35",                      255, 0, 0, 0x0063, 0x16063, "psp_v13_0 bootloader mailbox (ready bit31)"},
+	{"MP0",  "MP0_SMN_C2PMSG_58",                      255, 0, 0, 0x007a, 0x1607A, "psp_v13_0: sos.fw_version"},
+	{"MP0",  "MP0_SMN_C2PMSG_81",                      255, 0, 0, 0x0091, 0x16091, "psp_v13_0 is_sos_alive (!= 0)"},
+	{"MP1",  "MP1_SMN_C2PMSG_66",                        1, 0, 0, 0x0282, 0x16282, "smu_v13_0 msg_reg"},
+	{"MP1",  "MP1_SMN_C2PMSG_82",                        1, 0, 0, 0x0292, 0x16292, "smu_v13_0 arg_regs[0]"},
+	{"MP1",  "MP1_SMN_C2PMSG_90",                        1, 0, 0, 0x029a, 0x1629A, "smu_v13_0 resp_reg"},
+	{"OSSSYS","IH_RB_CNTL",                             40, 0, 0, 0x0080, 0x01120, "osssys_6_0_0_offset.h"},
+	{"OSSSYS","IH_CNTL",                                40, 0, 0, 0x00c0, 0x01160, "osssys_6_0_0_offset.h"},
+	{"SDMA0","SDMA0_F32_CNTL",                          11, 0, 1, 0x589a, 0x0F89A, "sdma_v6_0 (GC base[1], HYP_DEC range)"},
+	{"SDMA0","SDMA0_QUEUE0_RB_CNTL",                    11, 0, 0, 0x0080, 0x012E0, "sdma_v6_0 (GC base[0])"},
+	{"SDMA1","SDMA1_F32_CNTL",                          11, 0, 1, 0x58ba, 0x0F8BA, "sdma_v6_0 (GC base[1] + 0x20)"},
+	{"SDMA1","SDMA1_QUEUE0_RB_CNTL",                    11, 0, 0, 0x0680, 0x018E0, "sdma_v6_0 (GC base[0] + 0x600)"},
+	{"DCN",  "OTG0_OTG_CONTROL",                       271, 0, 2, 0x1b41, 0x05001, "dcn_3_2_0_offset.h"},
+	{"DCN",  "OTG1_OTG_CONTROL",                       271, 0, 2, 0x1bc1, 0x05081, "dcn_3_2_0_offset.h"},
+	{"DCN",  "OTG2_OTG_CONTROL",                       271, 0, 2, 0x1c41, 0x05101, "dcn_3_2_0_offset.h"},
+	{"DCN",  "OTG3_OTG_CONTROL",                       271, 0, 2, 0x1cc1, 0x05181, "dcn_3_2_0_offset.h"},
+	{"DCN",  "HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS", 271, 0, 2, 0x060a, 0x03ACA, "dcn_3_2_0_offset.h"},
+	{"DCN",  "HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH", 271, 0, 2, 0x060b, 0x03ACB, "dcn_3_2_0_offset.h"},
+	{"MP1",  "MP1_FIRMWARE_FLAGS",                       1, 0, 0, 0xbee009, 0xC04009, "smu_v13_0 check_fw_status (beyond BAR5 -> indirect)"},
+};
+constexpr unsigned kProbeRegCount = sizeof(kProbeRegs) / sizeof(kProbeRegs[0]);
+
 constexpr uint16_t kPciVendorAmd   = 0x1002;
 constexpr uint16_t kPciDeviceNavi31 = 0x744C;
 
