@@ -1,0 +1,31 @@
+  use_type: 1
+  use_tt: 0
+  size: 25753026560
+  usage: 93888512
+  vis usage:93888512
+default_page_size: 4KiB
+chunk_size: 4KiB, total: 24560MiB, free: 24470MiB, clear_free: 14MiB
+order-22 free:        0 KiB, blocks: 0
+order-21 free:     8192 MiB, blocks: 1
+order-20 free:     8192 MiB, blocks: 2
+order-19 free:     4096 MiB, blocks: 2
+order-18 free:     2048 MiB, blocks: 2
+order-17 free:     1024 MiB, blocks: 2
+order-16 free:      512 MiB, blocks: 2
+order-15 free:      256 MiB, blocks: 2
+order-14 free:       64 MiB, blocks: 1
+order-13 free:       32 MiB, blocks: 1
+order-12 free:       16 MiB, blocks: 1
+order-11 free:       16 MiB, blocks: 2
+order-10 free:        8 MiB, blocks: 2
+order- 9 free:        2 MiB, blocks: 1
+order- 8 free:        5 MiB, blocks: 5
+order- 7 free:        3 MiB, blocks: 7
+order- 6 free:        2 MiB, blocks: 10
+order- 5 free:      768 KiB, blocks: 6
+order- 4 free:      512 KiB, blocks: 8
+order- 3 free:      128 KiB, blocks: 4
+order- 2 free:       48 KiB, blocks: 3
+order- 1 free:       24 KiB, blocks: 3
+order- 0 free:       16 KiB, blocks: 4
+reserved:

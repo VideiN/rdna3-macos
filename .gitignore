@@ -1,0 +1,22 @@
+# VM disk images, firmware copies, runtime logs
+vm/*.qcow2
+vm/*.img
+vm/*.img.bak
+vm/*.fd
+vm/*.fd.bak
+vm/*.log
+vm/qemu.pid
+vm/monitor.sock
+
+# Binary firmware blobs & build outputs
+third_party/firmware/navi31/*.bin
+**/build/
+*.o
+*.d
+*.tmp
+
+# Bridge verbose artifacts (kept locally, not committed)
+bridge/artifacts/
+
+# OS / editor noise
+.DS_Store

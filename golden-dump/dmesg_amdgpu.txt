@@ -1,0 +1,210 @@
+[    0.227313] NMI watchdog: Enabled. Permanently consumes one hw-PMU counter.
+[    0.326374] pci 0000:03:00.0: [1002:744c] type 00 class 0x030000 PCIe Legacy Endpoint
+[    0.331939] iommu: Default domain type: Translated
+[    0.331939] iommu: DMA domain TLB invalidation policy: lazy mode
+[    0.368627] pci 0000:00:00.2: AMD-Vi: IOMMU performance counters supported
+[    0.368717] pci 0000:00:01.0: Adding to iommu group 0
+[    0.368735] pci 0000:00:01.1: Adding to iommu group 1
+[    0.368751] pci 0000:00:01.2: Adding to iommu group 2
+[    0.368789] pci 0000:00:02.0: Adding to iommu group 3
+[    0.368810] pci 0000:00:02.1: Adding to iommu group 4
+[    0.368833] pci 0000:00:02.2: Adding to iommu group 5
+[    0.368867] pci 0000:00:03.0: Adding to iommu group 6
+[    0.368886] pci 0000:00:03.2: Adding to iommu group 7
+[    0.368908] pci 0000:00:04.0: Adding to iommu group 8
+[    0.368948] pci 0000:00:08.0: Adding to iommu group 9
+[    0.368966] pci 0000:00:08.1: Adding to iommu group 10
+[    0.368983] pci 0000:00:08.3: Adding to iommu group 11
+[    0.369012] pci 0000:00:14.0: Adding to iommu group 12
+[    0.369030] pci 0000:00:14.3: Adding to iommu group 12
+[    0.369099] pci 0000:00:18.0: Adding to iommu group 13
+[    0.369115] pci 0000:00:18.1: Adding to iommu group 13
+[    0.369131] pci 0000:00:18.2: Adding to iommu group 13
+[    0.369147] pci 0000:00:18.3: Adding to iommu group 13
+[    0.369163] pci 0000:00:18.4: Adding to iommu group 13
+[    0.369179] pci 0000:00:18.5: Adding to iommu group 13
+[    0.369195] pci 0000:00:18.6: Adding to iommu group 13
+[    0.369212] pci 0000:00:18.7: Adding to iommu group 13
+[    0.369228] pci 0000:01:00.0: Adding to iommu group 14
+[    0.369250] pci 0000:02:00.0: Adding to iommu group 15
+[    0.369273] pci 0000:03:00.0: Adding to iommu group 16
+[    0.369292] pci 0000:03:00.1: Adding to iommu group 17
+[    0.369308] pci 0000:04:00.0: Adding to iommu group 18
+[    0.369324] pci 0000:05:00.0: Adding to iommu group 19
+[    0.369344] pci 0000:06:00.0: Adding to iommu group 20
+[    0.369360] pci 0000:07:00.0: Adding to iommu group 21
+[    0.369393] pci 0000:08:00.0: Adding to iommu group 22
+[    0.369410] pci 0000:08:00.2: Adding to iommu group 23
+[    0.369428] pci 0000:08:00.3: Adding to iommu group 24
+[    0.369445] pci 0000:08:00.4: Adding to iommu group 25
+[    0.369461] pci 0000:09:00.0: Adding to iommu group 26
+[    0.446074] perf/amd_iommu: Detected AMD IOMMU #0 (2 banks, 4 counters/bank).
+[    0.447034] workingset: timestamp_bits=36 max_order=23 bucket_order=0
+[    0.464160] Estimated ratio of average max frequency by base frequency (times 1024): 1726
+[    0.478394] ACPI: bus type drm_connector registered
+[    0.485242] simple-framebuffer simple-framebuffer.0: [drm] Registered 1 planes with drm panic
+[    0.485258] [drm] Initialized simpledrm 1.0.0 for simple-framebuffer.0 on minor 0
+[    0.485690] simple-framebuffer simple-framebuffer.0: [drm] fb0: simpledrmdrmfb frame buffer device
+[    0.532305] evm: security.SMACK64TRANSMUTE
+[    0.711338] systemd-journald[324]: Collecting audit messages is disabled.
+[    1.150653] ccp 0000:08:00.2: psp enabled
+[    2.791682] systemd[1]: Reached target cryptsetup.target - Local Encrypted Volumes.
+[    2.791784] systemd[1]: Reached target integritysetup.target - Local Integrity Protected Volumes.
+[    2.791928] systemd[1]: Reached target veritysetup.target - Local Verity Protected Volumes.
+[    2.797309] systemd[1]: Mounting dev-mqueue.mount - POSIX Message Queue File System...
+[    2.815872] systemd[1]: modprobe@drm.service - Load Kernel Module drm skipped, unmet condition check ConditionKernelModuleLoaded=!drm
+[    2.823360] systemd[1]: Mounted dev-mqueue.mount - POSIX Message Queue File System.
+[    2.828810] systemd-journald[648]: Collecting audit messages is disabled.
+[    3.267420] r8169 0000:07:00.0 eth0: jumbo features [frames: 16362 bytes, tx checksumming: ko]
+[    3.314833] Bluetooth: hci0: Firmware timestamp 2026.5 buildtype 1 build 82122
+[    4.643498] amdgpu: vga_switcheroo: detected switching method \_SB_.PCI0.GP17.VGA_.ATPX handle
+[    4.643674] amdgpu: ATPX version 1, functions 0x00000001
+[    4.643780] amdgpu: ATPX Hybrid Graphics
+[    4.656625] amdgpu: Virtual CRAT table created for CPU
+[    4.656779] amdgpu: Topology: Add CPU node
+[    4.656996] amdgpu 0000:03:00.0: enabling device (0006 -> 0007)
+[    4.657077] amdgpu 0000:03:00.0: initializing kernel modesetting (IP DISCOVERY 0x1002:0x744C 0x1DA2:0xE471 0xC8).
+[    4.657094] amdgpu 0000:03:00.0: register mmio base: 0xF6800000
+[    4.657096] amdgpu 0000:03:00.0: register mmio size: 1048576
+[    4.662349] amdgpu 0000:03:00.0: detected ip block number 0 <common_v1_0_0> (soc21_common)
+[    4.662353] amdgpu 0000:03:00.0: detected ip block number 1 <gmc_v11_0_0> (gmc_v11_0)
+[    4.662355] amdgpu 0000:03:00.0: detected ip block number 2 <ih_v6_0_0> (ih_v6_0)
+[    4.662357] amdgpu 0000:03:00.0: detected ip block number 3 <psp_v13_0_0> (psp)
+[    4.662360] amdgpu 0000:03:00.0: detected ip block number 4 <smu_v13_0_0> (smu)
+[    4.662362] amdgpu 0000:03:00.0: detected ip block number 5 <dce_v1_0_0> (dm)
+[    4.662364] amdgpu 0000:03:00.0: detected ip block number 6 <gfx_v11_0_0> (gfx_v11_0)
+[    4.662370] amdgpu 0000:03:00.0: detected ip block number 7 <sdma_v6_0_0> (sdma_v6_0)
+[    4.662373] amdgpu 0000:03:00.0: detected ip block number 8 <vcn_v4_0_0> (vcn_v4_0)
+[    4.662376] amdgpu 0000:03:00.0: detected ip block number 9 <jpeg_v4_0_0> (jpeg_v4_0)
+[    4.662379] amdgpu 0000:03:00.0: detected ip block number 10 <mes_v11_0_0> (mes_v11_0)
+[    4.673613] amdgpu 0000:03:00.0: Fetched VBIOS from ATRM
+[    4.673617] amdgpu 0000:03:00.0: [drm] ATOM BIOS: 113-4E4710U-S4Z
+[    4.705040] amdgpu 0000:03:00.0: CP RS64 enable
+[    4.711033] amdgpu 0000:03:00.0: Trusted Memory Zone (TMZ) feature not supported
+[    4.711072] amdgpu 0000:03:00.0: MEM ECC is not presented.
+[    4.711073] amdgpu 0000:03:00.0: SRAM ECC is not presented.
+[    4.711084] amdgpu 0000:03:00.0: vm size is 262144 GB, 4 levels, block size is 9-bit, fragment size is 9-bit
+[    4.711092] amdgpu 0000:03:00.0: VRAM: 24560M 0x0000008000000000 - 0x00000085FEFFFFFF (24560M used)
+[    4.711094] amdgpu 0000:03:00.0: GART: 512M 0x00007FFF00000000 - 0x00007FFF1FFFFFFF
+[    4.711102] amdgpu 0000:03:00.0: [drm] Detected VRAM RAM=24560M, BAR=32768M
+[    4.711104] amdgpu 0000:03:00.0: [drm] RAM width 384bits GDDR6
+[    4.711202] amdgpu 0000:03:00.0:  24560M of VRAM memory ready
+[    4.711205] amdgpu 0000:03:00.0:  14633M of GTT memory ready.
+[    4.711222] amdgpu 0000:03:00.0: [drm] GART: num cpu pages 131072, num gpu pages 131072
+[    4.711344] amdgpu 0000:03:00.0: [drm] PCIE GART of 512M enabled (table at 0x0000008000300000).
+[    4.711881] amdgpu 0000:03:00.0: [drm] Loading DMUB firmware via PSP: version=0x07002F00
+[    4.712055] amdgpu 0000:03:00.0: [VCN instance 0] Found VCN firmware Version ENC: 1.24 DEC: 9 VEP: 0 Revision: 16
+[    4.712110] amdgpu 0000:03:00.0: [VCN instance 1] Found VCN firmware Version ENC: 1.24 DEC: 9 VEP: 0 Revision: 16
+[    4.712174] amdgpu 0000:03:00.0: MES: vmid_mask_mmhub 0x0000ff00, vmid_mask_gfxhub 0x0000ff00
+[    4.712177] amdgpu 0000:03:00.0: MES: gfx_hqd_mask 0x00000002, compute_hqd_mask 0x0000000c, sdma_hqd_mask 0x000000fc
+[    4.782498] amdgpu 0000:03:00.0: reserve 0x1300000 from 0x85fc000000 for PSP TMR
+[    4.936653] amdgpu 0000:03:00.0: RAP: optional rap ta ucode is not available
+[    4.936659] amdgpu 0000:03:00.0: SECUREDISPLAY: optional securedisplay ta ucode is not available
+[    4.936721] amdgpu 0000:03:00.0: smu driver if version = 0x0000003d, smu fw if version = 0x00000040, smu fw program = 0, smu fw version = 0x004e8300 (78.131.0)
+[    4.936726] amdgpu 0000:03:00.0: SMU driver if version not matched
+[    5.111157] amdgpu 0000:03:00.0: SMU is initialized successfully!
+[    5.111545] amdgpu 0000:03:00.0: [drm] Display Core v3.2.369 initialized on DCN 3.2
+[    5.111548] amdgpu 0000:03:00.0: [drm] DP-HDMI FRL PCON supported
+[    5.113421] amdgpu 0000:03:00.0: [drm] DMUB hardware initialized: version=0x07002F00
+[    5.180235] snd_hda_intel 0000:03:00.1: bound 0000:03:00.0 (ops amdgpu_dm_audio_component_bind_ops [amdgpu])
+[    5.180991] amdgpu 0000:03:00.0: [drm] DP-1: PSR support 0, DC PSR ver -1, sink PSR ver 0 DPCD caps 0x0 su_y_granularity 0
+[    5.369282] amdgpu 0000:03:00.0: [drm] DP-2: PSR support 0, DC PSR ver -1, sink PSR ver 0 DPCD caps 0x0 su_y_granularity 0
+[    5.369459] amdgpu 0000:03:00.0: [drm] HDMI-A-1: PSR support 0, DC PSR ver -1, sink PSR ver 0 DPCD caps 0x0 su_y_granularity 0
+[    5.369594] amdgpu 0000:03:00.0: [drm] HDMI-A-2: PSR support 0, DC PSR ver -1, sink PSR ver 0 DPCD caps 0x0 su_y_granularity 0
+[    5.381429] amdgpu: Virtual CRAT table created for GPU
+[    5.381733] amdgpu: Topology: Add GPU node [0x1002:0x744c]
+[    5.381735] kfd kfd: added device 1002:744c
+[    5.381747] amdgpu 0000:03:00.0: SE 6, SH per SE 2, CU per SH 8, active_cu_number 96
+[    5.381750] amdgpu 0000:03:00.0: ring gfx_0.0.0 uses VM inv eng 0 on hub 0
+[    5.381752] amdgpu 0000:03:00.0: ring comp_1.0.0 uses VM inv eng 1 on hub 0
+[    5.381754] amdgpu 0000:03:00.0: ring comp_1.1.0 uses VM inv eng 4 on hub 0
+[    5.381755] amdgpu 0000:03:00.0: ring comp_1.2.0 uses VM inv eng 6 on hub 0
+[    5.381756] amdgpu 0000:03:00.0: ring comp_1.3.0 uses VM inv eng 7 on hub 0
+[    5.381758] amdgpu 0000:03:00.0: ring comp_1.0.1 uses VM inv eng 8 on hub 0
+[    5.381760] amdgpu 0000:03:00.0: ring comp_1.1.1 uses VM inv eng 9 on hub 0
+[    5.381762] amdgpu 0000:03:00.0: ring comp_1.2.1 uses VM inv eng 10 on hub 0
+[    5.381764] amdgpu 0000:03:00.0: ring comp_1.3.1 uses VM inv eng 11 on hub 0
+[    5.381765] amdgpu 0000:03:00.0: ring sdma0 uses VM inv eng 12 on hub 0
+[    5.381767] amdgpu 0000:03:00.0: ring sdma1 uses VM inv eng 13 on hub 0
+[    5.381768] amdgpu 0000:03:00.0: ring vcn_unified_0 uses VM inv eng 0 on hub 8
+[    5.381770] amdgpu 0000:03:00.0: ring vcn_unified_1 uses VM inv eng 1 on hub 8
+[    5.381771] amdgpu 0000:03:00.0: ring jpeg_dec uses VM inv eng 4 on hub 8
+[    5.381772] amdgpu 0000:03:00.0: ring mes_kiq_3.1.0 uses VM inv eng 14 on hub 0
+[    5.466552] amdgpu: HMM registered 24560MB device memory
+[    5.468191] amdgpu 0000:03:00.0: Using BACO for runtime pm
+[    5.468857] amdgpu 0000:03:00.0: [drm] Registered 4 planes with drm panic
+[    5.468860] [drm] Initialized amdgpu 3.64.0 for 0000:03:00.0 on minor 1
+[    5.473409] amdgpu 0000:03:00.0: [drm] fb1: amdgpudrmfb frame buffer device
+[    5.473771] amdgpu 0000:08:00.0: enabling device (0006 -> 0007)
+[    5.473854] amdgpu 0000:08:00.0: initializing kernel modesetting (IP DISCOVERY 0x1002:0x164E 0x1002:0x164E 0xDC).
+[    5.473871] amdgpu 0000:08:00.0: register mmio base: 0xF6700000
+[    5.473873] amdgpu 0000:08:00.0: register mmio size: 524288
+[    5.475729] amdgpu 0000:08:00.0: detected ip block number 0 <common_v1_0_0> (nv_common)
+[    5.475733] amdgpu 0000:08:00.0: detected ip block number 1 <gmc_v10_0_0> (gmc_v10_0)
+[    5.475736] amdgpu 0000:08:00.0: detected ip block number 2 <ih_v5_0_0> (navi10_ih)
+[    5.475739] amdgpu 0000:08:00.0: detected ip block number 3 <psp_v13_0_0> (psp)
+[    5.475742] amdgpu 0000:08:00.0: detected ip block number 4 <smu_v13_0_0> (smu)
+[    5.475744] amdgpu 0000:08:00.0: detected ip block number 5 <dce_v1_0_0> (dm)
+[    5.475747] amdgpu 0000:08:00.0: detected ip block number 6 <gfx_v10_0_0> (gfx_v10_0)
+[    5.475750] amdgpu 0000:08:00.0: detected ip block number 7 <sdma_v5_2_0> (sdma_v5_2)
+[    5.475753] amdgpu 0000:08:00.0: detected ip block number 8 <vcn_v3_0_0> (vcn_v3_0)
+[    5.475755] amdgpu 0000:08:00.0: detected ip block number 9 <jpeg_v3_0_0> (jpeg_v3_0)
+[    5.475774] amdgpu 0000:08:00.0: Fetched VBIOS from VFCT
+[    5.475777] amdgpu 0000:08:00.0: [drm] ATOM BIOS: 102-RAPHAEL-008
+[    5.507700] amdgpu 0000:08:00.0: vgaarb: deactivate vga console
+[    5.507704] amdgpu 0000:08:00.0: Trusted Memory Zone (TMZ) feature disabled as experimental (default)
+[    5.507733] amdgpu 0000:08:00.0: vm size is 262144 GB, 4 levels, block size is 9-bit, fragment size is 9-bit
+[    5.507739] amdgpu 0000:08:00.0: VRAM: 2048M 0x000000F400000000 - 0x000000F47FFFFFFF (2048M used)
+[    5.507741] amdgpu 0000:08:00.0: GART: 1024M 0x0000000000000000 - 0x000000003FFFFFFF
+[    5.507750] amdgpu 0000:08:00.0: [drm] Detected VRAM RAM=2048M, BAR=2048M
+[    5.507752] amdgpu 0000:08:00.0: [drm] RAM width 128bits DDR5
+[    5.507880] amdgpu 0000:08:00.0:  2048M of VRAM memory ready
+[    5.507885] amdgpu 0000:08:00.0:  14633M of GTT memory ready.
+[    5.507911] amdgpu 0000:08:00.0: [drm] GART: num cpu pages 262144, num gpu pages 262144
+[    5.508094] amdgpu 0000:08:00.0: [drm] PCIE GART of 1024M enabled (table at 0x000000F47FC00000).
+[    5.508501] amdgpu 0000:08:00.0: [drm] Loading DMUB firmware via PSP: version=0x05002E00
+[    5.508857] amdgpu 0000:08:00.0: [drm] use_doorbell being set to: [true]
+[    5.508875] amdgpu 0000:08:00.0: [VCN instance 0] Found VCN firmware Version ENC: 1.33 DEC: 4 VEP: 0 Revision: 14
+[    5.531124] amdgpu 0000:08:00.0: reserve 0xa00000 from 0xf47e000000 for PSP TMR
+[    5.599472] amdgpu 0000:08:00.0: RAS: optional ras ta ucode is not available
+[    5.605371] amdgpu 0000:08:00.0: RAP: optional rap ta ucode is not available
+[    5.605374] amdgpu 0000:08:00.0: SECUREDISPLAY: optional securedisplay ta ucode is not available
+[    5.606553] amdgpu 0000:08:00.0: SMU is initialized successfully!
+[    5.607417] amdgpu 0000:08:00.0: [drm] Display Core v3.2.369 initialized on DCN 3.1.5
+[    5.607420] amdgpu 0000:08:00.0: [drm] DP-HDMI FRL PCON supported
+[    5.608183] amdgpu 0000:08:00.0: [drm] DMUB hardware initialized: version=0x05002E00
+[    5.609095] amdgpu 0000:08:00.0: [drm] DP-3: PSR support 0, DC PSR ver -1, sink PSR ver 0 DPCD caps 0x0 su_y_granularity 0
+[    5.636028] amdgpu 0000:08:00.0: [drm] HDMI-A-3: PSR support 0, DC PSR ver -1, sink PSR ver 0 DPCD caps 0x0 su_y_granularity 0
+[    5.636120] amdgpu 0000:08:00.0: [drm] DP-4: PSR support 0, DC PSR ver -1, sink PSR ver 0 DPCD caps 0x0 su_y_granularity 0
+[    5.636492] amdgpu 0000:08:00.0: kiq ring mec 2 pipe 1 q 0
+[    5.640484] amdgpu: Virtual CRAT table created for GPU
+[    5.641420] amdgpu: Topology: Add GPU node [0x1002:0x164e]
+[    5.641432] amdgpu 0000:08:00.0: SE 1, SH per SE 1, CU per SH 2, active_cu_number 2
+[    5.641435] amdgpu 0000:08:00.0: ring gfx_0.0.0 uses VM inv eng 0 on hub 0
+[    5.641437] amdgpu 0000:08:00.0: ring gfx_0.1.0 uses VM inv eng 1 on hub 0
+[    5.641439] amdgpu 0000:08:00.0: ring comp_1.0.0 uses VM inv eng 4 on hub 0
+[    5.641440] amdgpu 0000:08:00.0: ring comp_1.1.0 uses VM inv eng 5 on hub 0
+[    5.641442] amdgpu 0000:08:00.0: ring comp_1.2.0 uses VM inv eng 6 on hub 0
+[    5.641443] amdgpu 0000:08:00.0: ring comp_1.3.0 uses VM inv eng 7 on hub 0
+[    5.641444] amdgpu 0000:08:00.0: ring comp_1.0.1 uses VM inv eng 8 on hub 0
+[    5.641446] amdgpu 0000:08:00.0: ring comp_1.1.1 uses VM inv eng 9 on hub 0
+[    5.641447] amdgpu 0000:08:00.0: ring comp_1.2.1 uses VM inv eng 10 on hub 0
+[    5.641449] amdgpu 0000:08:00.0: ring comp_1.3.1 uses VM inv eng 11 on hub 0
+[    5.641450] amdgpu 0000:08:00.0: ring kiq_0.2.1.0 uses VM inv eng 12 on hub 0
+[    5.641452] amdgpu 0000:08:00.0: ring sdma0 uses VM inv eng 13 on hub 0
+[    5.641453] amdgpu 0000:08:00.0: ring vcn_dec_0 uses VM inv eng 0 on hub 8
+[    5.641454] amdgpu 0000:08:00.0: ring vcn_enc_0.0 uses VM inv eng 1 on hub 8
+[    5.641456] amdgpu 0000:08:00.0: ring vcn_enc_0.1 uses VM inv eng 4 on hub 8
+[    5.641457] amdgpu 0000:08:00.0: ring jpeg_dec uses VM inv eng 5 on hub 8
+[    5.642556] amdgpu 0000:08:00.0: Runtime PM not available
+[    5.643091] amdgpu 0000:08:00.0: [drm] Registered 4 planes with drm panic
+[    5.643094] [drm] Initialized amdgpu 3.64.0 for 0000:08:00.0 on minor 2
+[    5.647049] fbcon: amdgpudrmfb (fb0) is primary device
+[    5.647053] amdgpu 0000:08:00.0: [drm] fb0: amdgpudrmfb frame buffer device
+[    5.655109] [drm] pre_validate_dsc:1667 MST_DSC dsc precompute is not needed
+[  184.693768] systemd-journald[16018]: Collecting audit messages is disabled.
+[  194.370493] audit: type=1400 audit(1797103381.705:262): apparmor="STATUS" operation="profile_replace" profile="unconfined" name="snap-update-ns.mesa-2404" pid=18694 comm="apparmor_parser"
+[  194.481627] audit: type=1400 audit(1797103381.816:267): apparmor="STATUS" operation="profile_replace" profile="unconfined" name="snap.mesa-2404.component-monitor" pid=18695 comm="apparmor_parser"
+[  238.195470] audit: type=1400 audit(1797103425.530:302): apparmor="STATUS" operation="profile_replace" info="same as current profile, skipping" profile="unconfined" name="snap-update-ns.mesa-2404" pid=19350 comm="apparmor_parser"
+[  303.635751] audit: type=1400 audit(1797103490.970:363): apparmor="AUDIT" operation="userns_create" class="namespace" info="Userns create - transitioning profile" profile="unconfined" pid=33000 comm="(ubuntu-insigh)" requested="userns_create" target="unprivileged_userns" execpath="/usr/lib/systemd/systemd-executor"
+[  481.024712] audit: type=1400 audit(1797103668.359:374): apparmor="AUDIT" operation="userns_create" class="namespace" info="Userns create - transitioning profile" profile="unconfined" pid=34072 comm="(ubuntu-insigh)" requested="userns_create" target="unprivileged_userns" execpath="/usr/lib/systemd/systemd-executor"
