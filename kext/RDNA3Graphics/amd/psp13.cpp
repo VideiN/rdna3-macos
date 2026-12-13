@@ -524,6 +524,31 @@ int loadNonPspFw(KmRing &k, const NpPiece *pieces, uint32_t n, uint32_t autoload
 	return kKmOk;
 }
 
+int loadIpFw(KmRing &k, const NpPiece &p, uint64_t stageOff, uint32_t stageMax, NpRecord *rec)
+{
+	if (!rec)
+		return kKmErrArgs;
+	*rec = NpRecord{};
+	if (!k.created || !layoutOk(k) || !aligned(stageOff, 0x1000) || !p.data || !p.size || (p.size & 3) ||
+	    p.size > stageMax)
+		return rec->cmd.status = kKmErrArgs;
+	const KmLayout &l = k.lay;
+	const uint64_t used[5][2] = {{l.ringOff, kRingSize}, {l.cmdOff, kCmdBufSize}, {l.fenceOff, kFenceBufSize},
+	                             {l.smcOff, l.smcMax}, {l.tmrOff, l.tmrMax}};
+	for (const auto &u : used)
+		if (!disjoint(stageOff, stageMax, u[0], u[1]))
+			return rec->cmd.status = kKmErrArgs;
+	rec->fwType = p.fwType;
+	rec->ucodeId = p.ucodeId;
+	rec->size = p.size;
+	rec->mc = l.fbBase + stageOff;
+	if (!k.mem.write(k.mem.ctx, stageOff, p.data, p.size))
+		return rec->cmd.status = kKmErrMem;
+	uint32_t cmd[kCmdDw];
+	prepLoadIpFw(cmd, rec->mc, p.size, p.fwType);
+	return submitCmd(k, cmd, 0, &rec->cmd);
+}
+
 const char *kmStatusName(int s)
 {
 	switch (s) {

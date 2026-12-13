@@ -108,6 +108,11 @@ static_assert(kCsbBytes <= kPage, "CSB must not reach the SET_HW_RESOURCES_1 pag
 static_assert(kCsbOff + kPage <= kHwRes1Off, "CSB / HW_RES_1 overlap");
 static_assert(kUsedHi <= kArenaHi, "layout inside the arena");
 static_assert(kSysDefaultPage % kPage == 0 && kSysDefaultPage + kPage <= kArenaHi, "system-aperture default page");
+// task 023 (answer 023 P2): DMUB windows (VBIOS / mailbox / trace / fw state), [72, 76) MiB of the arena
+constexpr uint64_t kDmubLo = 0x04800000ull, kDmubHi = 0x04C00000ull;
+static_assert(inArena(kDmubLo, kDmubHi - kDmubLo) && kDmubLo >= kSysDefaultPage + kPage, "DMUB inside the arena, after CP");
+static_assert(kDmubHi - kDmubLo <= 4ull << 20 && kDmubLo % kPage == 0 && kDmubHi % kPage == 0, "DMUB 4 MiB, paged");
+static_assert(checkCpuWrite(kDmubLo, kDmubHi - kDmubLo, 0x40000000ull) == kWinOk, "DMUB windows CPU-writable");
 
 constexpr bool blockOk(const Block &b)
 {

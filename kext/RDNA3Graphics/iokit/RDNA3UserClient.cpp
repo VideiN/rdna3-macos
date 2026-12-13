@@ -24,7 +24,7 @@ OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 800;   // 0.8.0
+constexpr uint32_t kKextBuild = 900;   // 0.9.0
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 
 uint64_t nowNs()

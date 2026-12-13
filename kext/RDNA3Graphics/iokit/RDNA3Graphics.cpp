@@ -52,6 +52,7 @@ RDNA3_FW_DECL(gc_11_0_0_mes_2)
 RDNA3_FW_DECL(gc_11_0_0_mes1)
 RDNA3_FW_DECL(gc_11_0_0_imu)
 RDNA3_FW_DECL(gc_11_0_0_rlc)
+RDNA3_FW_DECL(dcn_3_2_0_dmcub)   // task 023: DMUB, loaded by runDcn32 (LOAD_IP_FW 51), not in the autoload list
 #undef RDNA3_FW_DECL
 }
 
@@ -137,6 +138,7 @@ bool RDNA3Graphics::start(IOService *provider)
 		runSdma6();        // GFXHUB VMID0 aperture check -> SDMA0 queue 0 -> NOP+FENCE, COPY+FENCE+TRAP self-test
 		runCp11();         // RS64 CP + doorbells + MES 11 + KIQ / KCQ / KGQ ring tests
 		runUserVm();       // GFXHUB VMIDs 1..7, PT / BO pools, KCQ0 / KGQ0 handed to the N48N user client
+		runDcn32();        // task 023: DCN 3.2 survey (read-only) -> VBIOS -> DMUB -> HPD / AUX / DDC
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
@@ -151,6 +153,7 @@ bool RDNA3Graphics::start(IOService *provider)
 void RDNA3Graphics::stop(IOService *provider)
 {
 	LOG("stop");
+	dcnStop();
 	if (accelClaimed_ && pci_) {
 		pci_->removeProperty("nmxgpu-claimed");
 		accelClaimed_ = false;
@@ -198,6 +201,10 @@ void RDNA3Graphics::stop(IOService *provider)
 void RDNA3Graphics::free()
 {
 	uvmOk_ = false;
+	if (dcnRegs_) {
+		IOFree(dcnRegs_, sizeof(*dcnRegs_));
+		dcnRegs_ = nullptr;
+	}
 	if (vmCtx_) {
 		IOFree(vmCtx_, sizeof(*vmCtx_) * kMaxVmCtx);
 		vmCtx_ = nullptr;
@@ -1785,6 +1792,7 @@ void RDNA3Graphics::runPspAutoload()
 	}
 
 	loadNonPspFw(km_, pieces, L->count, gfxucode::kIdRlcG, regs::kNpFwBufVramOffset, regs::kNpFwBufMax, np);
+	npFwBufUsed_ = np->status == kKmOk ? np->fwBufUsed : 0;
 	for (uint32_t i = 0; i < np->count; i++) {
 		const NpRecord &r = np->rec[i];
 		LOG("autoload: LOAD_IP_FW %-26s type %2u %6u B @0x%llx %s resp.status 0x%08x fence %u/%u wait %u us",

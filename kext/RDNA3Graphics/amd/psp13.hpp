@@ -308,6 +308,9 @@ void prepAutoloadRlc(uint32_t cmd[kCmdDw]);
 // fwBufOff/fwBufMax: VRAM range for the ucodes (must not overlap the ring/cmd/fence/SMC/TMR of k.lay).
 int loadNonPspFw(KmRing &k, const NpPiece *pieces, uint32_t n, uint32_t autoloadAfterId, uint64_t fwBufOff,
                  uint32_t fwBufMax, NpResult *res);
+// One LOAD_IP_FW after the autoload list (task 023: GFX_FW_TYPE_DMUB, as upstream psp_load_non_psp_fw loads it after
+// AUTOLOAD_RLC). The payload is staged at stageOff (4 KiB aligned, same disjointness rules as loadNonPspFw).
+int loadIpFw(KmRing &k, const NpPiece &piece, uint64_t stageOff, uint32_t stageMax, NpRecord *rec);
 
 const char *kmStatusName(int s);
 const char *stageName(int s);

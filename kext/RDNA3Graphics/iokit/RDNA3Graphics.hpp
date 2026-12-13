@@ -34,6 +34,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+#include "amd/dcn32.hpp"
+#include "amd/vbios_obj.hpp"
 #include "amd/gfx11_cp.hpp"
 #include "amd/gfxhub3.hpp"
 #include "amd/gpuvm.hpp"
@@ -139,6 +141,12 @@ private:
 	const char *cpBringup(OSDictionary *cp, OSDictionary *db, OSDictionary *mes, OSDictionary *kcq, OSDictionary *kgq);
 	void cpTeardown(const char *why);
 	void runUserVm();                                    // Phase 2.6 (answer 018): GFXHUB VMIDs 1..7 + pools
+	void runDcn32();        // task 023: DCN 3.2 Stage A survey, C' VBIOS (B DMUB / C HPD-AUX-DDC: RDNA3Dcn32.cpp)
+	bool dcnResolve();
+	void dcnPublishSurvey(OSDictionary *top, const rdna3::dcn32::Survey &s, const rdna3::dcn32::Verdict &v);
+	uint32_t dcnVbios(OSDictionary *top, uint8_t *img, rdna3::vbios::Connector *conn, unsigned *nconn);
+	bool allowWriteDcn(uint32_t dw);
+	void dcnStop();                   // stop(): dmub_dcn32_reset if Stage B released the DMCUB   // allowWrite() counted against kDcnWriteBudget
 	void runFbSlice();      // task 022: clear [976M, 1G) and publish rdna3-fb-{phys,offset,size} on the IOPCIDevice
 	void runAccelClaim();   // task 021: nmxgpu-claimed + registerService on the IOPCIDevice for NMXAccel
 	const char *uvmInit(OSDictionary *d);
@@ -189,7 +197,17 @@ private:
 	static void ioMdelay(void *ctx, uint32_t ms);
 	static bool ioStage(void *ctx, const uint8_t *data, uint32_t len);
 
-	static constexpr unsigned kMaxWriteAllow = 224;   // answer 018: 87 used by 017 + <= 87 user-VM dwords
+	static constexpr unsigned kMaxWriteAllow = 384;   // answer 023: 224 (018) + the DCN sub-budget
+	static constexpr unsigned kDcnWriteBudget = 128;  // answer 023: DCN dwords (dcn32_regs.inc kW + SMUIO ROM_INDEX)
+	unsigned dcnAllowN_ = 0;
+	rdna3::dcn32::Regs *dcnRegs_ = nullptr;          // IOMalloc'd by runDcn32
+	rdna3::dcn32::Verdict dcnVerdict_{};
+	uint32_t vbiosLen_ = 0, vbiosConnectors_ = 0;
+	uint32_t npFwBufUsed_ = 0;                       // runPspAutoload: bytes of the NP fw_buf in use (DMUB stages after)
+	bool dmubBooted_ = false;                         // Stage B ran reset_release (stop() resets the DMCUB)
+	void dcnStageB(OSDictionary *top, const uint8_t *vbios, uint32_t vbiosLen);
+	void dcnStageC(OSDictionary *top, const rdna3::vbios::Connector *conn, unsigned n);
+	void dcnSurveyAgain(OSDictionary *top, const char *key);
 	uint32_t wrAllow_[kMaxWriteAllow] = {};
 	unsigned wrAllowN_ = 0;
 	uint32_t refusedWrites_ = 0;
