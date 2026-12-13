@@ -1,0 +1,249 @@
+From 29e210ea46ac7306b2091972d2c3f461bd42d0a9 Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Sun, 13 Dec 2026 16:45:46 +0900
+Subject: [PATCH 1/2] metal-plugin: NVMTL_RUNTIME_DIR and a bundle-relative
+ libvulkan_radeon.dylib
+
+rdna3-macos: one define (default /Library/GPUBundles/nvmtl) for every runtime file
+path instead of the literal, and libvulkan_radeon.dylib next to the plugin
+executable is preferred over the runtime directory for an AMD GPU.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ NVMTLDevice.m        |  6 ++++++
+ NVMTLLibraryLoad.m   |  8 ++++----
+ NVMTLObjects.m       |  2 +-
+ NVMTLPhxdec.m        |  2 +-
+ NVMTLWSCapture.m     |  4 ++--
+ NVMTLWSPresent.m     | 10 +++++-----
+ nvmtl_headmap_gate.c |  2 +-
+ nvmtl_vk.c           | 35 ++++++++++++++++++++++++++---------
+ 8 files changed, 46 insertions(+), 23 deletions(-)
+
+diff --git a/NVMTLDevice.m b/NVMTLDevice.m
+index 728f6f0..9be8549 100644
+--- a/NVMTLDevice.m
++++ b/NVMTLDevice.m
+@@ -4,6 +4,12 @@
+  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+  */
+ 
++/* rdna3-macos: the directory of the plugin's runtime files (libvulkan_radeon.dylib, libnvmtl_translate.dylib,
++ * air-opt, switches); one define instead of the literal everywhere. */
++#ifndef NVMTL_RUNTIME_DIR
++#define NVMTL_RUNTIME_DIR "/Library/GPUBundles/nvmtl"
++#endif
++
+ #import <Foundation/Foundation.h>
+ #import <IOKit/IOKitLib.h>   // the decode service finds the GPU in the I/O registry (#175)
+ #import <Metal/Metal.h>
+diff --git a/NVMTLLibraryLoad.m b/NVMTLLibraryLoad.m
+index 3da70e4..c1a575c 100644
+--- a/NVMTLLibraryLoad.m
++++ b/NVMTLLibraryLoad.m
+@@ -23,14 +23,14 @@ extern char **environ;
+ void nvlog(const char *fmt, ...);
+ 
+ #import <CommonCrypto/CommonDigest.h>
+-#define NVMTL_AIR_OPT   "/Library/GPUBundles/nvmtl/air-opt"
++#define NVMTL_AIR_OPT   NVMTL_RUNTIME_DIR "/air-opt"
+ #include <unistd.h>
+ static inline const char *nvmtl_pick_ll(const char *staged, const char *dev) {
+     return access(staged, R_OK) == 0 ? staged : dev;
+ }
+ #ifndef NVMTL_XLATE_LIB
+-#define NVMTL_XLATE_LIB nvmtl_pick_ll("/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib", \
+-                                      "/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib")
++#define NVMTL_XLATE_LIB nvmtl_pick_ll(NVMTL_RUNTIME_DIR "/libnvmtl_translate.dylib", \
++                                      NVMTL_RUNTIME_DIR "/libnvmtl_translate.dylib")
+ #endif
+ 
+ typedef int (*nvmtl_translate_fn)(const char *ll, const char *stage, uint8_t **out, size_t *out_len, char *err, size_t err_len);
+@@ -141,7 +141,7 @@ static int nvmtl_xlate_ready(void) {
+ }
+ 
+ #ifndef NVMTL_AIRCACHE_DIR
+-#define NVMTL_AIRCACHE_DIR "/Library/GPUBundles/nvmtl/aircache"
++#define NVMTL_AIRCACHE_DIR NVMTL_RUNTIME_DIR "/aircache"
+ #endif
+ 
+ static _Atomic unsigned long gAirHit, gAirMiss, gAirStored;
+diff --git a/NVMTLObjects.m b/NVMTLObjects.m
+index aa562b1..ba32cd9 100644
+--- a/NVMTLObjects.m
++++ b/NVMTLObjects.m
+@@ -105,7 +105,7 @@ __attribute__((constructor)) static void nvmtl_conf_knobs(void)
+           free(dup); }
+       unsetenv("NVMTL_CONF_SET"); }
+     char recbuf[2048]; size_t recn = 0; recbuf[0] = 0;
+-    FILE *f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r");
++    FILE *f = fopen(NVMTL_RUNTIME_DIR "/nvrm610.conf", "r");
+     if (!f) { if (forgot) nvlog("conf: forgot %u inherited knob(s); no conf file", forgot); return; }
+     char line[512];
+     unsigned took = 0;
+diff --git a/NVMTLPhxdec.m b/NVMTLPhxdec.m
+index 83aefb0..10dd5a3 100644
+--- a/NVMTLPhxdec.m
++++ b/NVMTLPhxdec.m
+@@ -12,7 +12,7 @@ static void nvmtl_phxdec_register(void)
+     dispatch_once(&once, ^{
+         const char *me = getprogname();
+         const char *e = getenv("NVMTL_PHXDEC");
+-        if ((e && e[0] == '0') || access("/Library/GPUBundles/nvmtl/phxdec-off", F_OK) == 0) {
++        if ((e && e[0] == '0') || access(NVMTL_RUNTIME_DIR "/phxdec-off", F_OK) == 0) {
+             nvlog("phxdec: off (NVMTL_PHXDEC=0 or phxdec-off) - not registering in %s", me); return; }
+         if (!strcmp(me, "WindowServer")) return;
+         Dl_info di;
+diff --git a/NVMTLWSCapture.m b/NVMTLWSCapture.m
+index 409d52d..2b64b18 100644
+--- a/NVMTLWSCapture.m
++++ b/NVMTLWSCapture.m
+@@ -26,7 +26,7 @@ static BOOL nvmtl_ws_capture_async_only(void) {
+     static _Atomic int on = 0; static _Atomic uint64_t checked;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (now - atomic_load(&checked) > 1000000000ull) {
+-        struct stat st; atomic_store(&on, stat("/Library/GPUBundles/nvmtl/ws-capture-wait-async-only", &st) == 0);
++        struct stat st; atomic_store(&on, stat(NVMTL_RUNTIME_DIR "/ws-capture-wait-async-only", &st) == 0);
+         atomic_store(&checked, now);
+     }
+     return atomic_load(&on) == 1;
+@@ -47,7 +47,7 @@ static BOOL nvmtl_ws_capture_wait_on(void) {
+     static _Atomic int off = 0; static _Atomic uint64_t checked;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (now - atomic_load(&checked) > 1000000000ull) {
+-        struct stat st; const int v = stat("/Library/GPUBundles/nvmtl/ws-capture-wait-off", &st) == 0;
++        struct stat st; const int v = stat(NVMTL_RUNTIME_DIR "/ws-capture-wait-off", &st) == 0;
+         if (v != atomic_exchange(&off, v)) nvlog("WindowServer capture wait %s (%llu waits so far)", v ? "off (log only)" : "ON", (unsigned long long)g_wscap_waits);
+         atomic_store(&checked, now);
+     }
+diff --git a/NVMTLWSPresent.m b/NVMTLWSPresent.m
+index 8b83bc2..e612429 100644
+--- a/NVMTLWSPresent.m
++++ b/NVMTLWSPresent.m
+@@ -15,7 +15,7 @@ static BOOL nvmtl_ws_swap_nowait_on(void) {
+     static _Atomic int on = 0; static _Atomic uint64_t checked;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (now - atomic_load(&checked) > 1000000000ull) {
+-        struct stat st; const int v = stat("/Library/GPUBundles/nvmtl/ws-swap-nowait", &st) == 0;
++        struct stat st; const int v = stat(NVMTL_RUNTIME_DIR "/ws-swap-nowait", &st) == 0;
+         if (v != atomic_exchange(&on, v)) nvlog("WindowServer swap commit: %s", v ? "waited until submitted only (ws-swap-nowait)" : "waited until complete");
+         atomic_store(&checked, now);
+     }
+@@ -28,7 +28,7 @@ static BOOL nvmtl_ws_screen_wait_on(void) {
+     if (!ws) return NO;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (now - atomic_load(&checked) > 1000000000ull) {
+-        struct stat st; const int v = stat("/Library/GPUBundles/nvmtl/ws-screen-wait", &st) == 0;
++        struct stat st; const int v = stat(NVMTL_RUNTIME_DIR "/ws-screen-wait", &st) == 0;
+         if (v != atomic_exchange(&on, v)) nvlog("WindowServer screen-write wait %s (%llu waits so far)", v ? "ON" : "off", (unsigned long long)g_wsw_waits);
+         atomic_store(&checked, now);
+     }
+@@ -74,7 +74,7 @@ static BOOL nvmtl_ws_gpu_present_on(void) {
+     static _Atomic int on = 0; static _Atomic uint64_t checked;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (now - atomic_load(&checked) > 1000000000ull) {
+-        struct stat st; const int v = stat("/Library/GPUBundles/nvmtl/ws-gpu-present", &st) == 0;
++        struct stat st; const int v = stat(NVMTL_RUNTIME_DIR "/ws-gpu-present", &st) == 0;
+         if (!v && atomic_load(&on)) nvmtl_vk_scanout_stop("ws-gpu-present removed");
+         atomic_store(&on, v); atomic_store(&checked, now);
+     }
+@@ -98,7 +98,7 @@ static long nvmtl_ws_cdcopy_hold_us(void) {
+     static _Atomic long us = 0; static _Atomic uint64_t checked;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (now - atomic_load(&checked) > 1000000000ull) {
+-        long v = 0; FILE *f = fopen("/Library/GPUBundles/nvmtl/ws-cdcopy-hold", "r");
++        long v = 0; FILE *f = fopen(NVMTL_RUNTIME_DIR "/ws-cdcopy-hold", "r");
+         if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
+         if (v < 0 || v > 20000) v = 0;
+         if (v != atomic_exchange(&us, v)) nvlog("ws gpu present: unwaited display commits hold %ld us (ws-cdcopy-hold)", v);
+@@ -181,7 +181,7 @@ static BOOL nvmtl_ws_gpu_async_on(void) {
+     static _Atomic int on = 0; static _Atomic uint64_t checked;
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (now - atomic_load(&checked) > 1000000000ull) {
+-        struct stat st; const int v = stat("/Library/GPUBundles/nvmtl/ws-gpu-present-async", &st) == 0;
++        struct stat st; const int v = stat(NVMTL_RUNTIME_DIR "/ws-gpu-present-async", &st) == 0;
+         if (v != atomic_exchange(&on, v)) nvlog("ws gpu present: async %s", v ? "ON (WindowServer no longer waits for its swap commit)" : "off");
+         atomic_store(&checked, now);
+     }
+diff --git a/nvmtl_headmap_gate.c b/nvmtl_headmap_gate.c
+index 918bba4..19c97e0 100644
+--- a/nvmtl_headmap_gate.c
++++ b/nvmtl_headmap_gate.c
+@@ -15,7 +15,7 @@ static int nvmtl_hm_mode(void) {
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (now - atomic_load(&checked) > 1000000000ull) {
+         char buf[32] = { 0 }; int exists = 0;
+-        FILE *f = fopen("/Library/GPUBundles/nvmtl/ws-headmap", "r");
++        FILE *f = fopen(NVMTL_RUNTIME_DIR "/ws-headmap", "r");
+         if (f) { exists = 1; if (!fgets(buf, sizeof buf, f)) buf[0] = 0; fclose(f); }
+         const int m = nvmtl_hm_mode_parse(exists, buf);
+         if (m != atomic_exchange(&nvmtl_hm_mode_v, m))
+diff --git a/nvmtl_vk.c b/nvmtl_vk.c
+index c4346a0..e059909 100644
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -61,8 +61,8 @@ static pthread_mutex_t g_gpu_clock_lock = PTHREAD_MUTEX_INITIALIZER;
+ static inline const char *nvmtl_pick_vk(const char *staged, const char *dev) {
+     return access(staged, R_OK) == 0 ? staged : dev;
+ }
+-#define NVMTL_LOADER nvmtl_pick_vk("/Library/GPUBundles/nvmtl/libvulkan.dylib", \
+-                                   "/Library/GPUBundles/nvmtl/libvulkan.dylib")
++#define NVMTL_LOADER nvmtl_pick_vk(NVMTL_RUNTIME_DIR "/libvulkan.dylib", \
++                                   NVMTL_RUNTIME_DIR "/libvulkan.dylib")
+ /*
+  * The Vulkan driver under this process's Metal device follows the GPU it runs on: NVK for NVIDIA (the NVAccel
+  * accelerator), RADV for AMD and ANV for Intel (NMXAccel, the accelerator for the GPUs NMXGPU drives).
+@@ -104,18 +104,35 @@ uint16_t nvmtl_vk_vendor(void)
+ }
+ static const char *nvmtl_vk_icd_json(void) {
+     switch (nvmtl_vk_vendor()) {
+-    case 0x1002: return "/Library/GPUBundles/nvmtl/radeon_icd.json";
+-    case 0x8086: return "/Library/GPUBundles/nvmtl/intel_icd.json";
+-    default:     return "/Library/GPUBundles/nvmtl/nvk_icd.json";
++    case 0x1002: return NVMTL_RUNTIME_DIR "/radeon_icd.json";
++    case 0x8086: return NVMTL_RUNTIME_DIR "/intel_icd.json";
++    default:     return NVMTL_RUNTIME_DIR "/nvk_icd.json";
+     }
+ }
+ #define NVMTL_ICD    nvmtl_vk_icd_json()
+ static inline const char *nvmtl_icd_lib_path(void) {
+     const char *e = getenv("NVMTL_ICD_LIB"); if (e && access(e, R_OK) == 0) return e;
++    if (nvmtl_vk_vendor() == 0x1002) {
++        /* rdna3-macos: a libvulkan_radeon.dylib next to the plugin executable (bundle-relative) wins */
++        static char bundled[PATH_MAX]; static int have = -1;
++        if (have < 0) {
++            Dl_info info; have = 0;
++            if (dladdr((const void *)&nvmtl_icd_lib_path, &info) && info.dli_fname) {
++                const char *slash = strrchr(info.dli_fname, '/');
++                size_t n = slash ? (size_t)(slash - info.dli_fname) : 0;
++                if (n && n + sizeof("/libvulkan_radeon.dylib") <= sizeof bundled) {
++                    memcpy(bundled, info.dli_fname, n);
++                    memcpy(bundled + n, "/libvulkan_radeon.dylib", sizeof("/libvulkan_radeon.dylib"));
++                    have = access(bundled, R_OK) == 0;
++                }
++            }
++        }
++        if (have) return bundled;
++    }
+     switch (nvmtl_vk_vendor()) {
+-    case 0x1002: return "/Library/GPUBundles/nvmtl/libvulkan_radeon.dylib";
+-    case 0x8086: return "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib";
+-    default:     return "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib";
++    case 0x1002: return NVMTL_RUNTIME_DIR "/libvulkan_radeon.dylib";
++    case 0x8086: return NVMTL_RUNTIME_DIR "/libvulkan_intel.dylib";
++    default:     return NVMTL_RUNTIME_DIR "/libvulkan_nouveau.dylib";
+     }
+ }
+ #define NVMTL_ICD_LIB nvmtl_icd_lib_path()
+@@ -4668,7 +4685,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
+     if (!looked) {
+ 
+         const char *path = getenv("NVMTL_NVK_DYLIB");
+-        void *h = dlopen(path && *path ? path : "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib",
++        void *h = dlopen(path && *path ? path : NVMTL_RUNTIME_DIR "/libvulkan_nouveau.dylib",
+                          RTLD_NOW | RTLD_LOCAL);
+         looked = 1;
+         if (!h) nvlog("sass dispatch: cannot open NVK: %s", dlerror());
+-- 
+2.53.0
+

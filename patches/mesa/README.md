@@ -13,6 +13,9 @@ Apply in order, with `git am`:
    `tcc_disabled_mask` 0, 96 MiB MALL, `GB_ADDR_CONFIG` 0x545, CP firmware ME 0x9a6 / PFP 0xa50 / MEC 0xa78,
    one GFX + one compute ring) as the default device, marketing name "AMD Radeon RX 7900 XTX".
 3. `0019-radv-darwin-open-the-RDNA3Graphics-service-by-default.patch`: open the `RDNA3Graphics` IOService by default.
+4. `0020-radv-darwin-no-vram-roundup.patch`: on Darwin, `ac_fill_memory_info` takes the kext's VRAM size as is
+   instead of rounding it up to 256 MiB (`fix_vram_size`), which had invented a 144 MiB non-visible DEVICE_LOCAL heap
+   on top of RDNA3Graphics' 880 MiB.
 
 ```
 git init mesa && cd mesa
@@ -25,4 +28,4 @@ Build (macOS x86_64; meson >= 1.4, Python >= 3.10 with mako / pyyaml / markupsaf
 glslangValidator): Vermilion `scripts/build/radv.sh` options (`-Dvulkan-drivers=amd -Dllvm=disabled
 -Dgallium-drivers= -Dplatforms= ...`), `ninja src/amd/vulkan/libvulkan_radeon.dylib`, `codesign -fs -`.
 
-License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018/0019; see `THIRD_PARTY_NOTICES.md`).
+License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0020; see `THIRD_PARTY_NOTICES.md`).

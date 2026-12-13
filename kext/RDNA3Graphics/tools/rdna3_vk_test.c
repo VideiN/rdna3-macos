@@ -28,9 +28,11 @@
 #include <string.h>
 #include <time.h>
 
+#ifndef RDNA3_VK_COMMON_ONLY
 #include "shaders/scale.comp.spv.h"
 #include "shaders/tri.frag.spv.h"
 #include "shaders/tri.vert.spv.h"
+#endif
 
 static int g_pass, g_fail;
 #define EXPECT(cond, ...)                                                                                              \
@@ -379,8 +381,17 @@ static bool test1(struct ctx *c)
 		       c->mp.memoryTypes[i].propertyFlags);
 	printf("  RDNA3HEAPS device_local_mib=%llu host_mib=%llu\n", (unsigned long long)(local >> 20),
 	       (unsigned long long)(host >> 20));
-	EXPECT(local >= (512ull << 20) && local <= (24576ull << 20), "device-local heaps %llu MiB",
-	       (unsigned long long)(local >> 20));
+	// patch 0020: exactly the kext's 880 MiB of allocatable VRAM, no phantom non-visible heap
+	EXPECT(local == (880ull << 20), "device-local heaps %llu MiB (want 880)", (unsigned long long)(local >> 20));
+	for (uint32_t h = 0; h < c->mp.memoryHeapCount; h++) {
+		if (!(c->mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+			continue;
+		bool vis = false;
+		for (uint32_t i = 0; i < c->mp.memoryTypeCount; i++)
+			vis |= c->mp.memoryTypes[i].heapIndex == h &&
+			       (c->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+		EXPECT(vis, "device-local heap %u has no host-visible type (phantom heap)", h);
+	}
 	EXPECT(host > 0, "no host heap");
 
 	uint32_t nq = 0;
@@ -467,6 +478,7 @@ out:
 	return g_fail == f0 && c->dev;
 }
 
+#ifndef RDNA3_VK_COMMON_ONLY
 // ---- Test 2: compute ----------------------------------------------------------------------------------------------
 
 #define N_ELEMS 1024u
@@ -903,3 +915,4 @@ int main(int argc, char **argv)
 	dlclose(h);
 	return ok && !g_fail ? 0 : 1;
 }
+#endif /* RDNA3_VK_COMMON_ONLY */

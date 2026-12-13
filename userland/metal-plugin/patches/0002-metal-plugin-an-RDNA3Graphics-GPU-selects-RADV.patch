@@ -1,0 +1,33 @@
+From be3c407bb1f79ce74021f65ed7e0bba1b98663c1 Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Sun, 13 Dec 2026 16:45:54 +0900
+Subject: [PATCH 2/2] metal-plugin: an RDNA3Graphics GPU selects RADV
+
+rdna3-macos: nvmtl_vk_vendor() picked NVIDIA (NVK) whenever neither NVAccel nor
+NMXAccel was registered. Before our accelerator exists (Phase 4), the
+RDNA3Graphics service's PCI parent (vendor 0x1002) selects RADV.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ nvmtl_vk.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/nvmtl_vk.c b/nvmtl_vk.c
+index e059909..0ac4543 100644
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -99,6 +99,11 @@ uint16_t nvmtl_vk_vendor(void)
+     s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+     uint16_t v = s ? nvmtl_pci_vendor_of(s) : 0;
+     if (s) IOObjectRelease(s);
++    if (!v) {
++        /* rdna3-macos: no NMXAccel yet (Phase 4); the RDNA3Graphics kext on an AMD GPU means RADV */
++        s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RDNA3Graphics"));
++        if (s) { v = nvmtl_pci_vendor_of(s); IOObjectRelease(s); }
++    }
+     g_vendor = (v == 0x1002 || v == 0x8086) ? v : 0x10de;
+     return g_vendor;
+ }
+-- 
+2.53.0
+

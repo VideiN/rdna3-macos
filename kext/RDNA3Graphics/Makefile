@@ -135,6 +135,25 @@ $(BUILD)/rdna3_vk_test: tools/rdna3_vk_test.c $(SPV_HDRS)
 	xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror -I$(MESA_DIR)/include -Itools tools/rdna3_vk_test.c -o $@
 vk_test: $(BUILD)/rdna3_vk_test
 .PHONY: shaders vk_test
+
+# Phase 3.2 (task 020): MSL through the Metal plugin's shader pipeline. The .air files are built here with Apple's
+# metal compiler (Metal Toolchain component) and never committed; rdna3_msl_test reads them at run time (--air).
+MSL_SRCS = tools/shaders/add.metal tools/shaders/tri.metal
+MSL_AIRS = $(patsubst tools/shaders/%.metal,$(BUILD)/%.air,$(MSL_SRCS))
+$(BUILD)/%.air: tools/shaders/%.metal
+	@mkdir -p $(BUILD)
+	xcrun -sdk macosx metal -c $< -o $@
+$(BUILD)/rdna3_msl_test: tools/rdna3_msl_test.m tools/rdna3_vk_test.c $(MSL_AIRS)
+	@test -n "$(MESA_DIR)" || { echo "set MESA_DIR (Mesa tree with include/vulkan)"; exit 1; }
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -I$(MESA_DIR)/include -Itools tools/rdna3_msl_test.m \
+		-framework Foundation -o $@
+$(BUILD)/rdna3_mtl_probe: tools/rdna3_mtl_probe.m
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_mtl_probe.m -framework Foundation -framework Metal -o $@
+msl_test: $(BUILD)/rdna3_msl_test
+mtl_probe: $(BUILD)/rdna3_mtl_probe
+.PHONY: msl_test mtl_probe
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)

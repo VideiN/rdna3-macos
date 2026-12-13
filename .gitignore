@@ -31,3 +31,9 @@ third_party/mesa/
 *.dylib
 *.spv
 patches/mesa/*.orig
+
+# userland build outputs, never committed (task 020)
+target/
+*.air
+*.metallib
+*.bundle

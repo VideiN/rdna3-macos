@@ -113,11 +113,38 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Mesa RADV Darwin patches (MIT, as Mesa)
 
-`patches/mesa/0018` and `0019` (rdna3-macos, MIT) apply on top of Mesa `f5cb8ee0` plus Vermilion's
+`patches/mesa/0018`, `0019` and `0020` (rdna3-macos, MIT) apply on top of Mesa `f5cb8ee0` plus Vermilion's
 `patches/mesa/0001..0017`, which this repository references but does not copy. Those 17 patches are MIT, as Mesa:
 `0001..0009` are Cobalt64's Navi48-MacOS RADV Darwin backend (`LICENSES/MIT-Cobalt64.txt`; the same work is in
 `twhippp/7000-macos` `mesa-patches/`), `0010..0017` are Vermilion's (`LICENSES/MIT-Vermilion.txt`). The Mesa tree and
 the built `libvulkan_radeon.dylib` are not committed. `kext/RDNA3Graphics/tools/rdna3_vk_test.c` uses only the Khronos
 Vulkan headers from the Mesa tree at build time (Apache-2.0 OR MIT, not copied).
+
+## Shader translator `libnvmtl_translate.dylib` (LGPL-3.0-or-later) — referenced, not copied
+
+`userland/translator/` points at Vermilion (https://github.com/leolivm/vermilion.git, commit
+`9f138ed265c7c6e2bee3f239e72534fa3d1e7482`) `src/translator`, unmodified: the `metal2vulkan` core (NullMoth
+`nvidia-macos-driver` tag `v2.6.5`; upstream https://github.com/steelbrain/metal2vulkan, Anees Iqbal) and the
+`nvmtl_translate` wrapper with Vermilion's passes. It carries the LGPL 3.0 and GPL 3.0 texts shipped with that source
+(`userland/translator/LICENSE`, `COPYING`; `LICENSES/LGPL-3.0-or-later.txt`, `LICENSES/GPL-3.0-only.txt`), a sha256
+manifest of the 418 source files, and an MIT `build.sh`. The library is built from that source and only `dlopen`ed
+(by `rdna3_msl_test` and the Metal plugin), never linked or committed; it can be rebuilt and replaced.
+
+## Metal plugin `NVMTLDriver` (PolyForm-Noncommercial-1.0.0) — referenced, patched, not copied
+
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+
+`userland/metal-plugin/` points at Vermilion `src/metal-plugin` (same commit): NullMoth Systems' NVIDIA Metal plugin
+with Vermilion's changes, PolyForm-Noncommercial-1.0.0 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`,
+`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0002` are
+rdna3-macos changes to that source (`NVMTL_RUNTIME_DIR`, a bundle-relative `libvulkan_radeon.dylib`, an RDNA3Graphics
+GPU selects RADV) and are distributed under the same PolyForm Noncommercial license with the Required Notice. The
+built bundle is not committed. `kext/RDNA3Graphics/tools/rdna3_msl_test.m` reproduces two of the plugin's conventions
+(the 12-word `metal2vulkan_dispatch_region` push constant and SpecId 0..2 for the threadgroup size; the negative-height
+viewport) from reading it; it copies no plugin code.
+
+`kext/RDNA3Graphics/tools/rdna3_msl_test.m` also calls Apple's `libLLVM.dylib` (GPUCompiler.framework, in the macOS
+dyld shared cache) through its public LLVM-C API at run time, and its `.metal` shaders are compiled by Apple's `metal`
+(Xcode Metal Toolchain); neither is redistributed.
 
 Full license texts: [`LICENSES/`](LICENSES/) (summary in [`LICENSE`](LICENSE)).

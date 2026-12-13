@@ -1,0 +1,37 @@
+From 4908b355a2385751f03149febc3d0b817086d76c Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Sun, 13 Dec 2026 16:43:10 +0900
+Subject: [PATCH] radv/darwin: no 256 MiB VRAM round-up on Darwin
+
+The kext reports the exact allocatable VRAM. fix_vram_size() rounds it up to a
+multiple of 256 MiB for Linux's underreported sizes; on RDNA3Graphics (880 MiB
+visible) that invented a 144 MiB non-visible DEVICE_LOCAL heap that no
+allocation could be served from.
+
+SPDX-License-Identifier: MIT
+---
+ src/amd/common/ac_gpu_info.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 132a505..e2b5f49 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -554,7 +554,14 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
+ {
+    /* Note: usable_heap_size values can be random and can't be relied on. */
+    info->gart_size_kb = DIV_ROUND_UP(meminfo->gtt.total_heap_size, 1024);
++#ifdef __APPLE__
++   /* Darwin: the N48N kext reports the exact allocatable VRAM (RDNA3Graphics: 880 MiB visible, none hidden). The
++    * 256 MiB round-up below exists for Linux's underreported sizes; here it would invent a non-visible VRAM heap
++    * (144 MiB on RDNA3Graphics) that no allocation can be served from. */
++   info->vram_size_kb = DIV_ROUND_UP(meminfo->vram.total_heap_size, 1024);
++#else
+    info->vram_size_kb = DIV_ROUND_UP(fix_vram_size(meminfo->vram.total_heap_size), 1024);
++#endif
+    info->vram_vis_size_kb = DIV_ROUND_UP(meminfo->cpu_accessible_vram.total_heap_size, 1024);
+    /* Add some margin of error, though this shouldn't be needed in theory. */
+    info->all_vram_visible = info->vram_size_kb * 0.9 < info->vram_vis_size_kb;
+-- 
+2.53.0
+
