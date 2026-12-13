@@ -19,6 +19,7 @@ Source: the Vermilion project, `src/vermilion-boot` and `tools/phxctl` (MIT part
 | `kext/RDNA3Graphics/tools/rdna3_submit_test.c` | `tools/phxctl/submit_test.c` | adapted test flow |
 | `kext/RDNA3Graphics/amd/dcn32_ddc.{hpp,cpp}` | `src/vermilion-boot/PhxDdc.h`, `PhxEdid.h`, `PhxDpcd.h` | adapted: DP AUX / DC_I2C / EDID / DPCD, VBIOS-driven connectors, upstream AUX init |
 | `kext/RDNA3Graphics/amd/vbios_obj.hpp` | `src/vermilion-boot/PhxVbios.h` | adapted: ATOM display-object table parser, part number, UNIPHY0..3 rule |
+| `kext/RDNA3Graphics/iokit/RDNA3FBSquatter.cpp` + its `Info.plist` personality | `src/vermilion-boot/phx_classes.cpp` (PhxFBSquatter), `src/vermilion-boot/Info.plist` | adapted: holds the `IOFramebuffer` match category on 1002:744c (score 30000) so IONDRVFramebuffer never starts; backs off on boot-args instead of the one-shot `phxfb-squat` NVRAM arming |
 | `kext/RDNA3Graphics/amd/dcn32_dplink.{hpp,cpp}` | `src/vermilion-boot/PhxDpLink.h` | adapted: 8b/10b CR / EQ loop shape and the DMUB `DIG1_TRANSMITTER_CONTROL` v1_7 layout; the C3 PHY SRAM loader (`PhxC3Load.h`) is not used (task 024 relies on the firmware's own loader) |
 
 Not used in the kext, by design: the PolyForm-Noncommercial parts (`src/vermilion-accel`, `src/metal-plugin`,

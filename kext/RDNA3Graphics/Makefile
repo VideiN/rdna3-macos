@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.10.0
+VERSION  = 0.10.1
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -24,7 +24,8 @@ GEN      = $(BUILD)/gen
 
 SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
            amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/gfx11_cp.cpp amd/mes11.cpp amd/gpuvm.cpp \
-           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp iokit/RDNA3Dcn32.cpp
+           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp iokit/RDNA3Dcn32.cpp \
+           iokit/RDNA3FBSquatter.cpp
 SRCS_C   = iokit/kmod_info.c
 OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
            $(BUILD)/obj/gen/smu_13_0_0_fw.o $(GFX_OBJS)
@@ -181,6 +182,7 @@ metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosur
 .PHONY: msl_test mtl_probe metal_tests
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn
+	python3 tools/check_infoplist.py Info.plist
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
 	./$(BUILD)/test_gfx $(FW)
 	./$(BUILD)/test_smu
