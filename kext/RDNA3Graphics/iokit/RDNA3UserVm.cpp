@@ -157,6 +157,34 @@ const char *RDNA3Graphics::uvmInit(OSDictionary *d)
 	}
 	if (!ok)
 		return "GC VM offset check failed";
+	// Task 019: harvest / RB / TCC (read only) and SMUIO GOLDEN_TSC. A failed check costs only these, never the VM.
+	static_assert(regs::kHarvestRegCount <= sizeof(harvestDw_) / sizeof(harvestDw_[0]), "harvestDw_");
+	bool hok = true;
+	for (unsigned i = 0; i < regs::kHarvestRegCount; i++) {
+		const regs::RegDef &r = regs::kHarvestRegDefs[i];
+		hok &= resolve(*regs_, r.hwId, r.seg, r.local, r.expectDword, &harvestDw_[i]);
+	}
+	if (hok)
+		for (unsigned i = 0; i < regs::kHarvestRegCount; i++) {
+			const uint32_t v = rreg32(harvestDw_[i]);
+			dHex(d, regs::kHarvestRegDefs[i].name, v);
+			LOG("uvm: harvest %-28s 0x%08x", regs::kHarvestRegDefs[i].name, v);
+		}
+	dBool(d, "harvest_regs_ok", hok);
+	uint32_t tsc[regs::kTscRegCount] = {};
+	bool tok = true;
+	for (unsigned i = 0; i < regs::kTscRegCount; i++) {
+		const regs::RegDef &r = regs::kTscRegDefs[i];
+		tok &= resolve(*regs_, r.hwId, r.seg, r.local, r.expectDword, &tsc[i]);
+	}
+	tok &= tsc[1] == tsc[0] + 1;
+	tscUpperDw_ = tok ? tsc[0] : 0;
+	dBool(d, "golden_tsc_ok", tok);
+	if (tok) {
+		const uint32_t hi = rreg32(tsc[0]), lo = rreg32(tsc[1]);
+		dNum(d, "golden_tsc_upper_dw", tsc[0]);
+		dNum(d, "golden_tsc_boot", (uint64_t)hi << 32 | lo, 64);
+	}
 	uvmFaultDw_ = hr.faultStatus;
 	uvmFaultCntlDw_ = hr.faultCntl;
 	uvmGrbmStatusDw_ = c.r.grbmStatus;
@@ -863,7 +891,7 @@ IOReturn RDNA3Graphics::uvmReadRegs(uint32_t first, uint32_t count, uint32_t *ou
 	                            uvmDw_[4] /* FAULT_ADDR_LO32 */, uvmDw_[5] /* FAULT_ADDR_HI32 */, uvmDw_[9] /* GB_ADDR_CONFIG */,
 	                            uvmDw_[3] /* GCVM_L2_STATUS */};
 	for (uint32_t i = 0; i < count; i++) {
-		bool ok = false;
+		bool ok = gpuvm::tscWindow(tscUpperDw_, first + i, 1);
 		for (uint32_t a : allowed) ok |= a && a == first + i;
 		if (!ok)
 			return kIOReturnNotPermitted;
@@ -871,6 +899,11 @@ IOReturn RDNA3Graphics::uvmReadRegs(uint32_t first, uint32_t count, uint32_t *ou
 	for (uint32_t i = 0; i < count; i++)
 		out[i] = rreg32(first + i);
 	return kIOReturnSuccess;
+}
+
+bool RDNA3Graphics::uvmTscWindow(uint64_t first, uint64_t count) const
+{
+	return uvmOk_ && gpuvm::tscWindow(tscUpperDw_, first, count);
 }
 
 uint32_t RDNA3Graphics::uvmFaultStatus(uint32_t *addrLo, uint32_t *addrHi)

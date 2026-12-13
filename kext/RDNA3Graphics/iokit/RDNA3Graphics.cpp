@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// RDNA3Graphics — Phases 1.0-2.6. See RDNA3Graphics.hpp.
+// RDNA3Graphics — Phases 1.0-3.1. See RDNA3Graphics.hpp.
 #include "RDNA3Graphics.hpp"
 
 #include <IOKit/IOLib.h>

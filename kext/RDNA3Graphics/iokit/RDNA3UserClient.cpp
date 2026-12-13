@@ -24,7 +24,7 @@ OSDefineMetaClassAndStructors(RDNA3UserClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 600;   // 0.6.0
+constexpr uint32_t kKextBuild = 601;   // 0.6.1
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 
 uint64_t nowNs()
@@ -247,7 +247,8 @@ IOReturn RDNA3UserClient::doReadRegs(IOExternalMethodArguments *a)
 	if (count < 1 || count > 16 || a->scalarInput[2] != 0xFFFFFFFFull || a->structureOutputSize != count * 4 ||
 	    a->scalarInput[0] > 0xFFFFFFFFull)
 		return kIOReturnBadArgument;
-	if (!privileged_)
+	// answer 019: every client may read SMUIO GOLDEN_TSC (Mesa AMDGPU_INFO_TIMESTAMP); the rest stays admin-only
+	if (!privileged_ && !owner_->uvmTscWindow(a->scalarInput[0], count))
 		return kIOReturnNotPrivileged;
 	return owner_->uvmReadRegs((uint32_t)a->scalarInput[0], (uint32_t)count, static_cast<uint32_t *>(a->structureOutput));
 }

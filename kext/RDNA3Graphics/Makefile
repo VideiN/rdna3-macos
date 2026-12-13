@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.6.0
+VERSION  = 0.6.1
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -109,6 +109,7 @@ $(BUILD)/test_mes: $(MES_SRCS) amd/mes11.hpp $(CP_HDRS)
 	$(HOSTCXX) $(HOSTFLAGS) $(MES_SRCS) -o $@
 LINUX_REF ?= $(HOME)/.cache/rdna3-ref/linux-ref
 GC_OFFSET_H = $(LINUX_REF)/gc_11_0_0_offset.h
+SMUIO_OFFSET_H = $(LINUX_REF)/smuio_13_0_6_offset.h
 VM_SRCS = tools/test_vm.cpp amd/gpuvm.cpp amd/gfx11_cp.cpp
 $(BUILD)/test_vm: $(VM_SRCS) amd/gpuvm.hpp amd/vm_tables.hpp amd/n48n_abi.h $(CP_HDRS)
 	@mkdir -p $(BUILD)
@@ -120,6 +121,20 @@ $(BUILD)/rdna3_submit_test: tools/rdna3_submit_test.c tools/fd3_shader.h amd/n48
 	    -framework CoreFoundation -o $@
 submit_test: $(BUILD)/rdna3_submit_test
 .PHONY: submit_test
+# Phase 3.1 (task 019): SPIR-V headers (glslangValidator, committed) and the loader-free Vulkan test (macOS).
+# MESA_DIR provides include/vulkan only; the ICD is passed at run time (--icd).
+GLSLANG ?= glslangValidator
+SHADERS  = tools/shaders/scale.comp tools/shaders/tri.vert tools/shaders/tri.frag
+SPV_HDRS = $(SHADERS:%=%.spv.h)
+tools/shaders/%.spv.h: tools/shaders/%
+	$(GLSLANG) -V --target-env vulkan1.1 --vn $(subst .,_,$(notdir $<)) -o $@ $<
+shaders: $(SPV_HDRS)
+$(BUILD)/rdna3_vk_test: tools/rdna3_vk_test.c $(SPV_HDRS)
+	@test -n "$(MESA_DIR)" || { echo "set MESA_DIR (Mesa tree with include/vulkan)"; exit 1; }
+	@mkdir -p $(BUILD)
+	xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror -I$(MESA_DIR)/include -Itools tools/rdna3_vk_test.c -o $@
+vk_test: $(BUILD)/rdna3_vk_test
+.PHONY: shaders vk_test
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
@@ -128,7 +143,7 @@ test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_
 	./$(BUILD)/test_sdma
 	./$(BUILD)/test_cp $(FW)
 	./$(BUILD)/test_mes
-	./$(BUILD)/test_vm $(GC_OFFSET_H)
+	./$(BUILD)/test_vm $(GC_OFFSET_H) $(SMUIO_OFFSET_H)
 	./$(BUILD)/test_discovery $(GOLDEN)
 	./$(BUILD)/test_discovery $(GOLDEN) --emit > $(BUILD)/emit_selftest.log
 	python3 tools/verify_discovery.py $(BUILD)/emit_selftest.log $(GOLDEN)

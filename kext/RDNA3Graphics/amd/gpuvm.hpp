@@ -164,6 +164,12 @@ static_assert(kLocalCtx0Cntl + kGoldenGcBase0 == 0x28E8 && kLocalCtx0BaseLo + kG
 // ---- canonical VA (Vermilion phx_globals vaCanonical / phx_queue cva) -------------------------------------------
 constexpr uint64_t kVaMask = (1ull << 48) - 1;
 constexpr bool vaCanonical(uint64_t va) { return (va >> 47) == 0 || (va >> 47) == 0x1FFFF; }
+// Phase 3.1 (answer 019): a non-privileged ReadRegs may read only SMUIO GOLDEN_TSC, i.e. 1..2 dwords strictly inside
+// [upper, upper + 2). upper == 0 (unresolved) allows nothing.
+constexpr bool tscWindow(uint32_t upper, uint64_t first, uint64_t count)
+{
+	return upper != 0 && count >= 1 && count <= 2 && first >= upper && first + count <= uint64_t(upper) + 2;
+}
 constexpr uint64_t canonical(uint64_t va48)
 {
 	return (va48 & (1ull << 47)) ? (va48 | 0xFFFF000000000000ull) : (va48 & kVaMask);

@@ -110,3 +110,14 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Mesa RADV Darwin patches (MIT, as Mesa)
+
+`patches/mesa/0018` and `0019` (rdna3-macos, MIT) apply on top of Mesa `f5cb8ee0` plus Vermilion's
+`patches/mesa/0001..0017`, which this repository references but does not copy. Those 17 patches are MIT, as Mesa:
+`0001..0009` are Cobalt64's Navi48-MacOS RADV Darwin backend (`LICENSES/MIT-Cobalt64.txt`; the same work is in
+`twhippp/7000-macos` `mesa-patches/`), `0010..0017` are Vermilion's (`LICENSES/MIT-Vermilion.txt`). The Mesa tree and
+the built `libvulkan_radeon.dylib` are not committed. `kext/RDNA3Graphics/tools/rdna3_vk_test.c` uses only the Khronos
+Vulkan headers from the Mesa tree at build time (Apache-2.0 OR MIT, not copied).
+
+Full license texts: [`LICENSES/`](LICENSES/) (summary in [`LICENSE`](LICENSE)).

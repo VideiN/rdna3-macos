@@ -1,0 +1,18 @@
+# rdna3-macos — licenses
+
+rdna3-macos combines its own code with code reused from other projects. Each part below names its license; the full
+texts are in [`LICENSES/`](LICENSES/). Per-file origins and changes are listed in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+| Part | License |
+|---|---|
+| Everything not listed below (the `RDNA3Graphics` kext, its tools and tests, `patches/mesa/0018`+) | MIT, rdna3-macos contributors ([`LICENSES/MIT.txt`](LICENSES/MIT.txt)) |
+| Files adapted from Vermilion (`vm_tables.hpp`, `gpuvm.*`, `RDNA3UserVm.cpp`, `RDNA3UserClient.*`, `fd3_shader.h`, `rdna3_submit_test.c`) | MIT, Vermilion contributors ([`LICENSES/MIT-Vermilion.txt`](LICENSES/MIT-Vermilion.txt)) |
+| `kext/RDNA3Graphics/amd/n48n_abi.h` (N48N ABI, via Vermilion from nullarc) | MIT (or, at your option, GPL-2.0-only under nullarc's terms) ([`LICENSES/MIT-nullarc.txt`](LICENSES/MIT-nullarc.txt)) |
+| Mesa RADV Darwin backend patches 0001..0009 (Cobalt64 / Navi48-MacOS), applied from Vermilion `patches/mesa` | MIT, as Mesa ([`LICENSES/MIT-Cobalt64.txt`](LICENSES/MIT-Cobalt64.txt)) |
+| Mesa patches 0010..0017 (Vermilion), applied from Vermilion `patches/mesa` | MIT, as Mesa ([`LICENSES/MIT-Vermilion.txt`](LICENSES/MIT-Vermilion.txt)) |
+| Register headers and values derived from AMD's `amdgpu` headers (reference only, not copied) | MIT, AMD ([`LICENSES/MIT-AMD.txt`](LICENSES/MIT-AMD.txt)) |
+| `kext/RDNA3Graphics/amd/n48n_abi.h` user-client layouts (Vermilion `PhxNativeABI.h`, after Cobalt64's `navi48-bringup`) | additionally BSD-3-Clause, the Navi48 project ([`LICENSES/BSD-3-Clause-navi48-bringup.txt`](LICENSES/BSD-3-Clause-navi48-bringup.txt)) |
+
+Not part of this repository: AMD firmware blobs (`third_party/firmware/navi31/*.bin`, AMD's own license, never
+committed), the Mesa source tree, and the read-only reference checkouts under `third_party/ref-*`.

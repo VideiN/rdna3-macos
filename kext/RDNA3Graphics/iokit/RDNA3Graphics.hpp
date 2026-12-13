@@ -75,6 +75,7 @@ public:
 	uint64_t uvmBar0Phys() const { return bar0_.phys; }
 	void uvmFillInfo(phxn_info *inf);                         // device part of QUERYINFO
 	IOReturn uvmReadRegs(uint32_t first, uint32_t count, uint32_t *out);   // read-only allowlist
+	bool uvmTscWindow(uint64_t first, uint64_t count) const;               // non-privileged GOLDEN_TSC window
 	uint32_t uvmFaultStatus(uint32_t *addrLo, uint32_t *addrHi);
 	void uvmGttAccount(int64_t delta);
 	uint64_t uvmGttUsed() const { return (uint64_t)uvmGttUsed_; }
@@ -239,6 +240,8 @@ private:
 	rdna3::gpuvm::VmidRegs vmidRegs_[8] = {};      // index = hardware VMID (1..7 used)
 	uint32_t uvmDw_[16] = {};                       // kVmRegDefs order
 	uint32_t diagDw_[24] = {};                      // kDiagRegDefs order
+	uint32_t harvestDw_[8] = {};                    // kHarvestRegDefs order (read only, task 019)
+	uint32_t tscUpperDw_ = 0;                       // SMUIO GOLDEN_TSC_COUNT_UPPER, 0 = unresolved (no TSC reads)
 	IOBufferMemoryDescriptor *faultPage_ = nullptr; // fault default page (system memory, Option A)
 	uint64_t faultPagePa_ = 0;
 	uint32_t uvmHubWrites_ = 0;

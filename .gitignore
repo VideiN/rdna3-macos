@@ -24,3 +24,10 @@ bridge/artifacts/
 
 # reference only, never committed (task 017)
 third_party/ref-vermilion/
+
+# reference / scratch only, never committed (task 019)
+third_party/ref-7000-macos/
+third_party/mesa/
+*.dylib
+*.spv
+patches/mesa/*.orig

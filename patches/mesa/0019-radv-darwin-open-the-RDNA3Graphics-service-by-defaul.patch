@@ -1,0 +1,68 @@
+From a470b436b80b0475107234e0e49cff6450e73b9c Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Sun, 13 Dec 2026 16:26:16 +0900
+Subject: [PATCH 19/19] radv/darwin: open the RDNA3Graphics service by default
+
+RDNA3Graphics.kext (rdna3-macos) publishes the N48N user client on its own
+IOService, so RADV opens it directly; no accelerator kext is needed. The
+PhxBringup / Navi48Bringup / Navi48Accelerator classes stay selectable through
+radv_darwin_set_service_class.
+
+SPDX-License-Identifier: MIT
+---
+ src/amd/common/darwin/ac_darwin_iokit.c | 2 +-
+ src/amd/common/darwin/ac_darwin_kext.c  | 6 ++++--
+ src/amd/common/darwin/ac_darwin_kext.h  | 1 +
+ 3 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_iokit.c b/src/amd/common/darwin/ac_darwin_iokit.c
+index 1b04b99..57e37d6 100644
+--- a/src/amd/common/darwin/ac_darwin_iokit.c
++++ b/src/amd/common/darwin/ac_darwin_iokit.c
+@@ -84,7 +84,7 @@ acd_kext_open_iokit(struct acd_kext **out)
+    io_service_t svc = force && force[0] == '1' && !strcmp(svc_class, ACD_SERVICE_PHOENIX)
+                          ? 0 : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(svc_class));
+    if (!svc && strcmp(svc_class, ACD_SERVICE_PHOENIX)) {
+-      fprintf(stderr, "radv-darwin: IOServiceGetMatchingService(%s) found nothing: the Navi48 kext is "
++      fprintf(stderr, "radv-darwin: IOServiceGetMatchingService(%s) found nothing: the kext is "
+                       "not loaded (native backend unavailable)\n", svc_class);
+       return -ENODEV;
+    }
+diff --git a/src/amd/common/darwin/ac_darwin_kext.c b/src/amd/common/darwin/ac_darwin_kext.c
+index 88b7500..6c4e16e 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -75,14 +75,16 @@ struct acd_kext {
+ };
+ 
+ /* G6: the service class of the N48N open. A pointer to one of the two string literals below (never to the caller's buffer). */
+-static const char *volatile acd_service_class = ACD_SERVICE_PHOENIX;
++static const char *volatile acd_service_class = ACD_SERVICE_RDNA3;
+ 
+ int
+ acd_kext_set_service_class(const char *cls)
+ {
+    if (!cls)
+       return -EINVAL;
+-   if (!strcmp(cls, ACD_SERVICE_BRINGUP))
++   if (!strcmp(cls, ACD_SERVICE_RDNA3))
++      acd_service_class = ACD_SERVICE_RDNA3;
++   else if (!strcmp(cls, ACD_SERVICE_BRINGUP))
+       acd_service_class = ACD_SERVICE_BRINGUP;
+    else if (!strcmp(cls, ACD_SERVICE_ACCELERATOR))
+       acd_service_class = ACD_SERVICE_ACCELERATOR;
+diff --git a/src/amd/common/darwin/ac_darwin_kext.h b/src/amd/common/darwin/ac_darwin_kext.h
+index b5c6832..f63f86d 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -111,6 +111,7 @@ int acd_kext_open(struct acd_kext **out);
+ #define ACD_SERVICE_BRINGUP     "Navi48Bringup"
+ #define ACD_SERVICE_ACCELERATOR "Navi48Accelerator"
+ #define ACD_SERVICE_PHOENIX     "PhxBringup" /* Radeon 780M bring-up kext (src/phxbringup) */
++#define ACD_SERVICE_RDNA3       "RDNA3Graphics" /* rdna3-macos: RX 7900 XTX kext, the default */
+ int acd_kext_set_service_class(const char *cls);
+ const char *acd_kext_service_class(void);
+ int acd_kext_open_iokit(struct acd_kext **out);      /* ac_darwin_iokit.c */
+-- 
+2.53.0
+

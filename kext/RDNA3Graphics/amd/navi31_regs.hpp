@@ -494,6 +494,30 @@ constexpr RegDef kDiagRegDefs[] = {
 constexpr unsigned kDiagRegCount = sizeof(kDiagRegDefs) / sizeof(kDiagRegDefs[0]);
 constexpr unsigned kDiagHeaderDumps = 3, kDiagHeaderReads = 8;
 
+// ---- Phase 3.1 (task 019) ----------------------------------------------------------------------------------------
+// Read-only harvest / RB / TCC configuration, published in RDNA3UserVmInit on every boot to confirm the Mesa navi31_xtx
+// entry (answer 019 item 2). Never written; GRBM_GFX_INDEX is only read to record which SE/SH the banked
+// CC_GC_SHADER_ARRAY_CONFIG / GC_USER_SHADER_ARRAY_CONFIG values belong to. gc_11_0_0_offset.h.
+constexpr RegDef kHarvestRegDefs[] = {
+	{"GRBM_GFX_INDEX", 11, 1, 0x2200, 0x0C200},
+	{"CC_GC_SHADER_ARRAY_CONFIG", 11, 0, 0x100f, 0x0226F},
+	{"GC_USER_SHADER_ARRAY_CONFIG", 11, 1, 0x5b90, 0x0FB90},
+	{"CC_RB_BACKEND_DISABLE", 11, 0, 0x13dd, 0x0263D},
+	{"GC_USER_RB_BACKEND_DISABLE", 11, 1, 0x5b94, 0x0FB94},
+	{"CGTS_TCC_DISABLE", 11, 1, 0x5006, 0x0F006},
+	{"CGTS_USER_TCC_DISABLE", 11, 1, 0x5b96, 0x0FB96},
+};
+constexpr unsigned kHarvestRegCount = sizeof(kHarvestRegDefs) / sizeof(kHarvestRegDefs[0]);
+
+// SMUIO 13.0.6 GOLDEN_TSC (smuio_13_0_6_offset.h, BASE_IDX 1; golden SMUIO base[1] 0x16A00): the 100 MHz counter
+// gfx_v11_0_get_gpu_clock_counter reads and Mesa's AMDGPU_INFO_TIMESTAMP reads through ReadRegs (UPPER, LOWER).
+// The only registers a non-privileged N48N client may read, strictly inside [UPPER, UPPER + 2).
+constexpr RegDef kTscRegDefs[] = {
+	{"GOLDEN_TSC_COUNT_UPPER", 4, 1, 0x002d, 0x16A2D},
+	{"GOLDEN_TSC_COUNT_LOWER", 4, 1, 0x002e, 0x16A2E},
+};
+constexpr unsigned kTscRegCount = sizeof(kTscRegDefs) / sizeof(kTscRegDefs[0]);
+
 // golden-dump/amdgpu_firmware_info.txt
 constexpr uint32_t kGoldenSdma = 0x1b, kGoldenPfp = 0xa50, kGoldenMe = 0x9a6, kGoldenMec = 0xa78, kGoldenMes = 0x86,
                    kGoldenMesKiq = 0x104, kGoldenImu = 0x0b1f4b00, kGoldenRlc = 0x80, kGoldenRlcp = 0x19,

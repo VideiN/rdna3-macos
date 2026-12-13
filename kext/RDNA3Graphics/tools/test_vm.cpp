@@ -701,6 +701,63 @@ static void testRegs(const char *hdr)
 	                                  "GCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32"};
 	for (uint32_t i = 0; i < kIdentityRegs; i++) want(idn[i], kIdentityLocal0 + i, 0);
 	want("GCVM_L2_PROTECTION_FAULT_STATUS", 0x15c8, 0);
+	for (unsigned i = 0; i < regs::kHarvestRegCount; i++)
+		want(regs::kHarvestRegDefs[i].name, regs::kHarvestRegDefs[i].local, regs::kHarvestRegDefs[i].seg);
+}
+
+// Task 019: SMUIO GOLDEN_TSC (smuio_13_0_6_offset.h, the header gfx_v11_0.c includes) and the non-privileged window.
+static void testTsc(const char *hdr)
+{
+	using namespace gpuvm;
+	constexpr uint32_t kGoldenSmuioBase1 = 0x16A00;   // golden-dump ip_discovery die/0/4/0/base_addr[1]
+	for (unsigned i = 0; i < regs::kHarvestRegCount; i++)
+		CHECK_EQ(regs::kHarvestRegDefs[i].expectDword,
+		         regs::kHarvestRegDefs[i].local + (regs::kHarvestRegDefs[i].seg ? kGoldenGcBase1 : kGoldenGcBase0));
+	CHECK_EQ(regs::kTscRegCount, 2u);
+	for (unsigned i = 0; i < regs::kTscRegCount; i++) {
+		CHECK_EQ(regs::kTscRegDefs[i].hwId, (uint16_t)4 /* SMUIO_HWID */);
+		CHECK_EQ(regs::kTscRegDefs[i].seg, 1u);
+		CHECK_EQ(regs::kTscRegDefs[i].expectDword, regs::kTscRegDefs[i].local + kGoldenSmuioBase1);
+	}
+	const uint32_t up = regs::kTscRegDefs[0].expectDword;
+	CHECK_EQ(up, 0x16A2Du);
+	CHECK_EQ(regs::kTscRegDefs[1].expectDword, 0x16A2Eu);
+	// window: allowed
+	CHECK(tscWindow(up, up, 1));
+	CHECK(tscWindow(up, up, 2));
+	CHECK(tscWindow(up, up + 1, 1));
+	// refused: boundaries, counts, unresolved
+	CHECK(!tscWindow(up, up - 1, 1));
+	CHECK(!tscWindow(up, up - 1, 2));
+	CHECK(!tscWindow(up, up + 2, 1));
+	CHECK(!tscWindow(up, up + 1, 2));
+	CHECK(!tscWindow(up, up, 3));
+	CHECK(!tscWindow(up, up, 0));
+	CHECK(!tscWindow(up, up, 16));
+	CHECK(!tscWindow(0, up, 1));
+	CHECK(!tscWindow(0, 0, 1));
+	CHECK(!tscWindow(up, 0xFFFFFFFFull, 2));
+	CHECK(!tscWindow(up, 0x0263E, 1));   // GB_ADDR_CONFIG stays admin-only
+	FILE *f = hdr ? fopen(hdr, "r") : nullptr;
+	if (!f) {
+		std::printf("FAIL smuio_13_0_6_offset.h not found (%s)\n", hdr ? hdr : "(none)");
+		g_fail++;
+		return;
+	}
+	std::map<std::string, unsigned long> def;
+	char line[512];
+	while (fgets(line, sizeof(line), f)) {
+		char name[256];
+		unsigned long v;
+		if (sscanf(line, "#define reg%255s %li", name, (long *)&v) == 2) def[name] = v;
+	}
+	fclose(f);
+	for (unsigned i = 0; i < regs::kTscRegCount; i++) {
+		const std::string n = regs::kTscRegDefs[i].name;
+		CHECK(def.count(n) && def.count(n + "_BASE_IDX"));
+		CHECK_EQ(def[n], regs::kTscRegDefs[i].local);
+		CHECK_EQ(def[n + "_BASE_IDX"], regs::kTscRegDefs[i].seg);
+	}
 }
 
 int main(int argc, char **argv)
@@ -719,6 +776,7 @@ int main(int argc, char **argv)
 	testHubEnable();
 	testAbi();
 	testRegs(hdr);
+	testTsc(argc > 2 ? argv[2] : nullptr);
 	std::printf("test_vm: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }
