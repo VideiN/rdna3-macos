@@ -57,6 +57,9 @@ enum {
     PHXN_SEL_WAITSEQ   = 8,   /* in [0] seqno (or SEQ_LAST) [1] timeout ns [2] 0   out [0] pending [1] retired [2] emitted */
     PHXN_SEL_BOIMPORTHOST = 21, /* in [0] host VA [1] size [2] flags 0 [3] GPU VA 0   out [0] handle [1] size [2] GPU VA 0
                                    [3] placement bits (HOST_IMPORT). Pins the caller's pages (task 021) */
+    /* rdna3-macos private extension, outside the N48N numbering (0..30 are N48N's; 22..26 = SCANX): */
+    RDNA3_SEL_FB_READ  = 99,  /* in [0] offset [1] length [2] user VA   out [0] bytes copied. Administrator only, read-only:
+                                 copies [offset, offset + length) of the 48 MiB framebuffer slice (task 022) to the caller */
 };
 
 /* n48n_info.flags */

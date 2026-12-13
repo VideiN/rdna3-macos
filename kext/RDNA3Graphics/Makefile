@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.7.0
+VERSION  = 0.8.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -120,7 +120,16 @@ $(BUILD)/rdna3_submit_test: tools/rdna3_submit_test.c tools/fd3_shader.h amd/n48
 	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_submit_test.c -framework IOKit \
 	    -framework CoreFoundation -o $@
 submit_test: $(BUILD)/rdna3_submit_test
-.PHONY: submit_test
+# task 022: selector 99 framebuffer read-back (run with sudo) and the IOSurface Metal test (allow-listed by name)
+$(BUILD)/rdna3_fb_read: tools/rdna3_fb_read.c amd/n48n_abi.h
+	@mkdir -p $(BUILD)
+	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_fb_read.c -framework IOKit -framework CoreFoundation -o $@
+$(BUILD)/rdna3_iosurface_test: tools/rdna3_iosurface_test.m
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_iosurface_test.m -framework Foundation -framework Metal \
+	    -framework IOSurface -o $@
+fb_read: $(BUILD)/rdna3_fb_read
+.PHONY: submit_test fb_read
 # Phase 3.1 (task 019): SPIR-V headers (glslangValidator, committed) and the loader-free Vulkan test (macOS).
 # MESA_DIR provides include/vulkan only; the ICD is passed at run time (--icd).
 GLSLANG ?= glslangValidator
@@ -161,7 +170,7 @@ $(BUILD)/rdna3_metal3d_test: tools/rdna3_metal3d_test.m
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_metal3d_test.m -framework Foundation -framework Metal -o $@
 msl_test: $(BUILD)/rdna3_msl_test
 mtl_probe: $(BUILD)/rdna3_mtl_probe
-metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test
+metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosurface_test
 .PHONY: msl_test mtl_probe metal_tests
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm

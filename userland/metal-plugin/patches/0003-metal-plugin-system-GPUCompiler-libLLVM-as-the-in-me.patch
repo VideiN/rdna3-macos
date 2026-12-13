@@ -1,0 +1,49 @@
+From 6ca746e1c72c3cfea4f43383bf6cd98a521deda1 Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Sun, 13 Dec 2026 18:26:33 +0900
+Subject: [PATCH 3/3] metal-plugin: system GPUCompiler libLLVM as the in-memory AIR
+ reader
+
+rdna3-macos (task 022, answer S-a): the in-memory bitcode reader only looked
+for <bundle>/Contents/MacOS/air-runtime/libLLVM.dylib, so every new library
+spawned /Library/GPUBundles/nvmtl/air-opt (70-130 ms, a 137 MB Apple tool
+copied from the Metal toolchain). Without a bundled air-runtime, dlopen the
+libLLVM of /System/Library/PrivateFrameworks/GPUCompiler.framework (dyld
+shared cache, macOS 26.7.3: all 10 required LLVM-C entry points; only
+LLVMGetArrayLength2 is absent, which turns off the optional simdgroup_matrix
+unroll). A symlink to that path does not load (it has no file on disk).
+NVMTL_NO_SYSTEM_LLVM=1 restores the old behaviour; air-opt stays the fallback.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ NVMTLLibraryLoad.m | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/NVMTLLibraryLoad.m b/NVMTLLibraryLoad.m
+index c1a575c..5f55e71 100644
+--- a/NVMTLLibraryLoad.m
++++ b/NVMTLLibraryLoad.m
+@@ -605,6 +605,20 @@ static BOOL nvmtl_bitcode_reader_ready(void) {
+         NSString *path = [[@(info.dli_fname) stringByDeletingLastPathComponent]
+                          stringByAppendingPathComponent:@"air-runtime/libLLVM.dylib"];
+         void *library = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
++        // rdna3-macos: without a bundled air-runtime, use the libLLVM of the system's GPUCompiler.framework (in the
++        // dyld shared cache: only its own path loads it, a symlink to it does not). NVMTL_NO_SYSTEM_LLVM=1 skips it
++        // (air-opt stays the fallback either way).
++        if (!library && !getenv("NVMTL_NO_SYSTEM_LLVM")) {
++            const char *bundled = dlerror();
++            static const char *const kSystemLLVM[] = {   // both load from the cache on macOS 26.7.3 (25G342)
++                "/System/Library/PrivateFrameworks/GPUCompiler.framework/Libraries/libLLVM.dylib",
++                "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib",
++            };
++            for (unsigned k = 0; !library && k < sizeof kSystemLLVM / sizeof *kSystemLLVM; k++) {
++                library = dlopen(kSystemLLVM[k], RTLD_NOW | RTLD_LOCAL);
++                if (library) nvlog("library: no bundled air-runtime (%s) - using %s", bundled ? bundled : "?", kSystemLLVM[k]);
++            }
++        }
+         if (!library) { nvlog("library: in-memory bitcode reader unavailable: %s", dlerror()); return; }
+ #define NV_LLVM_LOAD(name) do { nv##name = (void *)dlsym(library, #name); if (!nv##name) { nvlog("library: bitcode reader missing " #name); return; } } while (0)
+         NV_LLVM_LOAD(LLVMContextCreate);
+-- 
+2.53.0
+

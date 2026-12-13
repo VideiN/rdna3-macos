@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 18:30:08 +0900
+Subject: [PATCH 9/10] accel: NMX_FB leaves debug.nmxaccel_headless at 0
+
+rdna3-macos (task 022, answer D2): patch 0004 forces debug.nmxaccel_headless
+= 1 so the Metal plugin never offers its device to WindowServer. Under NMX_FB
+WindowServer composites on this accelerator, so the sysctl stays 0 and
+NMXAccelHeadless is published as false. The headless build is unchanged.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ accel/nvrm-accel.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index 75f5f57..3530674 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -872,12 +872,17 @@ public:
+             // debug.nvaccelfb registers the panel and WindowServer restarts
+             OSDictionary *fbm = serviceMatching("PhxAMDFB");
+             ALOG("AMD accelerator up: watching for PhxFB (the 780M panel) -> WindowServer composites here");
+-#ifdef NMX_HEADLESS
++#if defined(NMX_HEADLESS) && !defined(NMX_FB)
+             // rdna3-macos: apps only. The Metal plugin reads debug.nmxaccel_headless and then never offers its device to
+             // WindowServer as a display GPU (NVMTLDevice.m); NMXAccelHeadless tells the same to anyone reading the registry.
+             gNvHeadless = 1;
+             setProperty("NMXAccelHeadless", kOSBooleanTrue);
+             ALOG("NMX_HEADLESS: debug.nmxaccel_headless = 1 -- Metal device for apps, WindowServer untouched");
++#elif defined(NMX_FB)
++            // rdna3-macos NMX_FB: WindowServer composites on this accelerator into PhxAMDFB's virtual panel, so the plugin
++            // must offer it the device (debug.nmxaccel_headless == 0) and report isHeadless NO (CoreDisplay aborts otherwise)
++            setProperty("NMXAccelHeadless", kOSBooleanFalse);
++            ALOG("NMX_FB: debug.nmxaccel_headless = 0 -- Metal device for apps and WindowServer (virtual panel)");
+ #endif
+ #else
+             // AMD/Intel: the Metal device is for apps; WindowServer draws into NMXGPU's framebuffer, and the plugin copies
+-- 
+2.53.0
+

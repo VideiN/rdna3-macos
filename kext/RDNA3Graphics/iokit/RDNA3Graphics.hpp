@@ -21,7 +21,7 @@
 // MC-direct through VMID0. Kill switches: -rdna3-nocp, -rdna3-nomes, -rdna3-nogfx. stop() unmaps and halts.
 // Phase 2.6 (answer 018): 4-level GPUVM on GFXHUB VMIDs 1..7 (LRU-lent to VM contexts), page tables in the VRAM pool
 // [80 MiB, 144 MiB), visible VRAM BOs in [144 MiB, 1 GiB), GTT BOs in system RAM (scatter-gather, snooped), the
-// RADV-compatible N48N IOUserClient (RDNA3UserClient, selectors 0..8) submitting IBs on KCQ0 / KGQ0 with a 64-bit
+// RADV-compatible N48N IOUserClient (IOAccelRDNA3NativeClient, selectors 0..8) submitting IBs on KCQ0 / KGQ0 with a 64-bit
 // RELEASE_MEM fence. Kill switches: -rdna3-novm (no user VM, no user client), -rdna3-nouc (no user client).
 #pragma once
 
@@ -57,7 +57,7 @@ public:
 	void free() override;
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
 
-	// ---- Phase 2.6 services for RDNA3UserClient (thread-safe: gpuLock_ inside; lock order client -> gpuLock_) ----
+	// ---- Phase 2.6 services for IOAccelRDNA3NativeClient (thread-safe: gpuLock_ inside; lock order client -> gpuLock_) ----
 	bool uvmReady() const { return uvmOk_; }
 	uint32_t uvmCtxAlloc();                                   // VM context handle 1..kMaxVmCtx, 0 = none free
 	// Wait (bounded 2 s, no lock) for lastSeq, then zero the context's tables, flush its VMID and free it.
@@ -82,6 +82,10 @@ public:
 	bool uvmHostReserve(uint64_t size);                       // selector 21 global pin cap (atomic)
 	void uvmHostAccount(int64_t delta);
 	uint64_t uvmHostUsed() const { return (uint64_t)uvmHostUsed_; }
+	// task 022: the 48 MiB framebuffer slice (gpuvm::kFb*), read back by selector 99 only
+	bool uvmFbReady() const { return fbOk_; }
+	uint64_t uvmFbSize() const { return fbOk_ ? rdna3::gpuvm::kFbSize : 0; }
+	IOReturn uvmFbRead(uint64_t off, uint64_t len, IOMemoryDescriptor *dst);
 	void uvmClientEvent(int what);                            // 0 open, 1 close, 2 leak, 3 refused (stats)
 	void uvmPublish(const char *when);
 	void uvmDiag(const char *why);   // read-only stall dump, once per boot
@@ -135,6 +139,7 @@ private:
 	const char *cpBringup(OSDictionary *cp, OSDictionary *db, OSDictionary *mes, OSDictionary *kcq, OSDictionary *kgq);
 	void cpTeardown(const char *why);
 	void runUserVm();                                    // Phase 2.6 (answer 018): GFXHUB VMIDs 1..7 + pools
+	void runFbSlice();      // task 022: clear [976M, 1G) and publish rdna3-fb-{phys,offset,size} on the IOPCIDevice
 	void runAccelClaim();   // task 021: nmxgpu-claimed + registerService on the IOPCIDevice for NMXAccel
 	const char *uvmInit(OSDictionary *d);
 	uint64_t ptTablePhys(rdna3::vmt::Ctx &c, uint32_t i);
@@ -267,6 +272,8 @@ private:
 	rdna3::gpuvm::Granules *gran_ = nullptr;        // IOMalloc'd
 	volatile SInt64 uvmGttUsed_ = 0, uvmHostUsed_ = 0;
 	bool accelClaimed_ = false;
+	bool fbOk_ = false;
+	volatile SInt64 fbReads_ = 0;
 	volatile SInt32 uvmClients_ = 0, uvmClientsOpened_ = 0, uvmClientsClosed_ = 0, uvmLeaks_ = 0, uvmRefused_ = 0;
 	uint32_t uvmRegWrites_ = 0, uvmBootWrites_ = 0, uvmTlbFlushes_ = 0, uvmTlbTimeouts_ = 0, uvmTlbMaxUs_ = 0;
 	uint32_t uvmBinds_ = 0, uvmSteals_ = 0, uvmBindTimeouts_ = 0, uvmMaps_ = 0, uvmUnmaps_ = 0, uvmMapFails_ = 0;

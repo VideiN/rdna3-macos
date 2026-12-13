@@ -16,10 +16,19 @@
   kc_extract.py linkgate <kext-binary> <kc>... -b <bundle-id>...
                                                     every undefined symbol of a built kext must be exported by the
                                                     kernel or by one of the given bundles (its OSBundleLibraries)
+  kc_extract.py fieldcheck <kc>... [--negative]    task 022: every raw object field offset VermilionAccel's NMXAccel
+                                                    reads or writes on the display / surface path (IOGraphicsAccelerator2,
+                                                    IOAccelDisplayMachine, IOAccelDisplayPipe, IOAccelResource2,
+                                                    IOAccelVidMemory) must appear, with the same width and meaning, in
+                                                    the IOAcceleratorFamily2 method that owns the field (x86-64
+                                                    disassembly through GNU objdump). --negative shifts every expected
+                                                    offset by 8 and must fail (fields whose +8 neighbour is a field of
+                                                    the same kind, e.g. resource +0xb8 / +0xc0, may still match)
 
 Pointers inside a kernel collection are chained fixups (DYLD_CHAINED_PTR_64_KERNEL_CACHE): bits 0..29 target offset
 from the base of the collection named by bits 30..31 (0 = boot KC, 1 = system/pageable KC, 2 = auxiliary KC).
-Nothing is written; no external tools are needed (the demangler is optional: c++filt / llvm-cxxfilt if present).
+Nothing is written; no external tools are needed (the demangler is optional: c++filt / llvm-cxxfilt if present),
+except fieldcheck, which disassembles with GNU objdump (objdump / x86_64-linux-gnu-objdump, -b binary).
 """
 import os
 import re
@@ -411,6 +420,108 @@ def vtlayout(binary, kcs, src=None):
     return 0 if checked and bad_total == 0 else 1
 
 
+# (what NMXAccel assumes, nvrm-accel.cpp line; owning Apple method; regex over its disassembly)
+# The offsets are those of Vermilion 9f138ed2 src/vermilion-accel/accel/nvrm-accel.cpp ("RE'd 26.7.1").
+FIELDS = [
+    ("sizeof(IOGraphicsAccelerator2) == 0xdd8 (re/IOGraphicsAccelerator2.h:75)",
+     "__ZN22IOGraphicsAccelerator29MetaClassC2Ev", r"mov\s+\$0x{dd8:x},%ecx"),
+    ("accel+0xc78 flags, bit 0x2 = enabled (:475)",
+     "__ZN22IOGraphicsAccelerator217enableAcceleratorEv", r"orb\s+\$0x2,0x{c78:x}\(%r"),
+    ("accel+0xcb0 config word (:520, read only)",
+     "__ZN22IOGraphicsAccelerator225initializeConfigStructureEv", r"mov\s+%rcx,0x{cb0:x}\(%rdi\)"),
+    ("dm+0x108 u32 pipe count, written (:526)",
+     "__ZN21IOAccelDisplayMachine17found_framebufferEP13IOFramebuffer", r"incl\s+0x{108:x}\(%r"),
+    ("dm+0x88+8*i pipe array (:448, :483, :524)",
+     "__ZN21IOAccelDisplayMachine17found_framebufferEP13IOFramebuffer", r",0x{88:x}\(%r\w+,%r\w+,8\)"),
+    ("dm+0x10c mode-change count (:421, read only)",
+     "__ZN21IOAccelDisplayMachine24display_mode_will_changeEj", r"0x{10c:x}\(%r"),
+    ("pipe+0x98 IOFramebuffer*, the receiver of the VBL registration (:459, :532, :598)",
+     "__ZN18IOAccelDisplayPipe18enableVBLInterruptEv", r"mov\s+0x{98:x}\(%rdi\),%rdi"),
+    ("pipe+0xd8 VBL cookie, written (:458)",
+     "__ZN18IOAccelDisplayPipe20displayModeDidChangeEv", r"cmpq\s+\$0x0,0x{d8:x}\(%r"),
+    ("pipe+0xd8 VBL cookie passed with pipe+0x98 to the framebuffer (enableVBLInterrupt)",
+     "__ZN18IOAccelDisplayPipe18enableVBLInterruptEv", r"mov\s+0x{d8:x}\(%rdi\),%rsi"),
+    ("pipe+0xe8 display-pipe user client (:491, read only)",
+     "__ZN18IOAccelDisplayPipe15set_user_clientEP29IOAccelDisplayPipeUserClient2", r"mov\s+%rsi,0x{e8:x}\(%rdi\)"),
+    ("pipe+0x298 u8 active (:449, read only)",
+     "__ZN18IOAccelDisplayPipe20displayModeDidChangeEv", r"cmpb\s+\$0x0,0x{298:x}\(%r"),
+    ("pipe+0x282 u8 WSAA defer (:486, read only)",
+     "__ZN18IOAccelDisplayPipe17wsaaWillExitDeferEi", r"movb\s+\$0x1,0x{282:x}\(%r"),
+    ("pipe+0x2a0 u32 notify armed (:492, read only)",
+     "__ZN18IOAccelDisplayPipe20request_notify_gatedEPyP40IOAccelDisplayPipeRequestNotifyGatedArgs",
+     r"movl\s+\$0x1,0x{2a0:x}\(%r"),
+    ("pipe+0x2a8 u32 VBL enable count (:492, read only)",
+     "__ZN18IOAccelDisplayPipe18enableVBLInterruptEv", r"0x{2a8:x}\(%rdi\)"),
+    ("vidmem+0xc8 u64 physical base, written (:940, :1010, :1049)",
+     "__ZN16IOAccelVidMemory18getPhysicalSegmentEyPy", r"add\s+0x{c8:x}\(%rdi\),%rax"),
+    ("vidmem+0xc8 set from the physical address argument",
+     "__ZN16IOAccelVidMemory19withPhysicalAddressEP22IOGraphicsAccelerator2yy", r"mov\s+%r\w+,0x{c8:x}\(%r"),
+    ("resource+0x88 IOAccelVidMemory* (:951)",
+     "__ZN16IOAccelResource211lock_vidmemEP4taskj", r"mov\s+0x{88:x}\(%r\w+\),%rdi"),
+    ("resource+0xb0 u16 width (:1351, :2784)",
+     "__ZN16IOAccelResource217initSurfaceBufferEP14IOAccelSurfacejjjjj", r"mov\s+%dx,0x{b0:x}\(%rdi\)"),
+    ("resource+0xb2 u16 height (:1352, :2785)",
+     "__ZN16IOAccelResource217initSurfaceBufferEP14IOAccelSurfacejjjjj", r"mov\s+%cx,0x{b2:x}\(%rdi\)"),
+    ("resource+0xb8 row pitch (u64 in the family, read as u32 little-endian) (:1353, :2786)",
+     "__ZN16IOAccelResource217initSurfaceBufferEP14IOAccelSurfacejjjjj", r"mov\s+%r\w+,0x{b8:x}\(%rdi\)"),
+    ("resource+0xc0 (u64, read as u32) (:1346, read only)",
+     "__ZN16IOAccelResource215getResourceInfoEP32IOAccelGetResourceInfoReturnDataPj", r"mov\s+0x{c0:x}\(%r\w+\),%r"),
+]
+
+
+def disassemble(kc, sym, maxlen=0x4000):
+    """x86-64 disassembly of one function: from its symbol to the next symbol (at most maxlen bytes)."""
+    tool = shutil.which("x86_64-linux-gnu-objdump") or shutil.which("objdump")
+    if not tool:
+        raise RuntimeError("fieldcheck needs GNU objdump")
+    addr = kc.sym2addr.get(sym)
+    if addr is None:
+        return None
+    if not hasattr(kc, "_sorted"):
+        kc._sorted = sorted(kc.addr2sym)
+    import bisect
+    import tempfile
+    i = bisect.bisect_right(kc._sorted, addr)
+    n = min((kc._sorted[i] if i < len(kc._sorted) else addr + maxlen) - addr, maxlen)
+    fo = None
+    for img in [kc.top] + list(kc.images.values()):
+        fo = img.vm_to_file(addr)
+        if fo is not None:
+            break
+    if fo is None:
+        return None
+    with tempfile.NamedTemporaryFile(delete=False) as f:
+        f.write(kc.data[fo:fo + n])
+        path = f.name
+    try:
+        out = subprocess.run([tool, "-D", "-b", "binary", "-m", "i386:x86-64", f"--adjust-vma={addr:#x}", path],
+                             capture_output=True, text=True, check=True).stdout
+    finally:
+        os.unlink(path)
+    return [ln.split("\t")[-1].strip() for ln in out.splitlines() if ":\t" in ln]
+
+
+def fieldcheck(kcs, negative=False):
+    ok = bad = 0
+    cache = {}
+    for what, sym, pat in FIELDS:
+        rx = re.compile(re.sub(r"\{([0-9a-f]+):x\}", lambda m: f"{int(m.group(1), 16) + (8 if negative else 0):x}", pat))
+        lines = None
+        for kc in kcs:
+            if sym in kc.sym2addr:
+                lines = cache.setdefault(sym, disassemble(kc, sym))
+                break
+        hit = next((ln for ln in lines or [] if rx.search(ln)), None)
+        if hit:
+            ok += 1
+            print(f"OK        {what}\n            {sym}: {hit}")
+        else:
+            bad += 1
+            print(f"MISMATCH  {what}\n            {sym}: {'symbol not found' if lines is None else 'no ' + rx.pattern}")
+    print(f"fieldcheck{' (negative control, offsets +8)' if negative else ''}: {len(FIELDS)} fields, {ok} OK, {bad} mismatches")
+    return 1 if bad else 0
+
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__)
@@ -437,6 +548,9 @@ def main(argv):
             src = rest[i + 1]
             rest = rest[:i] + rest[i + 2:]
         return vtlayout(argv[2], load_kcs(rest), src)
+    if cmd == "fieldcheck":
+        rest = [a for a in argv[2:] if a != "--negative"]
+        return fieldcheck(load_kcs(rest), "--negative" in argv[2:])
     if cmd == "linkgate":
         rest = argv[3:]
         i = rest.index("-b")

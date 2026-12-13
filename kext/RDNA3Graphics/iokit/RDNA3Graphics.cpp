@@ -142,6 +142,7 @@ bool RDNA3Graphics::start(IOService *provider)
 	}
 
 	registerService();
+	runFbSlice();      // before the claim: PhxAMDFB (NMX_FB) reads rdna3-fb-* when NMXAccel publishes its nub
 	runAccelClaim();   // after our own registration: NMXAccel attaches only to a fully initialized GPU
 	LOG("start done");
 	return true;
@@ -153,6 +154,12 @@ void RDNA3Graphics::stop(IOService *provider)
 	if (accelClaimed_ && pci_) {
 		pci_->removeProperty("nmxgpu-claimed");
 		accelClaimed_ = false;
+	}
+	if (fbOk_ && pci_) {
+		fbOk_ = false;
+		pci_->removeProperty("rdna3-fb-phys");
+		pci_->removeProperty("rdna3-fb-offset");
+		pci_->removeProperty("rdna3-fb-size");
 	}
 	if (gpuLock_) {   // no new user-VM work from here on (user clients are terminated before stop())
 		IOLockLock(gpuLock_);

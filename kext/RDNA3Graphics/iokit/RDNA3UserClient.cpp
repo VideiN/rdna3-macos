@@ -19,12 +19,12 @@
 
 #define LOG(fmt, ...) IOLog("[RDNA3] " fmt "\n", ##__VA_ARGS__)
 
-OSDefineMetaClassAndStructors(RDNA3UserClient, IOUserClient)
+OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 700;   // 0.7.0
+constexpr uint32_t kKextBuild = 800;   // 0.8.0
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 
 uint64_t nowNs()
@@ -44,7 +44,7 @@ bool shape(const IOExternalMethodArguments *a, uint32_t sin, uint32_t sout, uint
 
 // ---- lifecycle ------------------------------------------------------------------------------------------------
 
-bool RDNA3UserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+bool IOAccelRDNA3NativeClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
 	if (!IOUserClient::initWithTask(owningTask, securityID, type))
 		return false;
@@ -59,7 +59,7 @@ bool RDNA3UserClient::initWithTask(task_t owningTask, void *securityID, UInt32 t
 	return lock_ && sleepLock_ && bos_ && maps_;
 }
 
-bool RDNA3UserClient::start(IOService *provider)
+bool IOAccelRDNA3NativeClient::start(IOService *provider)
 {
 	owner_ = OSDynamicCast(RDNA3Graphics, provider);
 	if (!owner_ || !owner_->uvmReady())
@@ -70,7 +70,7 @@ bool RDNA3UserClient::start(IOService *provider)
 	return true;
 }
 
-void RDNA3UserClient::boRelease(Bo &b)
+void IOAccelRDNA3NativeClient::boRelease(Bo &b)
 {
 	if (b.md) {
 		if (b.host) {
@@ -91,7 +91,7 @@ void RDNA3UserClient::boRelease(Bo &b)
 	b = Bo{};
 }
 
-void RDNA3UserClient::freeAll()
+void IOAccelRDNA3NativeClient::freeAll()
 {
 	if (!bos_)
 		return;
@@ -104,7 +104,7 @@ void RDNA3UserClient::freeAll()
 // Answer 018 / question item 3: (1) wait until the client's last submission retired (<= 2 s), (2) zero its tables,
 // HDP flush, TLB flush of its VMID, release the VMID and the context (uvmCtxFree), (3) free the BOs. A client whose work
 // did not finish keeps its BOs wired and mapped (leak counted) instead of freeing pages the GPU may still touch.
-IOReturn RDNA3UserClient::clientClose()
+IOReturn IOAccelRDNA3NativeClient::clientClose()
 {
 	if (closed_)
 		return kIOReturnSuccess;
@@ -130,7 +130,7 @@ IOReturn RDNA3UserClient::clientClose()
 	return kIOReturnSuccess;
 }
 
-void RDNA3UserClient::free()
+void IOAccelRDNA3NativeClient::free()
 {
 	if (!closed_ && owner_) {
 		// clientDied without clientClose: same order
@@ -151,14 +151,14 @@ void RDNA3UserClient::free()
 	IOUserClient::free();
 }
 
-RDNA3UserClient::Bo *RDNA3UserClient::findBo(uint32_t h)
+IOAccelRDNA3NativeClient::Bo *IOAccelRDNA3NativeClient::findBo(uint32_t h)
 {
 	if (h == 0 || h >= PHXN_MAX_BOS || !bos_[h].md || bos_[h].freeSeq)
 		return nullptr;
 	return &bos_[h];
 }
 
-IOReturn RDNA3UserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+IOReturn IOAccelRDNA3NativeClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
 	IOLockLock(lock_);
 	Bo *b = findBo(type);
@@ -177,7 +177,7 @@ IOReturn RDNA3UserClient::clientMemoryForType(UInt32 type, IOOptionBits *options
 	return kIOReturnSuccess;
 }
 
-bool RDNA3UserClient::ensureCtx()
+bool IOAccelRDNA3NativeClient::ensureCtx()
 {
 	if (vmCtx_) return true;
 	vmCtx_ = owner_->uvmCtxAlloc();
@@ -186,7 +186,7 @@ bool RDNA3UserClient::ensureCtx()
 
 // ---- dispatch -------------------------------------------------------------------------------------------------
 
-IOReturn RDNA3UserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
+IOReturn IOAccelRDNA3NativeClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
                                          OSObject *, void *)
 {
 	if (!owner_ || !owner_->uvmReady() || closed_)
@@ -209,6 +209,7 @@ IOReturn RDNA3UserClient::externalMethod(uint32_t selector, IOExternalMethodArgu
 		case PHXN_SEL_CTX:       r = doCtx(a); break;
 		case PHXN_SEL_SUBMIT:    r = doSubmit(a); break;
 		case PHXN_SEL_BOIMPORTHOST: r = doBoImportHost(a); break;
+		case RDNA3_SEL_FB_READ:  r = doFbRead(a); break;
 		default:                 r = kIOReturnBadArgument; break;
 		}
 	}
@@ -216,7 +217,7 @@ IOReturn RDNA3UserClient::externalMethod(uint32_t selector, IOExternalMethodArgu
 	return r;
 }
 
-IOReturn RDNA3UserClient::doHello(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doHello(IOExternalMethodArguments *a)
 {
 	if (!shape(a, 2, 4, 0, 0))
 		return kIOReturnBadArgument;
@@ -232,7 +233,7 @@ IOReturn RDNA3UserClient::doHello(IOExternalMethodArguments *a)
 	return kIOReturnSuccess;
 }
 
-IOReturn RDNA3UserClient::doQueryInfo(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doQueryInfo(IOExternalMethodArguments *a)
 {
 	if (!shape(a, 0, 0, 0, sizeof(phxn_info)))
 		return kIOReturnBadArgument;
@@ -249,7 +250,7 @@ IOReturn RDNA3UserClient::doQueryInfo(IOExternalMethodArguments *a)
 	return kIOReturnSuccess;
 }
 
-IOReturn RDNA3UserClient::doReadRegs(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doReadRegs(IOExternalMethodArguments *a)
 {
 	if (a->scalarInputCount != 3 || a->scalarOutputCount != 0 || a->structureInputSize != 0 ||
 	    a->structureOutputDescriptor)
@@ -264,9 +265,36 @@ IOReturn RDNA3UserClient::doReadRegs(IOExternalMethodArguments *a)
 	return owner_->uvmReadRegs((uint32_t)a->scalarInput[0], (uint32_t)count, static_cast<uint32_t *>(a->structureOutput));
 }
 
+// Task 022 (answer D7): selector 99 FB_READ. Administrator only, read-only, bounded to the published framebuffer slice;
+// the bytes go straight from the BAR0 mapping into the caller's buffer (prepared for the copy, released before return).
+IOReturn IOAccelRDNA3NativeClient::doFbRead(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 3, 1, 0, 0))
+		return kIOReturnBadArgument;
+	if (!privileged_)
+		return kIOReturnNotPrivileged;
+	const uint64_t off = a->scalarInput[0], len = a->scalarInput[1], va = a->scalarInput[2];
+	if (!owner_->uvmFbReady())
+		return kIOReturnNotReady;
+	if (!gpuvm::fbReadCheck(off, len, owner_->uvmFbSize()) || !va || va + len < va || !task_)
+		return kIOReturnBadArgument;
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, len, kIODirectionIn, task_);
+	if (!md)
+		return kIOReturnNoMemory;
+	IOReturn r = md->prepare(kIODirectionIn);
+	if (r == kIOReturnSuccess) {
+		r = owner_->uvmFbRead(off, len, md);
+		md->complete(kIODirectionIn);
+	}
+	md->release();
+	if (r == kIOReturnSuccess)
+		a->scalarOutput[0] = len;
+	return r;
+}
+
 // ---- BOs ------------------------------------------------------------------------------------------------------
 
-IOReturn RDNA3UserClient::doBoCreate(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doBoCreate(IOExternalMethodArguments *a)
 {
 	if (!shape(a, 0, 4, sizeof(phxn_gem_create_in), 0))
 		return kIOReturnBadArgument;
@@ -343,7 +371,7 @@ IOReturn RDNA3UserClient::doBoCreate(IOExternalMethodArguments *a)
 // Selector 21 (task 021, answer 021 D2): pin the caller's pages as a GTT-like BO. The GPU maps it later through GEMVA
 // (uvmMapGtt walks the physical pages: SYSTEM | SNOOPED). No kernel mapping, so it is never a fence target or flushed;
 // clientMemoryForType refuses it. Released by BOFREE / close after unmap + TLB flush: complete(), then release().
-IOReturn RDNA3UserClient::doBoImportHost(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doBoImportHost(IOExternalMethodArguments *a)
 {
 	if (!shape(a, 4, 4, 0, 0))
 		return kIOReturnBadArgument;
@@ -389,7 +417,7 @@ IOReturn RDNA3UserClient::doBoImportHost(IOExternalMethodArguments *a)
 	return kIOReturnSuccess;
 }
 
-void RDNA3UserClient::finishFree(uint32_t h)
+void IOAccelRDNA3NativeClient::finishFree(uint32_t h)
 {
 	bool unmapped = true;
 	for (int i = 0; i < kMaxMaps; i++)
@@ -414,14 +442,14 @@ void RDNA3UserClient::finishFree(uint32_t h)
 	boRelease(bos_[h]);
 }
 
-bool RDNA3UserClient::waitRetired(uint64_t s)
+bool IOAccelRDNA3NativeClient::waitRetired(uint64_t s)
 {
 	for (int i = 0; i < 2000 && owner_->uvmRetired() < s; i++)
 		IODelay(1000);
 	return owner_->uvmRetired() >= s;
 }
 
-IOReturn RDNA3UserClient::doBoFree(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doBoFree(IOExternalMethodArguments *a)
 {
 	if (!shape(a, 1, 0, 0, 0))
 		return kIOReturnBadArgument;
@@ -439,7 +467,7 @@ IOReturn RDNA3UserClient::doBoFree(IOExternalMethodArguments *a)
 	return kIOReturnSuccess;
 }
 
-void RDNA3UserClient::reap()
+void IOAccelRDNA3NativeClient::reap()
 {
 	if (!deferred_)
 		return;
@@ -463,7 +491,7 @@ void RDNA3UserClient::reap()
 }
 
 // A new map over a VA whose release still waits for the GPU: finish that release first.
-bool RDNA3UserClient::settleOverlaps(uint64_t va, uint64_t size)
+bool IOAccelRDNA3NativeClient::settleOverlaps(uint64_t va, uint64_t size)
 {
 	for (int i = 0; i < kMaxMaps; i++) {
 		Map &m = maps_[i];
@@ -490,7 +518,7 @@ bool RDNA3UserClient::settleOverlaps(uint64_t va, uint64_t size)
 
 // ---- GPU VA ---------------------------------------------------------------------------------------------------
 
-IOReturn RDNA3UserClient::mapBo(Bo &b, uint64_t va, uint64_t off, uint64_t size, uint32_t flags)
+IOReturn IOAccelRDNA3NativeClient::mapBo(Bo &b, uint64_t va, uint64_t off, uint64_t size, uint32_t flags)
 {
 	if (!ensureCtx())
 		return kIOReturnNoResources;
@@ -498,7 +526,7 @@ IOReturn RDNA3UserClient::mapBo(Bo &b, uint64_t va, uint64_t off, uint64_t size,
 	              : owner_->uvmMapGtt(vmCtx_, va, b.md, off, size, flags);
 }
 
-IOReturn RDNA3UserClient::doGemVa(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doGemVa(IOExternalMethodArguments *a)
 {
 	if (!shape(a, 0, 0, sizeof(phxn_gem_va), 0))
 		return kIOReturnBadArgument;
@@ -562,7 +590,7 @@ IOReturn RDNA3UserClient::doGemVa(IOExternalMethodArguments *a)
 	return kIOReturnBadArgument;
 }
 
-IOReturn RDNA3UserClient::doCtx(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doCtx(IOExternalMethodArguments *a)
 {
 	if (!shape(a, 0, 0, sizeof(phxn_ctx), sizeof(phxn_ctx)))
 		return kIOReturnBadArgument;
@@ -592,7 +620,7 @@ IOReturn RDNA3UserClient::doCtx(IOExternalMethodArguments *a)
 
 // ---- submission -----------------------------------------------------------------------------------------------
 
-bool RDNA3UserClient::ibCovered(uint64_t vaCanon, uint64_t bytes)
+bool IOAccelRDNA3NativeClient::ibCovered(uint64_t vaCanon, uint64_t bytes)
 {
 	uint64_t cur = vaCanon & gpuvm::kVaMask;
 	const uint64_t end = cur + bytes;
@@ -614,7 +642,7 @@ bool RDNA3UserClient::ibCovered(uint64_t vaCanon, uint64_t bytes)
 }
 
 // Optional (-rdna3-gttflush, answer 018 item 5): write back + invalidate the CPU lines of every GTT BO.
-void RDNA3UserClient::flushGtt()
+void IOAccelRDNA3NativeClient::flushGtt()
 {
 	for (uint32_t h = 1; h < PHXN_MAX_BOS; h++) {
 		if (!bos_[h].kva)
@@ -625,7 +653,7 @@ void RDNA3UserClient::flushGtt()
 	__asm__ volatile("mfence" ::: "memory");
 }
 
-IOReturn RDNA3UserClient::doSubmit(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doSubmit(IOExternalMethodArguments *a)
 {
 	if (a->scalarInputCount != 0 || a->scalarOutputCount != 1 || a->structureOutputSize != 0 ||
 	    a->structureInputDescriptor || a->structureInputSize < sizeof(phxn_cs_in) + sizeof(phxn_cs_ib) ||
@@ -699,7 +727,7 @@ IOReturn RDNA3UserClient::doSubmit(IOExternalMethodArguments *a)
 
 // ---- WAITSEQ (phx_wait.cpp: spin 20 us, then 50 us timed sleeps; real-time timeout capped at 2 s) ----------------
 
-IOReturn RDNA3UserClient::doWaitSeq(IOExternalMethodArguments *a)
+IOReturn IOAccelRDNA3NativeClient::doWaitSeq(IOExternalMethodArguments *a)
 {
 	if (!shape(a, 3, 3, 0, 0))
 		return kIOReturnBadArgument;

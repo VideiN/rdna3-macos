@@ -4,7 +4,8 @@
 // encodings, VRAM vs scatter-gather GTT PTEs, canonical VA, pool / TMR / arena refusal, VMID LRU, PM4 submission
 // stream, queue retirement + ring wrap through the 017 gfx11cp::commit, visible-VRAM granule allocator, register
 // locals vs gc_11_0_0_offset.h); amd/cp_layout.hpp pool windows; amd/n48n_abi.h layouts; task 021 selector 21
-// host-import checks / pin accounting / deferred release order and the NMXAccel claim gate.
+// host-import checks / pin accounting / deferred release order and the NMXAccel claim gate; task 022 the 48 MiB
+// framebuffer slice [976 MiB, 1 GiB) (partition, CPU write window, never a BO) and selector 99 FB_READ bounds.
 // usage: test_vm [path to gc_11_0_0_offset.h]   (register cross-check skipped with a note if the header is absent)
 #include <cstddef>
 #include <cstdio>
@@ -304,8 +305,10 @@ static void testLayout()
 	CHECK_EQ(checkCpuWrite(kPtPoolHi - 4, 8, bar, true), kWinOutside);   // straddles PT / BO pools
 	CHECK_EQ(checkCpuWrite(kBoPoolLo, 4, bar, true), kWinOk);
 	CHECK_EQ(checkCpuWrite(kBoPoolHi - 4, 4, bar, true), kWinOk);
-	CHECK_EQ(checkCpuWrite(kBoPoolHi, 4, bar, true), kWinOutside);
-	CHECK_EQ(checkCpuWrite(kBoPoolHi - 4, 4, bar - 4, true), kWinBar);
+	CHECK_EQ(checkCpuWrite(kBoPoolHi, 4, bar, true), kWinOk);          // task 022: window 5, the framebuffer slice
+	CHECK_EQ(checkCpuWrite(kBoPoolHi - 4, 8, bar, true), kWinOutside);  // never straddling BO pool and slice
+	CHECK_EQ(checkCpuWrite(kFbHi, 4, bar + 4096, true), kWinOutside);
+	CHECK_EQ(checkCpuWrite(kFbHi - 4, 4, bar - 4, true), kWinBar);
 	CHECK_EQ(checkCpuWrite(kArenaHi - 4, 8, bar, true), kWinOutside);    // arena / PT pool straddle
 	// the refused ranges stay refused first, with or without pools
 	for (int pools = 0; pools < 2; pools++) {
@@ -762,6 +765,56 @@ static void testTsc(const char *hdr)
 }
 
 // ---- task 021: selector 21 BO_IMPORT_HOST checks, pin accounting, deferred release order, NMXAccel claim gate ----
+static void testFbSlice()
+{
+	using namespace rdna3::cplayout;
+	const uint64_t bar = 0x40000000ull, M = gpuvm::kMiB;
+	// partition: [0,2) [2,16) [16,64) TMR [64,80) arena [80,144) PT [144,976) BO [976,1024) FB, contiguous, no overlap
+	const uint64_t edges[][2] = {{0, 2 * M}, {2 * M, 16 * M}, {16 * M, 64 * M}, {64 * M, 80 * M},
+	                             {gpuvm::kPtPoolLo, gpuvm::kPtPoolHi}, {gpuvm::kBoPoolLo, gpuvm::kBoPoolHi},
+	                             {gpuvm::kFbLo, gpuvm::kFbHi}};
+	for (size_t i = 0; i + 1 < sizeof edges / sizeof *edges; i++)
+		CHECK_EQ(edges[i][1], edges[i + 1][0]);
+	for (size_t i = 0; i < sizeof edges / sizeof *edges; i++)
+		for (size_t j = i + 1; j < sizeof edges / sizeof *edges; j++)
+			CHECK(!gpuvm::overlaps(edges[i][0], edges[i][1], edges[j][0], edges[j][1]));
+	CHECK_EQ(gpuvm::kFbHi, bar);
+	CHECK_EQ(gpuvm::kFbSize, 48 * M);
+	CHECK_EQ(gpuvm::kBoPoolHi - gpuvm::kBoPoolLo, 832 * M);
+	CHECK_EQ(gpuvm::kBoGranules, 13312u);
+	CHECK_EQ(kFbLo, gpuvm::kFbLo);
+	CHECK_EQ(kFbHi, gpuvm::kFbHi);
+	CHECK_EQ(kBoPoolHi, gpuvm::kBoPoolHi);
+	// 4K (3840 x 2160 x 4 = 33.2 MB) and 5120 x 1440 x 4 fit; 1080p's 7680-byte rows fit 4096 times over
+	CHECK(3840ull * 2160 * 4 <= gpuvm::kFbSize && 5120ull * 1440 * 4 <= gpuvm::kFbSize && 1920ull * 1080 * 4 <= gpuvm::kFbSize);
+	// CPU write window 5: only with pools, only fully inside, never straddling the BO pool or past BAR0
+	CHECK_EQ(checkCpuWrite(kFbLo, kFbHi - kFbLo, bar, true), kWinOk);
+	CHECK_EQ(checkCpuWrite(kFbLo, 4, bar, false), kWinOutside);
+	CHECK_EQ(checkCpuWrite(kFbLo - 4, 8, bar, true), kWinOutside);
+	CHECK_EQ(checkCpuWrite(kFbHi - 4, 8, bar, true), kWinOutside);
+	CHECK_EQ(checkCpuWrite(kFbLo, kFbHi - kFbLo, bar - 4096, true), kWinBar);
+	CHECK_EQ(checkCpuWrite(kForbidTmrLo, kFbHi - kForbidTmrLo, bar, true), kWinForbiddenTmr);
+	CHECK(gpuvm::inFb(gpuvm::kFbLo, gpuvm::kFbSize) && !gpuvm::inFb(gpuvm::kFbLo - 4, 8) && !gpuvm::inFb(gpuvm::kFbHi - 4, 8));
+	// never a BO: the granule allocator's last granule ends exactly at the slice
+	CHECK_EQ(gpuvm::granOff(gpuvm::kBoGranules - 1) + gpuvm::kBoGranule, gpuvm::kFbLo);
+	CHECK(!gpuvm::inBoPool(gpuvm::kFbLo, 4) && gpuvm::inBoPool(gpuvm::kFbLo - 4, 4));
+	// FB_READ bounds
+	const uint64_t fs = gpuvm::kFbSize, mx = gpuvm::kFbReadMax;
+	CHECK(gpuvm::fbReadCheck(0, 4, fs) && gpuvm::fbReadCheck(fs - 4, 4, fs) && gpuvm::fbReadCheck(0, mx, fs));
+	CHECK(gpuvm::fbReadCheck(fs - mx, mx, fs) && gpuvm::fbReadCheck(0, 1920 * 1080 * 4, fs));
+	CHECK(!gpuvm::fbReadCheck(0, 0, fs) && !gpuvm::fbReadCheck(0, mx + 4, fs) && !gpuvm::fbReadCheck(fs, 4, fs));
+	CHECK(!gpuvm::fbReadCheck(fs - 4, 8, fs) && !gpuvm::fbReadCheck(1, 4, fs) && !gpuvm::fbReadCheck(0, 6, fs));
+	CHECK(!gpuvm::fbReadCheck(~0ull - 3, 4, fs) && !gpuvm::fbReadCheck(~0ull & ~3ull, 8, fs));
+	CHECK(!gpuvm::fbReadCheck(0, 4, 0) && !gpuvm::fbReadCheck(0, 4, fs + 4));   // not published / larger than the slice
+	// the slice is published only with a working user VM, a 1 GiB BAR0 and no -rdna3-nofb
+	CHECK(gpuvm::fbSliceAllowed(true, bar, false));
+	CHECK(!gpuvm::fbSliceAllowed(false, bar, false) && !gpuvm::fbSliceAllowed(true, bar, true) &&
+	      !gpuvm::fbSliceAllowed(true, bar - 4096, false));
+	// selector 99 sits outside N48N's numbering (0..30, SCANX 22..26)
+	CHECK_EQ((int)RDNA3_SEL_FB_READ, 99);
+	CHECK(RDNA3_SEL_FB_READ > 30 && RDNA3_SEL_FB_READ != PHXN_SEL_BOIMPORTHOST);
+}
+
 static void testHostImport()
 {
 	using namespace gpuvm;
@@ -862,6 +915,7 @@ int main(int argc, char **argv)
 	testHubEnable();
 	testAbi();
 	testHostImport();
+	testFbSlice();
 	testRegs(hdr);
 	testTsc(argc > 2 ? argv[2] : nullptr);
 	std::printf("test_vm: %d passed, %d failed\n", g_pass, g_fail);

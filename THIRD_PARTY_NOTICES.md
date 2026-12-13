@@ -138,9 +138,10 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 
 `userland/metal-plugin/` points at Vermilion `src/metal-plugin` (same commit): NullMoth Systems' NVIDIA Metal plugin
 with Vermilion's changes, PolyForm-Noncommercial-1.0.0 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`,
-`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0002` are
+`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0003` are
 rdna3-macos changes to that source (`NVMTL_RUNTIME_DIR`, a bundle-relative `libvulkan_radeon.dylib`, an RDNA3Graphics
-GPU selects RADV) and are distributed under the same PolyForm Noncommercial license with the Required Notice. The
+GPU selects RADV, the system GPUCompiler `libLLVM.dylib` as the in-memory bitcode reader; the last is loaded at run
+time from the dyld shared cache and is not redistributed) and are distributed under the same PolyForm Noncommercial license with the Required Notice. The
 built bundle is not committed. `kext/RDNA3Graphics/tools/rdna3_msl_test.m` reproduces two of the plugin's conventions
 (the 12-word `metal2vulkan_dispatch_region` push constant and SpecId 0..2 for the threadgroup size; the negative-height
 viewport) from reading it; it copies no plugin code.
@@ -157,12 +158,15 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 NullMoth Systems' `IOGraphicsAccelerator2` subclass with Vermilion's AMD changes, PolyForm-Noncommercial-1.0.0
 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`, `userland/accel-kext/LICENSE.PolyForm-NC`). Noncommercial use only. It
 also includes four MIT headers of Vermilion `src/vermilion-boot` (`PhxDdc.h`, `PhxEdid.h`, `PhxGamma.h`,
-`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0005` are rdna3-macos changes to that source:
+`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0010` are rdna3-macos changes to that source:
 - the headless `Info.plist`;
 - no `PhxDisplay` nub;
 - `NMXHeadlessVram`, a VRAM / GPU-VA provider without a framebuffer (new `accel/nmx_headless.h`);
 - `debug.nmxaccel_headless = 1`;
-- the `'N48N'` proxy refused.
+- the `'N48N'` proxy refused;
+- under `NMX_FB` (0006..0010): the `PhxDisplay` nub again, `PhxAMDFB` on RDNA3Graphics' framebuffer slice with a
+  synthetic "RDNA3 Virtual" EDID and no DCN access, `NMXHeadlessVram` kept as the VRAM provider,
+  `debug.nmxaccel_headless = 0`, and automatic display-pipe arming.
 
 They are distributed under the same PolyForm Noncommercial license with the Required Notice. Built against
 MacKernelSDK (acidanthera, `3f750085caa17ec3a7880f11c11bf4f48cd6a164`, BSD-3-Clause / APSL headers, not copied). The

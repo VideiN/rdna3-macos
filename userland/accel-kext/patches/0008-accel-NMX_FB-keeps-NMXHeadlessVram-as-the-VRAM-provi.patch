@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 18:30:08 +0900
+Subject: [PATCH 8/10] accel: NMX_FB keeps NMXHeadlessVram as the VRAM
+ provider
+
+rdna3-macos (task 022, answer D2): once PhxAMDFB publishes, vramService()
+used to switch the accelerator's VRAM / GPU-VA requests to it. Under NMX_FB
+PhxAMDFB keeps no pool (patch 0007), so NMXHeadlessVram (system memory, 256
+MiB cap) answers them as in the headless build. Scan-out requests still go to
+the framebuffer.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ accel/nvrm-accel.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index fa5fde1..75f5f57 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -308,7 +308,11 @@ public:
+     static NVAccel *gAccel;
+     IOService *fFB = nullptr;
+     IOService *fVramSvc = nullptr;   // NMX_HEADLESS: answers the VRAM / GPU-VA calls when no framebuffer exists
++#ifdef NMX_FB   // rdna3-macos: NMXHeadlessVram stays the VRAM / GPU-VA provider once PhxAMDFB publishes (PhxAMDFB has no pool)
++    IOService *vramService() const { return fVramSvc ? fVramSvc : fFB; }
++#else
+     IOService *vramService() const { return fFB ? fFB : fVramSvc; }
++#endif
+     IOService *volatile fFBs[kNvMaxFB] = {};
+     unsigned fFBRegistered = 0;
+     IOLock *fRegLock = nullptr;
+-- 
+2.53.0
+

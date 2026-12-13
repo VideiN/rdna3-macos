@@ -389,8 +389,8 @@ static bool test1(struct ctx *c)
 		       c->mp.memoryTypes[i].propertyFlags);
 	printf("  RDNA3HEAPS device_local_mib=%llu host_mib=%llu\n", (unsigned long long)(local >> 20),
 	       (unsigned long long)(host >> 20));
-	// patch 0020: exactly the kext's 880 MiB of allocatable VRAM, no phantom non-visible heap
-	EXPECT(local == (880ull << 20), "device-local heaps %llu MiB (want 880)", (unsigned long long)(local >> 20));
+	// patch 0020: exactly the kext's 832 MiB of allocatable VRAM (880 before task 022's 48 MiB framebuffer slice), no phantom non-visible heap
+	EXPECT(local == (832ull << 20), "device-local heaps %llu MiB (want 832)", (unsigned long long)(local >> 20));
 	for (uint32_t h = 0; h < c->mp.memoryHeapCount; h++) {
 		if (!(c->mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
 			continue;

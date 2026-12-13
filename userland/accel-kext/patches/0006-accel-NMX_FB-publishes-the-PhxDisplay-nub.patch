@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 18:28:44 +0900
+Subject: [PATCH 6/10] accel: NMX_FB publishes the PhxDisplay nub
+
+rdna3-macos (task 022, answer D2): NMX_FB (built together with NMX_HEADLESS)
+brings PhxAMDFB back: the accelerator publishes the private PhxDisplay nub
+again after registerService(). Info.plist is not patched: build.sh adds the
+PhxFB personality (IOProviderClass PhxDisplay) only to an NMX_FB build, so the
+headless bundle, signature included, stays the task 021 build.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ accel/nvrm-accel.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index ec9bdec..f1ac43b 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -831,7 +831,8 @@ public:
+             registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
+             // Publish a private PhxDisplay nub so PhxAMDFB matches it (not the IOPCIDevice) -> no IOFramebuffer
+             // contest with IONDRVFramebuffer; the fb starts after us. (nullmoth NVRM.cpp nvrm_display_publish.)
+-#ifndef NMX_HEADLESS
++#if !defined(NMX_HEADLESS) || defined(NMX_FB)
++            // rdna3-macos NMX_FB: the nub again, so PhxAMDFB starts on RDNA3Graphics' framebuffer slice (rdna3-fb-*)
+             if (PhxDisplay *disp = OSTypeAlloc(PhxDisplay)) {
+                 if (disp->init() && disp->attach(provider)) { disp->registerService(); ALOG("PhxDisplay nub published -> PhxAMDFB can match it"); }
+                 else { ALOG("PhxDisplay nub publish FAILED"); disp->release(); }
+-- 
+2.53.0
+

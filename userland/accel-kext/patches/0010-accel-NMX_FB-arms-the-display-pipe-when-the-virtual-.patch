@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 18:30:45 +0900
+Subject: [PATCH 10/10] accel: NMX_FB arms the display pipe when the virtual
+ panel publishes
+
+rdna3-macos (task 022, answer D2): the desktop needed a daemon to write
+debug.nvaccelfb=3 and debug.nvaccel_iop=1. Under NMX_FB, 500 ms after head 0
+publishes, the accelerator does both itself, once per boot: it registers the
+scan-out-backed display pipe, then publishes IOAccelDisplayPipeCapabilities
+and opens the transaction hooks. Boot-arg -nmxfbnoarm leaves both for a manual
+write. The AGDC (debug.phxagdc) stays off as before. The headless build has
+none of this code.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ accel/nvrm-accel.cpp | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index 3530674..38d50aa 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -95,6 +95,13 @@ static int gNvIgpu = 0;
+ static int gPhxHead2 = 0;
+ static void phxHead2RegisterLater(void *, void *);
+ static struct thread_call *gHead2RegCall = nullptr;
++#ifdef NMX_FB
++// rdna3-macos NMX_FB: the arming the phxboot daemon used to do by hand, run once when head 0 (the virtual panel)
++// publishes: debug.nvaccelfb=3 (the scan-out-backed display pipe) then debug.nvaccel_iop=1 (display-pipe transactions)
++static void nmxFbArmLater(void *, void *);
++static struct thread_call *gNmxFbArmCall = nullptr;
++static volatile UInt32 gNmxFbArmed = 0;
++#endif
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvIgpu, 0,
+            "1 = give an Intel built-in panel (NMIntelFB, head 4) a display pipe on this accelerator");
+ 
+@@ -332,6 +339,20 @@ public:
+             if (OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFBs[idx])) { OSBitOrAtomic(1u << idx, &gNvHeadsPublished); kept = true; }
+             else { newService->release(); what = "DUPLICATE -- the first one keeps the slot"; }
+         }
++#ifdef NMX_FB
++        if (kept && idx == 0 && OSCompareAndSwap(0, 1, &gNmxFbArmed)) {   // once per boot; -rdna3-nofb / -phxfboff never get here
++            char ba[8];
++            if (PE_parse_boot_argn("-nmxfbnoarm", ba, sizeof ba))
++                ALOG("NMX_FB: head 0 published, -nmxfbnoarm: not arming (debug.nvaccelfb=3 / debug.nvaccel_iop=1 by hand)");
++            else {
++                if (!gNmxFbArmCall) gNmxFbArmCall = thread_call_allocate(nmxFbArmLater, nullptr);
++                uint64_t when = 0; clock_interval_to_deadline(500, kMillisecondScale, &when);
++                if (gNmxFbArmCall) thread_call_enter_delayed(gNmxFbArmCall, when);
++                ALOG("NMX_FB: head 0 published: arming in 500 ms (nvaccelfb=3, nvaccel_iop=1)%s",
++                     gNmxFbArmCall ? "" : " -- thread_call_allocate FAILED");
++            }
++        }
++#endif
+ #ifdef PHX_FB
+         if (kept && idx == 1 && gPhxHead2 == 1) {   // M7 S3a: never for head 0, never unless debug.phxhead2=1
+             if (!gHead2RegCall) gHead2RegCall = thread_call_allocate(phxHead2RegisterLater, nullptr);
+@@ -1551,6 +1572,23 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+     return kIOReturnSuccess;
+ }
+ 
++#ifdef NMX_FB
++static void nmxFbArmLater(void *, void *)
++{
++    NVAccel *a = NVAccel::gAccel;
++    if (!a) { ALOG("NMX_FB arm: no NVAccel"); return; }
++    ALOG("NMX_FB arm: debug.nvaccelfb=3");
++    NVAccel::triggerFromSysctl(3);
++    OSDictionary *caps = OSDictionary::withCapacity(2);
++    if (!caps) { ALOG("NMX_FB arm: no memory for the display-pipe capabilities; debug.nvaccel_iop stays 0"); return; }
++    caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
++    caps->setObject("TransactionsSupported", kOSBooleanTrue);
++    a->setProperty("IOAccelDisplayPipeCapabilities", caps);
++    caps->release();
++    gNvIop = 1;
++    ALOG("NMX_FB arm: debug.nvaccel_iop=1 -- capabilities published, transaction hooks OPEN");
++}
++#endif
+ static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
+ {
+     int v = gNvIop;
+-- 
+2.53.0
+

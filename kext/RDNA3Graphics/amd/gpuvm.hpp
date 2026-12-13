@@ -30,7 +30,18 @@ constexpr uint64_t kMiB = 0x100000ull;
 // [0, 2 MiB) and [16 MiB, 64 MiB) (TMR) stay refused first and independently (cplayout::checkCpuWrite); [64, 80) is the
 // CP arena (017). Page tables and visible VRAM BOs live above it, inside the 1 GiB BAR0.
 constexpr uint64_t kPtPoolLo = 80 * kMiB, kPtPoolHi = 144 * kMiB;      // 64 MiB = 16384 tables of 4 KiB
-constexpr uint64_t kBoPoolLo = 144 * kMiB, kBoPoolHi = 1024 * kMiB;    // 880 MiB visible VRAM BO pool
+constexpr uint64_t kBoPoolLo = 144 * kMiB, kBoPoolHi = 976 * kMiB;     // 832 MiB visible VRAM BO pool
+// Task 022 (answer D1): 48 MiB scan-out framebuffer slice at the top of BAR0 (1080p 8.3 MB .. 4K 33.2 MB), never a BO.
+// Published on the IOPCIDevice as rdna3-fb-{phys,offset,size} for PhxAMDFB; read back only through selector 99.
+constexpr uint64_t kFbLo = 976 * kMiB, kFbHi = 1024 * kMiB, kFbSize = kFbHi - kFbLo;
+constexpr uint64_t kFbReadMax = 16 * kMiB;                              // one RDNA3_SEL_FB_READ call
+// RDNA3_SEL_FB_READ bounds: a non-empty range inside [0, fbSize), at most kFbReadMax, 4-byte granular.
+constexpr bool fbReadCheck(uint64_t off, uint64_t len, uint64_t fbSize)
+{
+	return len && len <= kFbReadMax && !((off | len) & 3) && off + len > off && off + len <= fbSize && fbSize <= kFbSize;
+}
+// The slice is published only with a working user VM, a BAR0 that reaches its end, and no -rdna3-nofb.
+constexpr bool fbSliceAllowed(bool uvmOk, uint64_t bar0Size, bool nofb) { return uvmOk && !nofb && bar0Size >= kFbHi; }
 constexpr uint32_t kPtChunkBytes = 64u << 10;                           // vmt::kChunkBytes
 constexpr uint32_t kPtTables = (uint32_t)((kPtPoolHi - kPtPoolLo) / 4096);
 constexpr uint32_t kPtChunks = (uint32_t)((kPtPoolHi - kPtPoolLo) / kPtChunkBytes);
@@ -69,7 +80,7 @@ constexpr bool accelClaimAllowed(bool uvmOk, bool novm, bool nouc, bool noaccel)
 }
 constexpr uint32_t kBoGranules = (uint32_t)((kBoPoolHi - kBoPoolLo) / kBoGranule);
 static_assert(kPtTables == 16384 && kPtTables < 0xFFFF, "pool table numbers fit vmt::kNil links");
-static_assert(kBoGranules == 14080, "880 MiB / 64 KiB");
+static_assert(kBoGranules == 13312, "832 MiB / 64 KiB");
 static_assert(kPtPoolLo >= 80 * kMiB && kPtPoolHi <= kBoPoolLo, "PT pool above the CP arena, below the BO pool");
 
 constexpr bool overlaps(uint64_t a, uint64_t aEnd, uint64_t b, uint64_t bEnd) { return a < bEnd && b < aEnd; }
@@ -85,6 +96,13 @@ static_assert(!poolRangeSafe(64 * kMiB - 4096, 8192) && !poolRangeSafe(2 * kMiB 
               "refusal edges");
 constexpr bool inPtPool(uint64_t off, uint64_t len) { return len && off >= kPtPoolLo && off + len <= kPtPoolHi && off + len > off; }
 constexpr bool inBoPool(uint64_t off, uint64_t len) { return len && off >= kBoPoolLo && off + len <= kBoPoolHi && off + len > off; }
+constexpr bool inFb(uint64_t off, uint64_t len) { return len && off >= kFbLo && off + len <= kFbHi && off + len > off; }
+static_assert(kFbLo == kBoPoolHi && kFbSize == 48 * kMiB && poolRangeSafe(kFbLo, kFbSize) && !inBoPool(kFbLo, 4) &&
+              !inBoPool(kBoPoolHi - 4, 8) && inBoPool(kBoPoolHi - 4, 4) && inFb(kFbLo, kFbSize) && !inFb(kFbLo - 4, 8),
+              "fb slice follows the BO pool, refused ranges untouched");
+static_assert(fbReadCheck(0, 4, kFbSize) && fbReadCheck(kFbSize - kFbReadMax, kFbReadMax, kFbSize) &&
+              !fbReadCheck(kFbSize - 4, 8, kFbSize) && !fbReadCheck(0, 0, kFbSize) && !fbReadCheck(2, 4, kFbSize) &&
+              !fbReadCheck(0, kFbReadMax + 4, kFbSize) && !fbReadCheck(~0ull - 3, 4, kFbSize), "FB_READ bounds");
 
 // ---- PTE / PDE (gmc_v11_0.c format comment) --------------------------------------------------------------------
 constexpr uint64_t kPteValid = 1ull << 0, kPteSystem = 1ull << 1, kPteSnooped = 1ull << 2, kPteExec = 1ull << 4,

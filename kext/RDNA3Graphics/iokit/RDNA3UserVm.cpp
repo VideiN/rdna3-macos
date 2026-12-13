@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // RDNA3Graphics — Phase 2.6 (task 018, Director answer 018): GFXHUB user VM on VMIDs 1..7, VRAM page-table / BO
-// pools, queue hand-off of KCQ0 / KGQ0 and the submission path used by RDNA3UserClient.
+// pools, queue hand-off of KCQ0 / KGQ0 and the submission path used by IOAccelRDNA3NativeClient.
 //
 // Adapted from Vermilion src/vermilion-boot/phx_vm.cpp and phx_queue.cpp (MIT, Copyright (c) 2026 Vermilion
 // contributors; THIRD_PARTY_NOTICES.md): context allocation with 64 KiB page-table chunks, LRU lending of hardware
@@ -394,7 +394,7 @@ IOReturn RDNA3Graphics::newUserClient(task_t owningTask, void *securityID, UInt3
 		uvmClientEvent(3);
 		return kIOReturnUnsupported;
 	}
-	RDNA3UserClient *c = OSTypeAlloc(RDNA3UserClient);
+	IOAccelRDNA3NativeClient *c = OSTypeAlloc(IOAccelRDNA3NativeClient);
 	if (!c)
 		return kIOReturnNoMemory;
 	if (!c->initWithTask(owningTask, securityID, type)) {
@@ -857,6 +857,58 @@ bool RDNA3Graphics::uvmHostReserve(uint64_t size)
 	}
 }
 
+// Task 022 (answer 022 D1): the 48 MiB scan-out framebuffer slice [976 MiB, 1 GiB) of BAR0. Not part of any pool, so
+// no BO can land there; zeroed here through the write-combined BAR0 mapping (cplayout window 5), then published on the
+// IOPCIDevice for PhxAMDFB (VermilionAccel NMX_FB) before the NMXAccel claim. -rdna3-nofb: nothing is published, so
+// PhxAMDFB refuses to start and the accelerator stays headless.
+void RDNA3Graphics::runFbSlice()
+{
+	const bool nofb = bootArg("-rdna3-nofb");
+	const uint64_t barSize = bar0_.map ? bar0_.size : 0;
+	const char *st = "disabled:-rdna3-nofb";
+	if (!nofb && !gpuvm::fbSliceAllowed(uvmOk_, barSize, false)) {
+		st = uvmOk_ ? "disabled:bar0-too-small" : "not-ready";
+	} else if (!nofb) {
+		const int ws = cplayout::checkCpuWrite(gpuvm::kFbLo, (uint32_t)gpuvm::kFbSize, barSize, true);
+		if (ws != cplayout::kWinOk || !gpuvm::inFb(gpuvm::kFbLo, gpuvm::kFbSize) ||
+		    !gpuvm::poolRangeSafe(gpuvm::kFbLo, gpuvm::kFbSize)) {
+			vramWriteRefused_++;
+			LOG("FB SLICE WRITE REFUSED (%s)", cplayout::winStatusName(ws));
+			st = "refused";
+		} else {
+			volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(bar0_.map->getVirtualAddress() + gpuvm::kFbLo);
+			for (uint64_t i = 0; i < gpuvm::kFbSize / 8; i++)
+				p[i] = 0;
+			storeFence();
+			pci_->setProperty("rdna3-fb-phys", bar0_.phys + gpuvm::kFbLo, 64);
+			pci_->setProperty("rdna3-fb-offset", gpuvm::kFbLo, 64);
+			pci_->setProperty("rdna3-fb-size", gpuvm::kFbSize, 64);
+			fbOk_ = true;
+			st = "published";
+		}
+	}
+	if (OSDictionary *d = OSDictionary::withCapacity(4)) {
+		dStr(d, "state", st);
+		dNum(d, "offset", gpuvm::kFbLo, 64);
+		dNum(d, "size", gpuvm::kFbSize, 64);
+		dNum(d, "phys", fbOk_ ? bar0_.phys + gpuvm::kFbLo : 0, 64);
+		setProperty("RDNA3Fb", d);
+		d->release();
+	}
+	LOG("fb slice: %s (BAR0 +0x%llx, %llu MiB)", st, gpuvm::kFbLo, gpuvm::kFbSize >> 20);
+}
+
+IOReturn RDNA3Graphics::uvmFbRead(uint64_t off, uint64_t len, IOMemoryDescriptor *dst)
+{
+	if (!fbOk_ || !bar0_.map || !dst || !gpuvm::fbReadCheck(off, len, gpuvm::kFbSize) || dst->getLength() < len)
+		return kIOReturnBadArgument;
+	const void *src = reinterpret_cast<const void *>(bar0_.map->getVirtualAddress() + gpuvm::kFbLo + off);
+	if (dst->writeBytes(0, src, len) != len)
+		return kIOReturnIOError;
+	OSIncrementAtomic64(&fbReads_);
+	return kIOReturnSuccess;
+}
+
 // Task 021 (answer 021 D3): hand the IOPCIDevice to VermilionAccel's NMXAccel (IOPropertyMatch nmxgpu-claimed = true)
 // only once the user VM is up, unless -rdna3-noaccel / -rdna3-novm / -rdna3-nouc (-rdna3-nocp leaves uvmOk_ false).
 void RDNA3Graphics::runAccelClaim()
@@ -918,7 +970,7 @@ void RDNA3Graphics::uvmFillInfo(phxn_info *inf)
 	inf->flags = PHXN_INFO_NATIVE_BOOT | (uvmFaultDw_ && rreg32(uvmFaultDw_) ? PHXN_INFO_HUNG : 0u);
 }
 
-// READREGS: admin only (RDNA3UserClient) and only these read-only dwords.
+// READREGS: admin only (IOAccelRDNA3NativeClient) and only these read-only dwords.
 IOReturn RDNA3Graphics::uvmReadRegs(uint32_t first, uint32_t count, uint32_t *out)
 {
 	if (!uvmOk_)
@@ -998,6 +1050,7 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	dNum(d, "gtt_used", uvmGttUsed(), 64);
 	dNum(d, "host_pinned_bytes", uvmHostUsed(), 64);
 	dNum(d, "host_pinned_max", gpuvm::kHostPinCap, 64);
+	dNum(d, "fb_reads", (uint64_t)fbReads_, 64);
 	dArr(d, "vmid_owner", hw, gpuvm::kNumVmids);
 	dArr(d, "ctx_cntl_after_bind", cntlAfter + gpuvm::kFirstVmid, gpuvm::kNumVmids);
 	dNum(d, "clients_live", (uint32_t)uvmClients_);

@@ -8,7 +8,8 @@
 //   2. [16 MiB, 64 MiB)      permanently refused (PSP TMR, kTmrVramOffset + kTmrMax)
 //   3. allowed only if fully inside [2 MiB, 16 MiB) (window 1, Phase 2.0-2.4) or [64 MiB, 80 MiB) (window 2, arena),
 //      or (Phase 2.6, only with pools = true) fully inside the page-table pool [80 MiB, 144 MiB) (window 3) or the
-//      visible VRAM BO pool [144 MiB, 1024 MiB) (window 4) (amd/gpuvm.hpp; Director answer 018 item 6)
+//      visible VRAM BO pool [144 MiB, 976 MiB) (window 4) (amd/gpuvm.hpp; Director answer 018 item 6), or the
+//      48 MiB scan-out framebuffer slice [976 MiB, 1024 MiB) (window 5, task 022 answer D1)
 //   4. and fully inside the mapped BAR0
 // Every GPU (MC) address handed to CP / MES / KIQ firmware lies inside the arena (inArena()), so GPU-side writes
 // (rptr report, fences, test buffers) stay there too. MC address = fb_start (read at runtime) + VRAM offset.
@@ -25,7 +26,8 @@ constexpr uint64_t kForbidTmrLo = 16 * kMiB, kForbidTmrHi = 64 * kMiB;
 constexpr uint64_t kWin1Lo = 2 * kMiB, kWin1Hi = 16 * kMiB;
 constexpr uint64_t kArenaLo = 0x04000000ull, kArenaHi = 0x05000000ull;   // [64 MiB, 80 MiB)
 constexpr uint64_t kPtPoolLo = 0x05000000ull, kPtPoolHi = 0x09000000ull;  // [80 MiB, 144 MiB)  (gpuvm::kPtPool*)
-constexpr uint64_t kBoPoolLo = 0x09000000ull, kBoPoolHi = 0x40000000ull;  // [144 MiB, 1 GiB)   (gpuvm::kBoPool*)
+constexpr uint64_t kBoPoolLo = 0x09000000ull, kBoPoolHi = 0x3D000000ull;  // [144 MiB, 976 MiB) (gpuvm::kBoPool*)
+constexpr uint64_t kFbLo = 0x3D000000ull, kFbHi = 0x40000000ull;          // [976 MiB, 1 GiB)  (gpuvm::kFb*)
 
 enum WinStatus : int {
 	kWinOk = 0,
@@ -50,7 +52,8 @@ constexpr int checkCpuWrite(uint64_t off, uint64_t len, uint64_t bar0Size, bool 
 	if (overlaps(off, end, kForbidLowLo, kForbidLowHi)) return kWinForbiddenLow;
 	if (overlaps(off, end, kForbidTmrLo, kForbidTmrHi)) return kWinForbiddenTmr;
 	if (!within(off, end, kWin1Lo, kWin1Hi) && !within(off, end, kArenaLo, kArenaHi) &&
-	    !(pools && (within(off, end, kPtPoolLo, kPtPoolHi) || within(off, end, kBoPoolLo, kBoPoolHi))))
+	    !(pools && (within(off, end, kPtPoolLo, kPtPoolHi) || within(off, end, kBoPoolLo, kBoPoolHi) ||
+	                within(off, end, kFbLo, kFbHi))))
 		return kWinOutside;
 	if (end > bar0Size) return kWinBar;
 	return kWinOk;
@@ -129,6 +132,16 @@ static_assert(checkCpuWrite(kPtPoolLo, 4, 0x40000000ull) == kWinOutside &&
               checkCpuWrite(kBoPoolHi - 4, 4, 0x40000000ull, true) == kWinOk &&
               checkCpuWrite(kArenaHi - 4, 8, 0x40000000ull, true) == kWinOutside, "pool windows (018)");
 static_assert(kPtPoolLo == kArenaHi && kPtPoolHi == kBoPoolLo, "pools follow the arena");
+// task 022 (answer D1): the framebuffer slice ends the BO pool, closes the 1 GiB BAR0, and is never a BO
+static_assert(kFbLo == kBoPoolHi && kFbHi == 0x40000000ull && kFbHi - kFbLo == 48 * kMiB, "fb slice [976M, 1G)");
+static_assert(!overlaps(kFbLo, kFbHi, kForbidLowLo, kForbidLowHi) && !overlaps(kFbLo, kFbHi, kForbidTmrLo, kForbidTmrHi) &&
+              !overlaps(kFbLo, kFbHi, kArenaLo, kArenaHi) && !overlaps(kFbLo, kFbHi, kPtPoolLo, kPtPoolHi) &&
+              !overlaps(kFbLo, kFbHi, kBoPoolLo, kBoPoolHi), "fb slice disjoint from every other range");
+static_assert(checkCpuWrite(kFbLo, kFbHi - kFbLo, 0x40000000ull, true) == kWinOk &&
+              checkCpuWrite(kFbLo, 4, 0x40000000ull) == kWinOutside &&
+              checkCpuWrite(kBoPoolHi - 4, 8, 0x40000000ull, true) == kWinOutside &&
+              checkCpuWrite(kFbHi - 4, 8, 0x40000000ull, true) == kWinOutside &&
+              checkCpuWrite(kFbLo, kFbHi - kFbLo, kFbHi - 4096, true) == kWinBar, "fb window (022)");
 
 }  // namespace cplayout
 }  // namespace rdna3

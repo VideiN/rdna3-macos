@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 18:29:42 +0900
+Subject: [PATCH 7/10] accel: NMX_FB PhxAMDFB on RDNA3Graphics' slice, virtual
+ EDID, no DCN access
+
+rdna3-macos (task 022, answer D2). Under NMX_FB PhxAMDFB, without a GOP and
+without PhxBringup:
+- takes its surface from the IOPCIDevice properties rdna3-fb-phys /
+  rdna3-fb-size that RDNA3Graphics 0.8.0 publishes (BAR0 + 976 MiB, 48 MiB),
+  1920x1080, row 7680, instead of IOPlatformExpert::getConsoleInfo and a BAR
+  probe (offset 0 = RDNA3Graphics' reserved low VRAM). It refuses to start
+  without the slice (RDNA3Graphics -rdna3-nofb);
+- needs no NVRAM phxfb-boot arming;
+- serves its own EDID, "RDNA3 Virtual" 1920x1080@60, not the Acer KG241Q's;
+- never maps BAR5: no measureRefresh (OTG reads of an unpowered DCN), no
+  flips, so flip B (VRAM 16-48 MiB = the PSP TMR) is never set up; the 60 Hz
+  software VBL timer is unchanged;
+- skips its 128-512 MiB contiguous VRAM pool (NMXHeadlessVram stays the
+  provider), the rotated-mode publish, head 1 (VRAM 64-80 MiB = RDNA3Graphics'
+  CP arena) and the hp0 hot-plug register writes.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ accel/nvrm-accel.cpp  |  4 +++
+ accel/phxfb.cpp       | 67 +++++++++++++++++++++++++++++++++++++++++++
+ accel/phxhotplug0.cpp |  6 ++++
+ 3 files changed, 77 insertions(+)
+
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index f1ac43b..fa5fde1 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -730,6 +730,10 @@ public:
+     // reads the AGDC framebuffer list once, when WindowServer starts).
+     PhxDisplay *fHead2Nub = nullptr;
+     static int publishHead2() {
++#ifdef NMX_FB   // rdna3-macos: one virtual panel; head 1's surface would sit in RDNA3Graphics' CP arena
++        ALOG("debug.phxhead2=1 refused: NMX_FB has one virtual panel");
++        return EPERM;
++#endif
+         if (!gAccel || !gAccel->fPCI) { ALOG("debug.phxhead2=1 but no NVAccel/PCI is running"); return ENXIO; }
+         if (!gAccel->fFBs[0]) { ALOG("debug.phxhead2=1 refused: head 0 (PhxAMDFB) has not published"); return EAGAIN; }
+         if (gAccel->fRegLock) IOLockLock(gAccel->fRegLock);
+diff --git a/accel/phxfb.cpp b/accel/phxfb.cpp
+index 3ba8b39..4671286 100644
+--- a/accel/phxfb.cpp
++++ b/accel/phxfb.cpp
+@@ -237,6 +237,23 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
+ // Since M6 step 2 it is only the fallback: loadEdid() serves the EDID PhxBringup (b79+) reads live over DDC.
+ // In this release the ID serial number (bytes 12-15) is zeroed and the checksum (byte 127) recomputed: a generic example
+ // EDID of that model, not anyone's monitor.
++#ifdef NMX_FB
++// rdna3-macos NMX_FB: the virtual panel's own EDID 1.4 (manufacturer RDN, "RDNA3 Virtual", 1920x1080@60 = CEA-861
++// VIC 16 timing, 148.5 MHz, DisplayPort 8 bpc, sRGB), served instead of a real monitor's until Phase 5 reads one over
++// DDC/AUX. Generated and checked (checksum, timing decode) by the rdna3-macos task 022 EDID script.
++static const uint8_t kRdna3VirtualEDID[128] = {
++    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x48, 0x8e, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x32, 0x24, 0x01, 0x04, 0xa5, 0x35, 0x1e, 0x78, 0x06, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
++    0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0xd1, 0xc0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
++    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c,
++    0x45, 0x00, 0x13, 0x2b, 0x21, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x38, 0x4c, 0x1e,
++    0x53, 0x11, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x52,
++    0x44, 0x4e, 0x41, 0x33, 0x20, 0x56, 0x69, 0x72, 0x74, 0x75, 0x61, 0x6c, 0x00, 0x00, 0x00, 0x10,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
++};
++// RDNA3Graphics' slice (rdna3-fb-*): 48 MiB at the top of BAR0; the virtual panel's mode
++static constexpr uint32_t kNmxFbWidth = 1920, kNmxFbHeight = 1080, kNmxFbRowBytes = 1920 * 4;
++#endif
+ static const uint8_t kPhxEDID[256] = {
+     0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x04, 0x72, 0x4d, 0x07,
+     0x00, 0x00, 0x00, 0x00, 0x01, 0x1e, 0x01, 0x03, 0x80, 0x34, 0x1d, 0x78,
+@@ -878,6 +895,16 @@ public:
+     // monitor for head 1, so head 1 does not ask it (why kWhyNoProvider, the AOC fallback). Head 0 falls back by its
+     // source too (phxhead::fallbackForHead; it kept kPhxEDID, the Acer's, even for the AOC on pipe 0).
+     void loadEdid() {
++#ifdef NMX_FB
++        // rdna3-macos NMX_FB: no PhxBringup to read a monitor: always the virtual panel's EDID
++        memcpy(fEdid, kRdna3VirtualEDID, sizeof kRdna3VirtualEDID);
++        fEdidLen = sizeof kRdna3VirtualEDID;
++        if (OSData *d = OSData::withBytes(fEdid, fEdidLen)) { setProperty("phx-edid", d); d->release(); }
++        setProperty("phx-edid-live", kOSBooleanFalse);
++        setProperty("phx-edid-why", (unsigned long long)phxedid::kWhyDisabled, 32);
++        PFBLOG("EDID: NMX_FB virtual panel \"RDNA3 Virtual\" 1920x1080@60, %u bytes", fEdidLen);
++        return;
++#endif
+         const bool second = fHead != 0;
+         uint8_t live[256] = {};
+         uint32_t len = 0, src = second ? phxddc::kSrcOther : 0;
+@@ -1260,6 +1287,7 @@ static int phxfbResyncSysctl SYSCTL_HANDLER_ARGS
+ 
+ // One boot per arming: `nvram phxfb-boot=1` lets the next start take the panel, and start removes the variable and
+ // commits NVRAM at once, so a boot that panics after this point comes back on the firmware framebuffer without hands.
++#ifndef NMX_FB   // rdna3-macos NMX_FB: never armed through NVRAM
+ static bool takeBootArming()
+ {
+     IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+@@ -1281,6 +1309,7 @@ static bool takeBootArming()
+     opts->release();
+     return armed && !stuck;
+ }
++#endif
+ 
+ bool PhxAMDFB::start(IOService *provider)
+ {
+@@ -1290,7 +1319,9 @@ bool PhxAMDFB::start(IOService *provider)
+     // nub carries no such property and everything below is head 0's path as before
+     if (OSNumber *hn = provider ? OSDynamicCast(OSNumber, provider->getProperty("phx-display-index")) : nullptr)
+         if (hn->unsigned32BitValue() != 0) return startHead(provider, hn->unsigned32BitValue());
++#ifndef NMX_FB   // rdna3-macos NMX_FB: no one-shot NVRAM arming; RDNA3Graphics' published slice is the gate
+     if (!takeBootArming()) { PFBLOG("NVRAM phxfb-boot not set: leaving the firmware framebuffer this boot"); return false; }
++#endif
+     fPCI = OSDynamicCast(IOPCIDevice, provider);
+     if (!fPCI && provider) fPCI = OSDynamicCast(IOPCIDevice, provider->getProvider());   // provider is the PhxDisplay nub
+     if (!fPCI) return false;
+@@ -1306,6 +1337,28 @@ bool PhxAMDFB::start(IOService *provider)
+             if (o != this && OSDynamicCast(IOFramebuffer, o)) fBeside = true;
+         it->release();
+     }
++#ifdef NMX_FB
++    // rdna3-macos NMX_FB: no GOP console to take over (rombar=0). The surface is the slice RDNA3Graphics zeroed and
++    // published on the IOPCIDevice: rdna3-fb-phys / rdna3-fb-size (BAR0 + 976 MiB, 48 MiB). Without it (RDNA3Graphics
++    // -rdna3-nofb, or not up) PhxAMDFB does not start and the accelerator stays as headless as before.
++    {
++        OSNumber *ph = OSDynamicCast(OSNumber, fPCI->getProperty("rdna3-fb-phys"));
++        OSNumber *sz = OSDynamicCast(OSNumber, fPCI->getProperty("rdna3-fb-size"));
++        const uint64_t phys = ph ? ph->unsigned64BitValue() : 0, size = sz ? sz->unsigned64BitValue() : 0;
++        fWidth = kNmxFbWidth; fHeight = kNmxFbHeight; fRowBytes = kNmxFbRowBytes;
++        if (!phys || (phys & PAGE_MASK) || size < (uint64_t)fRowBytes * fHeight) {
++            PFBLOG("NMX_FB: no usable rdna3-fb slice (phys 0x%llx size 0x%llx): not starting", phys, size);
++            return false;
++        }
++        fBase = (IOPhysicalAddress)phys;
++        if (IODeviceMemory *sm = IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight)) {
++            fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
++        }
++        if (!fSurfMap) { PFBLOG("NMX_FB: the slice at 0x%llx would not map write-combined", phys); return false; }
++        PFBLOG("NMX_FB: virtual panel %ux%u row %u on RDNA3Graphics' slice at physical 0x%llx (%llu MiB)", fWidth, fHeight,
++               fRowBytes, phys, size >> 20);
++    }
++#else
+     PE_Video v;
+     bzero(&v, sizeof(v));
+     IOPlatformExpert *pe = getPlatform();
+@@ -1352,6 +1405,7 @@ bool PhxAMDFB::start(IOService *provider)
+         fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
+     }
+     if (!fSurfMap) { PFBLOG("the console surface at 0x%llx would not map write-combined", (unsigned long long)fBase); return false; }
++#endif
+     // IOFramebuffer::start makes the framebuffer's controller only from a dependent ID that is already set
+     // (IOFBController::copyController(kDepIDCreate)); without one the controller stays NULL and the first power-change
+     // callout dereferences it (IOFramebuffer::powerStateWillChangeTo, panic 2026-10-20)
+@@ -1379,10 +1433,14 @@ bool PhxAMDFB::start(IOService *provider)
+     }
+     if (!IOFramebuffer::start(provider)) { OSSafeReleaseNULL(fSurfMap); return false; }
+     fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
++#ifndef NMX_FB   // NMX_FB: NMXHeadlessVram stays the accelerator's VRAM provider; no 128-512 MiB contiguous pool here
+     poolInit();
++#endif
+     setProperty("built-in", kOSBooleanTrue);
+     setProperty("PhxFBWidth", fWidth, 32); setProperty("PhxFBHeight", fHeight, 32);   // the AGDC's panel timing reads these
++#ifndef NMX_FB   // NMX_FB: no DCN reads (RDNA3Graphics never powers DCN): the 60 Hz software VBL as is
+     measureRefresh();
++#endif
+     head0ModeRate();   // with a mode list: the lit mode's exact period
+     if (!fNModes && fHTotal)   // rot12: no mode list -> the GOP mode may still rotate (the Acer alone on pipe 0)
+         fSingleOk = phxrot::singleMode(fEdid, fEdidLen, fWidth, fHeight, fHTotal, fVTotal, &fSingle, &fSingleT);
+@@ -1391,8 +1449,10 @@ bool PhxAMDFB::start(IOService *provider)
+     setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
+     if (fHTotal) { setProperty("PhxFBHTotal", fHTotal, 32); setProperty("PhxFBVTotal", fVTotal, 32); }   // the AGDC's panel timing
+     nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
++#ifndef NMX_FB   // NMX_FB: BAR5 stays unmapped, so flips, flip B (16-48 MiB = our TMR) and pipe reads all refuse
+     fMmio = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
+     if (fMmio && fMmio->getLength() < 0x5100u * 4) OSSafeReleaseNULL(fMmio);
++#endif
+     fFlipLock = IOLockAlloc();
+     gPhxFB = this;
+     fVblTimer = thread_call_allocate(vblFire, this);
+@@ -1411,7 +1471,9 @@ bool PhxAMDFB::start(IOService *provider)
+     phxAgdcInstall();
+     phxSurfMapInstall();
+     phxRotInstall();
++#ifndef NMX_FB   // NMX_FB: no rotated modes on the virtual panel
+     phxRotPublish(this, 0);   // rot10: head 0's IOFBProbeOptions from start (the gate is on by default; startHead does head 1)
++#endif
+     if (!gAliasSysctl) { for (auto *o : kFbOids) sysctl_register_oid(o); gAliasSysctl = true; }
+     phxHp0Install();   // hot-plug hp0: sysctls only; the poll starts with debug.phxhotplug0 >= 1 (default 0)
+     PFBLOG("panel published: %ux%u row %u at 0x%llx (vbl timer %s)", fWidth, fHeight, fRowBytes,
+@@ -1424,6 +1486,11 @@ bool PhxAMDFB::start(IOService *provider)
+ // write): OTG1's refresh at start, its tick's phase, debug.phxfb1_scan; with pipe 1 dark its VBL is the 60 Hz timer. Its EDID is the other monitor's (kext b81 phxddc::kSrcOther).
+ bool PhxAMDFB::startHead(IOService *provider, unsigned head)
+ {
++#ifdef NMX_FB   // rdna3-macos: no second head (its surface would be VRAM 64-80 MiB = RDNA3Graphics' CP arena)
++    (void)provider; (void)head; gHead1State = -1;
++    PFBLOG("NMX_FB: head %u refused (one virtual panel only)", head);
++    return false;
++#endif
+     fHead = head;
+     gHead1State = 3;   // starting (T2 10-29: a transient -1 here read as a failure to the arm script)
+     if (head != 1) { gHead1State = -1; PFBLOG("head %u: only one extra head is supported", head); fHead = 0; return false; }
+diff --git a/accel/phxhotplug0.cpp b/accel/phxhotplug0.cpp
+index 0041c6b..6d3a94d 100644
+--- a/accel/phxhotplug0.cpp
++++ b/accel/phxhotplug0.cpp
+@@ -104,6 +104,9 @@ static int phxHotplug0Sysctl SYSCTL_HANDLER_ARGS
+     if (err || !req->newptr) return err;
+     if (proc_suser(req->p)) return EPERM;
+     char a[8];
++#ifdef NMX_FB
++    (void)a; return EPERM;   // rdna3-macos NMX_FB: no HPD / DIG register access (DCN unpowered)
++#endif
+     if (PE_parse_boot_argn("-phxhotplugoff", a, sizeof a)) return EPERM;
+     if (!gPhxFB || !gHp0Lock || !gHp0Call) return ENXIO;
+     IOLockLock(gHp0Lock);
+@@ -157,6 +160,9 @@ static int phxHead0OnlineSysctl SYSCTL_HANDLER_ARGS
+     if (err || !req->newptr) return err;
+     if (proc_suser(req->p)) return EPERM;
+     char a[8];
++#ifdef NMX_FB
++    (void)a; return EPERM;   // rdna3-macos NMX_FB: no HPD / DIG register access (DCN unpowered)
++#endif
+     if (PE_parse_boot_argn("-phxhotplugoff", a, sizeof a)) return EPERM;
+     if (v != 0 && v != 1) return EINVAL;
+     if (!gPhxFB || !gHp0Lock) return ENXIO;
+-- 
+2.53.0
+

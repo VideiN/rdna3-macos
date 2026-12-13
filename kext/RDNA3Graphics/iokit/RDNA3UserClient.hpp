@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Vermilion contributors (IOAccelPhxNativeClient, adapted)
 // RDNA3Graphics — Phase 2.6 (task 018): the RADV-compatible "N48N" IOUserClient (UC type 0x4E34384E, ABI 1.12,
-// selectors 0..8 and, since task 021, 21 BO_IMPORT_HOST of amd/n48n_abi.h). Adapted from Vermilion src/vermilion-boot/phx_client.cpp, phx_wait.cpp and
+// selectors 0..8, since task 021 21 BO_IMPORT_HOST, since task 022 the private 99 FB_READ of amd/n48n_abi.h). Class name
+// IOAccelRDNA3NativeClient since task 022 (0.8.0): WindowServer's sandbox admits iokit-open only for IOAccel* classes
+// (Vermilion ABI 1.9 renamed its client IOAccelNavi48NativeClient for the same reason); the files keep their names. Adapted from Vermilion src/vermilion-boot/phx_client.cpp, phx_wait.cpp and
 // phx_classes.cpp (MIT; THIRD_PARTY_NOTICES.md). Changes: no scanout / surface-mark / debug selectors (the
 // PolyForm-NC vermilion-accel code is not used), real visible-VRAM BOs next to the GTT ones, IOBufferMemoryDescriptor
 // prepare() / complete(), READREGS limited to a read-only allowlist, the hardware VMID taken from the kext (1..7).
@@ -13,8 +15,8 @@
 
 class RDNA3Graphics;
 
-class RDNA3UserClient : public IOUserClient {
-	OSDeclareDefaultStructors(RDNA3UserClient)
+class IOAccelRDNA3NativeClient : public IOUserClient {
+	OSDeclareDefaultStructors(IOAccelRDNA3NativeClient)
 
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
@@ -84,4 +86,5 @@ private:
 	IOReturn doSubmit(IOExternalMethodArguments *a);
 	IOReturn doWaitSeq(IOExternalMethodArguments *a);
 	IOReturn doBoImportHost(IOExternalMethodArguments *a);
+	IOReturn doFbRead(IOExternalMethodArguments *a);
 };

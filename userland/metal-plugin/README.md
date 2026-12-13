@@ -29,6 +29,7 @@ above. The rest of this directory (`build.sh`, `SOURCE.sha256`, this README) is 
 |---|---|
 | `0001-metal-plugin-NVMTL_RUNTIME_DIR-and-a-bundle-relative.patch` | every `/Library/GPUBundles/nvmtl/...` runtime path goes through one define, `NVMTL_RUNTIME_DIR` (default unchanged), and a `libvulkan_radeon.dylib` next to the plugin executable is preferred for an AMD GPU (the translator already was bundle-relative) |
 | `0002-metal-plugin-an-RDNA3Graphics-GPU-selects-RADV.patch` | with neither `NVAccel` nor `NMXAccel` registered, the vendor of the `RDNA3Graphics` service's PCI parent (0x1002) selects RADV instead of the NVK default |
+| `0003-metal-plugin-system-GPUCompiler-libLLVM-as-the-in-me.patch` | without a bundled `air-runtime/libLLVM.dylib`, the in-memory bitcode reader opens the system's `GPUCompiler.framework` `libLLVM.dylib` (dyld shared cache, by its own path; a symlink does not load). The `air-opt` subprocess becomes the fallback, and `NVMTL_NO_SYSTEM_LLVM=1` turns this off. The optional AIR loop-unroll pre-pass stays off, because the system library lacks `LLVMGetArrayLength2` |
 
 No Vulkan-header fix was needed: the plugin builds against Mesa's `include/vulkan` (the tree of
 [`../../patches/mesa`](../../patches/mesa), Vulkan 1.4.363) with `-Werror=unguarded-availability-new`.

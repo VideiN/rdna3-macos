@@ -10,7 +10,7 @@
 //          --(SPIR-V reflection below: descriptor bindings, push constants, spec constants)--> Vulkan pipeline
 //          --(libvulkan_radeon.dylib, RADV + RDNA3Graphics.kext)--> RX 7900 XTX
 //
-//   Test 1  device (shared with rdna3_vk_test: identity, exact 880 MiB device-local heap, queues, GOLDEN_TSC)
+//   Test 1  device (shared with rdna3_vk_test: identity, exact 832 MiB device-local heap, queues, GOLDEN_TSC)
 //   Test M1 MSL compute `add` (c[i] = a[i] + b[i], the metaltest.m kernel) over 4096 floats: bit-exact on the compute
 //           queue (KCQ0) and the universal queue (KGQ0)
 //   Test M2 MSL vertex + fragment (tri.metal) -> 256x256 RGBA8 triangle on KGQ0, exact pixel checks, optional PPM

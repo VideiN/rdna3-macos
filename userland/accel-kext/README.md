@@ -35,6 +35,14 @@ above. The rest of this directory (`build.sh`, `SOURCE.sha256`, this README) is 
 | `0003-accel-NMX_HEADLESS-VRAM-GPU-VA-provider-without-a-fr.patch` | new `accel/nmx_headless.h`: `NMXHeadlessVram`, an `IOService` answering the six `callPlatformFunction` VRAM / GPU-VA requests the accelerator makes of its framebuffer (contiguous `IOBufferMemoryDescriptor` cap 256 MiB, `IORangeAllocator` VA at `0x1000_0000_0000` over 1 TiB); everything else `kIOReturnUnsupported`. `nvrm-accel.cpp` asks it instead of the absent framebuffer |
 | `0004-accel-NMX_HEADLESS-forces-debug.nmxaccel_headless-1.patch` | `gNvHeadless = 1` and `NMXAccelHeadless = Yes` in the registry |
 | `0005-accel-NMX_HEADLESS-refuses-the-N48N-proxy.patch` | the accelerator's own `'N48N'` user-client proxy returns `kIOReturnUnsupported`; RADV opens RDNA3Graphics' user client directly |
+| `0006-accel-NMX_FB-publishes-the-PhxDisplay-nub.patch` | the `PhxDisplay` nub is published again under `NMX_FB`. `build.sh` adds the `PhxFB` personality (`IOProviderClass PhxDisplay`) to the `Info.plist` of an `NMX_FB` build only |
+| `0007-accel-NMX_FB-PhxAMDFB-on-RDNA3Graphics-slice-virtual.patch` | under `NMX_FB`, `PhxAMDFB` takes its surface from `rdna3-fb-phys` / `rdna3-fb-size` on the `IOPCIDevice` (1920×1080, row 7680) and refuses to start without them. It skips `phxfb-boot` arming and `getConsoleInfo`, serves the synthetic `RDNA3 Virtual` 1920×1080@60 EDID, never maps BAR5 (no OTG reads, no flips, no flip-B in the TMR) and has no VRAM pool, rotated modes, head 1 or hp0 hot-plug |
+| `0008-accel-NMX_FB-keeps-NMXHeadlessVram-as-the-VRAM-provi.patch` | `vramService()` prefers `NMXHeadlessVram` under `NMX_FB` |
+| `0009-accel-NMX_FB-leaves-debug.nmxaccel_headless-at-0.patch` | under `NMX_FB`, `debug.nmxaccel_headless` stays 0 and `NMXAccelHeadless = No` (WindowServer may use the device) |
+| `0010-accel-NMX_FB-arms-the-display-pipe-when-the-virtual-.patch` | under `NMX_FB`, 500 ms after head 0 publishes the accelerator runs `debug.nvaccelfb=3` and `debug.nvaccel_iop=1` itself, once; `-nmxfbnoarm` skips it. The AGDC stays off |
+
+Without `NMX_FB`, 0006–0010 change nothing that is compiled: the headless bundle, signature included, is byte-identical
+to task 021's (`f1bb7712…`, checked in task 022).
 
 ## The hand-off (`nmxgpu-claimed`)
 
@@ -47,13 +55,15 @@ keeps working and `NMXAccel` never matches. `stop()` removes the property.
 ## Building and installing (guest, macOS 26.7.3)
 
 ```sh
-userland/accel-kext/build.sh vermilion/src MacKernelSDK out/      # -> out/VermilionAccel.kext, ad-hoc signed
+userland/accel-kext/build.sh vermilion/src MacKernelSDK out/            # headless (021): apps only
+NMX_FB=1 userland/accel-kext/build.sh vermilion/src MacKernelSDK out/   # 022: virtual panel + WindowServer
 ```
 
 `build.sh` does the following:
 - verifies the manifest and copies the listed files;
 - applies the patches;
-- compiles with Vermilion's `src/vermilion-accel/build.sh` flags plus `-DNMX_HEADLESS`;
+- compiles with Vermilion's `src/vermilion-accel/build.sh` flags plus `-DNMX_HEADLESS`, and `-DNMX_FB` on every file
+  when `NMX_FB=1`;
 - links against MacKernelSDK, runs `plutil -lint` and signs.
 
 Before loading, check the binary against the running kernel collections with `kext/RDNA3Graphics/tools/kc_extract.py`:
