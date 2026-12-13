@@ -19,6 +19,10 @@
 // doorbell ranges, VMID0 SH_MEM_CONFIG, clear-state buffer, MES 11 (KIQ pipe + scheduler pipe), SET_HW_RESOURCES(_1),
 // legacy KCQ / KGQ through MES ADD_QUEUE and ring tests. All CP memory in the arena [64 MiB, 80 MiB) of VRAM,
 // MC-direct through VMID0. Kill switches: -rdna3-nocp, -rdna3-nomes, -rdna3-nogfx. stop() unmaps and halts.
+// Phase 2.6 (answer 018): 4-level GPUVM on GFXHUB VMIDs 1..7 (LRU-lent to VM contexts), page tables in the VRAM pool
+// [80 MiB, 144 MiB), visible VRAM BOs in [144 MiB, 1 GiB), GTT BOs in system RAM (scatter-gather, snooped), the
+// RADV-compatible N48N IOUserClient (RDNA3UserClient, selectors 0..8) submitting IBs on KCQ0 / KGQ0 with a 64-bit
+// RELEASE_MEM fence. Kill switches: -rdna3-novm (no user VM, no user client), -rdna3-nouc (no user client).
 #pragma once
 
 #include <IOKit/IOService.h>
@@ -27,10 +31,12 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
 #include "amd/gfx11_cp.hpp"
 #include "amd/gfxhub3.hpp"
+#include "amd/gpuvm.hpp"
 #include "amd/hwio.hpp"
 #include "amd/ih6.hpp"
 #include "amd/mes11.hpp"
@@ -38,6 +44,9 @@
 #include "amd/reg_base.hpp"
 #include "amd/sdma6.hpp"
 #include "amd/smu13_setup.hpp"
+#include "amd/vm_tables.hpp"
+
+struct phxn_info;
 
 class RDNA3Graphics : public IOService {
 	OSDeclareDefaultStructors(RDNA3Graphics)
@@ -46,6 +55,33 @@ public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
 	void free() override;
+	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+
+	// ---- Phase 2.6 services for RDNA3UserClient (thread-safe: gpuLock_ inside; lock order client -> gpuLock_) ----
+	bool uvmReady() const { return uvmOk_; }
+	uint32_t uvmCtxAlloc();                                   // VM context handle 1..kMaxVmCtx, 0 = none free
+	// Wait (bounded 2 s, no lock) for lastSeq, then zero the context's tables, flush its VMID and free it.
+	// false: the GPU was not past lastSeq; the context stays busy (retired for this boot), tables kept.
+	bool uvmCtxFree(uint32_t h, uint64_t lastSeq);
+	IOReturn uvmMapGtt(uint32_t h, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, uint32_t vmFlags);
+	IOReturn uvmMapVram(uint32_t h, uint64_t va, uint64_t vramOff, uint64_t size, uint32_t vmFlags);
+	IOReturn uvmUnmap(uint32_t h, uint64_t va, uint64_t size);
+	IOReturn uvmSubmit(uint32_t h, bool gfx, const rdna3::gpuvm::Ib *ibs, uint32_t n, uint64_t *seq, uint32_t *vmid);
+	uint64_t uvmRetired();                                    // every seqno <= this has finished
+	uint64_t uvmEmitted();
+	uint32_t uvmVmidOf(uint32_t h);                           // hardware VMID bound to the context, 0 = none
+	bool uvmVramAlloc(uint64_t size, uint64_t *off);          // zeroed visible-VRAM range (64 KiB granules)
+	void uvmVramFree(uint64_t off, uint64_t size);
+	uint64_t uvmBar0Phys() const { return bar0_.phys; }
+	void uvmFillInfo(phxn_info *inf);                         // device part of QUERYINFO
+	IOReturn uvmReadRegs(uint32_t first, uint32_t count, uint32_t *out);   // read-only allowlist
+	uint32_t uvmFaultStatus(uint32_t *addrLo, uint32_t *addrHi);
+	void uvmGttAccount(int64_t delta);
+	uint64_t uvmGttUsed() const { return (uint64_t)uvmGttUsed_; }
+	void uvmClientEvent(int what);                            // 0 open, 1 close, 2 leak, 3 refused (stats)
+	void uvmPublish(const char *when);
+	void uvmDiag(const char *why);   // read-only stall dump, once per boot
+	bool uvmGttFlush() const { return uvmGttFlush_; }
 
 private:
 	struct Bar {
@@ -94,6 +130,17 @@ private:
 	void runCp11();                                      // Phase 2.5 (answer 017): CP + doorbells + MES + KCQ/KGQ
 	const char *cpBringup(OSDictionary *cp, OSDictionary *db, OSDictionary *mes, OSDictionary *kcq, OSDictionary *kgq);
 	void cpTeardown(const char *why);
+	void runUserVm();                                    // Phase 2.6 (answer 018): GFXHUB VMIDs 1..7 + pools
+	const char *uvmInit(OSDictionary *d);
+	uint64_t ptTablePhys(rdna3::vmt::Ctx &c, uint32_t i);
+	static uint64_t ptTableThunk(RDNA3Graphics *k, rdna3::vmt::Ctx &c, uint32_t i);
+	bool vmFlushTlb(uint32_t vmid);                      // gpuLock_ held
+	uint32_t vmBind(uint32_t h);                         // gpuLock_ held; hardware VMID or 0 (timeout)
+	uint64_t uvmRetiredLocked();
+	uint64_t readQueueFence(uint32_t qi);
+	bool poolZero(uint64_t off, uint32_t len);           // PT / BO pools only (checkCpuWrite pools + inPtPool/inBoPool)
+	IOReturn uvmMapCommon(uint32_t h, uint64_t va, uint64_t size, bool vram, IOMemoryDescriptor *md, uint64_t off,
+	                      uint32_t vmFlags);
 	bool wreg32Smn(uint32_t smnByteAddr, uint32_t v);    // RSMU index/data write, nbio43db::smnWriteAllowed() only
 	bool doorbellWrite(uint32_t byteOff, uint64_t v);    // BAR2 64-bit, nbio43db::checkDoorbell() only
 	static bool ioDoorbell(void *ctx, uint32_t byteOff, uint64_t v);
@@ -132,7 +179,7 @@ private:
 	static void ioMdelay(void *ctx, uint32_t ms);
 	static bool ioStage(void *ctx, const uint8_t *data, uint32_t len);
 
-	static constexpr unsigned kMaxWriteAllow = 160;
+	static constexpr unsigned kMaxWriteAllow = 224;   // answer 018: 87 used by 017 + <= 87 user-VM dwords
 	uint32_t wrAllow_[kMaxWriteAllow] = {};
 	unsigned wrAllowN_ = 0;
 	uint32_t refusedWrites_ = 0;
@@ -174,6 +221,50 @@ private:
 	uint32_t smnWrites_ = 0, smnRefused_ = 0, dbWrites_ = 0, dbRefused_ = 0, cpVramRefused_ = 0;
 	volatile SInt32 cpEopCount_ = 0;    // IVs with src_id 0xB5 (GFX_11_0_0__SRCID__CP_EOP_INTERRUPT), any client
 	uint32_t cpEopIv_[8] = {};
+	rdna3::gfx11cp::Ring kcqRing_{}, kgqRing_{};   // handed to the user VM (answer 018: live wptr / ring / wb kept)
+	bool cpKcqOk_ = false, cpKgqOk_ = false;       // ring + WRITE_DATA + fence tests passed
+	// Phase 2.6 state
+	struct UvmQueue {
+		rdna3::gfx11cp::Ring *ring;
+		rdna3::gpuvm::Track tr;
+		uint64_t fenceOff;         // VRAM offset of the 64-bit client fence (wb + 0x30)
+		bool ready, gfx;
+		uint32_t submits;
+		uint64_t lastStart, lastIbVa;   // ring dword index of the last submission, its first IB VA (diagnostics)
+		uint32_t lastCtx;
+	};
+	static constexpr uint32_t kMaxVmCtx = 16;
+	IOLock *gpuLock_ = nullptr;
+	bool uvmOk_ = false, uvmTouched_ = false, uvmGttFlush_ = false;
+	rdna3::gpuvm::VmidRegs vmidRegs_[8] = {};      // index = hardware VMID (1..7 used)
+	uint32_t uvmDw_[16] = {};                       // kVmRegDefs order
+	uint32_t diagDw_[24] = {};                      // kDiagRegDefs order
+	IOBufferMemoryDescriptor *faultPage_ = nullptr; // fault default page (system memory, Option A)
+	uint64_t faultPagePa_ = 0;
+	uint32_t uvmHubWrites_ = 0;
+	uint32_t hubBefore_[16] = {}, hubAfter_[16] = {};
+	const char *uvmHubEnable(OSDictionary *d, const rdna3::gfxhub3::Regs &hr);
+	const char *uvmGuardFence(OSDictionary *d);
+	volatile SInt32 diagDone_ = 0;
+	uint32_t uvmFaultDw_ = 0, uvmGrbmStatusDw_ = 0, uvmCpStatDw_ = 0, uvmRlcStatDw_ = 0, uvmFaultCntlDw_ = 0;
+	uint32_t uvmGbAddrConfig_ = 0;
+	uint64_t uvmVramPhysBase_ = 0;                  // vram_base_offset (GCMC_VM_FB_OFFSET << 24)
+	uint64_t uvmBoPoolHi_ = 0;                      // min(kBoPoolHi, BAR0 size)
+	rdna3::vmt::Ctx *vmCtx_ = nullptr;              // kMaxVmCtx, IOMalloc'd
+	rdna3::vmt::Shadow ptShadow_{};
+	void *ptShadowMem_ = nullptr;
+	uint32_t ptPoolNext_ = 0;                       // next free 64 KiB chunk of the PT pool
+	rdna3::gpuvm::HwVmid hwv_[rdna3::gpuvm::kNumVmids] = {};
+	uint64_t hwTick_ = 0, gSeq_ = 0;
+	UvmQueue uq_[2] = {};                           // 0 compute (KCQ0), 1 gfx (KGQ0)
+	rdna3::gpuvm::Granules *gran_ = nullptr;        // IOMalloc'd
+	volatile SInt64 uvmGttUsed_ = 0;
+	volatile SInt32 uvmClients_ = 0, uvmClientsOpened_ = 0, uvmClientsClosed_ = 0, uvmLeaks_ = 0, uvmRefused_ = 0;
+	uint32_t uvmRegWrites_ = 0, uvmBootWrites_ = 0, uvmTlbFlushes_ = 0, uvmTlbTimeouts_ = 0, uvmTlbMaxUs_ = 0;
+	uint32_t uvmBinds_ = 0, uvmSteals_ = 0, uvmBindTimeouts_ = 0, uvmMaps_ = 0, uvmUnmaps_ = 0, uvmMapFails_ = 0;
+	uint32_t uvmCtxRetired_ = 0, uvmSpaceWaits_ = 0, uvmSubmitFails_ = 0, uvmPoolRefused_ = 0;
+	uint32_t uvmPtEv_[rdna3::vmt::EvCount] = {};
+	uint32_t uvmCtxCntlBefore_[8] = {}, uvmCtxCntlAfter_[8] = {};
 	int msiIndex_ = -1;
 	int msiType_ = 0;
 	volatile SInt32 irqCount_ = 0;     // primary-interrupt (filter) count

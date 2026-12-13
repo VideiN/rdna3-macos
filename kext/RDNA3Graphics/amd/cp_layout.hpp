@@ -6,7 +6,9 @@
 // CPU write policy (BAR0 + HDP flush), checked in this order:
 //   1. [0, 2 MiB)            permanently refused (GOP / firmware-owned low VRAM)
 //   2. [16 MiB, 64 MiB)      permanently refused (PSP TMR, kTmrVramOffset + kTmrMax)
-//   3. allowed only if fully inside [2 MiB, 16 MiB) (window 1, Phase 2.0-2.4) or [64 MiB, 80 MiB) (window 2, arena)
+//   3. allowed only if fully inside [2 MiB, 16 MiB) (window 1, Phase 2.0-2.4) or [64 MiB, 80 MiB) (window 2, arena),
+//      or (Phase 2.6, only with pools = true) fully inside the page-table pool [80 MiB, 144 MiB) (window 3) or the
+//      visible VRAM BO pool [144 MiB, 1024 MiB) (window 4) (amd/gpuvm.hpp; Director answer 018 item 6)
 //   4. and fully inside the mapped BAR0
 // Every GPU (MC) address handed to CP / MES / KIQ firmware lies inside the arena (inArena()), so GPU-side writes
 // (rptr report, fences, test buffers) stay there too. MC address = fb_start (read at runtime) + VRAM offset.
@@ -22,6 +24,8 @@ constexpr uint64_t kForbidLowLo = 0, kForbidLowHi = 2 * kMiB;
 constexpr uint64_t kForbidTmrLo = 16 * kMiB, kForbidTmrHi = 64 * kMiB;
 constexpr uint64_t kWin1Lo = 2 * kMiB, kWin1Hi = 16 * kMiB;
 constexpr uint64_t kArenaLo = 0x04000000ull, kArenaHi = 0x05000000ull;   // [64 MiB, 80 MiB)
+constexpr uint64_t kPtPoolLo = 0x05000000ull, kPtPoolHi = 0x09000000ull;  // [80 MiB, 144 MiB)  (gpuvm::kPtPool*)
+constexpr uint64_t kBoPoolLo = 0x09000000ull, kBoPoolHi = 0x40000000ull;  // [144 MiB, 1 GiB)   (gpuvm::kBoPool*)
 
 enum WinStatus : int {
 	kWinOk = 0,
@@ -37,7 +41,7 @@ enum WinStatus : int {
 constexpr bool overlaps(uint64_t a, uint64_t aEnd, uint64_t b, uint64_t bEnd) { return a < bEnd && b < aEnd; }
 constexpr bool within(uint64_t a, uint64_t aEnd, uint64_t lo, uint64_t hi) { return a >= lo && aEnd <= hi; }
 
-constexpr int checkCpuWrite(uint64_t off, uint64_t len, uint64_t bar0Size)
+constexpr int checkCpuWrite(uint64_t off, uint64_t len, uint64_t bar0Size, bool pools = false)
 {
 	if (len == 0) return kWinEmpty;
 	if (off & 3) return kWinAlign;
@@ -45,7 +49,9 @@ constexpr int checkCpuWrite(uint64_t off, uint64_t len, uint64_t bar0Size)
 	const uint64_t end = off + len;
 	if (overlaps(off, end, kForbidLowLo, kForbidLowHi)) return kWinForbiddenLow;
 	if (overlaps(off, end, kForbidTmrLo, kForbidTmrHi)) return kWinForbiddenTmr;
-	if (!within(off, end, kWin1Lo, kWin1Hi) && !within(off, end, kArenaLo, kArenaHi)) return kWinOutside;
+	if (!within(off, end, kWin1Lo, kWin1Hi) && !within(off, end, kArenaLo, kArenaHi) &&
+	    !(pools && (within(off, end, kPtPoolLo, kPtPoolHi) || within(off, end, kBoPoolLo, kBoPoolHi))))
+		return kWinOutside;
 	if (end > bar0Size) return kWinBar;
 	return kWinOk;
 }
@@ -85,6 +91,8 @@ constexpr uint64_t kTestOff = 0x04050000ull;    // test buffers, 0x100 apart
 constexpr uint64_t kTestKiq = kTestOff + 0x000, kTestKcq = kTestOff + 0x100, kTestKgq = kTestOff + 0x200;
 constexpr uint64_t kUsedHi = 0x04060000ull;     // end of everything above (zeroed before use)
 constexpr uint32_t kPage = 0x1000;
+// Phase 2.6 (answer 018-2 item 1.4): GCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR page, zeroed, never handed to anything else
+constexpr uint64_t kSysDefaultPage = kUsedHi;
 
 constexpr uint32_t kCsbDwords = 960;            // gfx_v11_0_get_csb_size() for gfx11_cs_data (host test recomputes)
 constexpr uint32_t kCsbBytes = kCsbDwords * 4;
@@ -96,6 +104,7 @@ static_assert(kArenaHi <= 0x40000000ull, "arena inside the 1 GiB BAR0");
 static_assert(kCsbBytes <= kPage, "CSB must not reach the SET_HW_RESOURCES_1 page");
 static_assert(kCsbOff + kPage <= kHwRes1Off, "CSB / HW_RES_1 overlap");
 static_assert(kUsedHi <= kArenaHi, "layout inside the arena");
+static_assert(kSysDefaultPage % kPage == 0 && kSysDefaultPage + kPage <= kArenaHi, "system-aperture default page");
 
 constexpr bool blockOk(const Block &b)
 {
@@ -113,6 +122,13 @@ static_assert(kWbWptr % 8 == 0 && kWbFence % 8 == 0 && kWbApiStatus % 8 == 0 && 
               kWbQueryFence % 8 == 0, "wb slots 8-aligned");
 static_assert(checkCpuWrite(kArenaLo, kArenaHi - kArenaLo, 0x40000000ull) == kWinOk, "arena writable");
 static_assert(checkCpuWrite(kForbidTmrHi - 4, 8, 0x40000000ull) == kWinForbiddenTmr, "TMR edge refused");
+static_assert(checkCpuWrite(kForbidTmrHi - 4, 8, 0x40000000ull, true) == kWinForbiddenTmr, "TMR edge refused (pools)");
+static_assert(checkCpuWrite(kPtPoolLo, 4, 0x40000000ull) == kWinOutside &&
+              checkCpuWrite(kPtPoolLo, 4, 0x40000000ull, true) == kWinOk &&
+              checkCpuWrite(kPtPoolHi - 4, 8, 0x40000000ull, true) == kWinOutside &&
+              checkCpuWrite(kBoPoolHi - 4, 4, 0x40000000ull, true) == kWinOk &&
+              checkCpuWrite(kArenaHi - 4, 8, 0x40000000ull, true) == kWinOutside, "pool windows (018)");
+static_assert(kPtPoolLo == kArenaHi && kPtPoolHi == kBoPoolLo, "pools follow the arena");
 
 }  // namespace cplayout
 }  // namespace rdna3

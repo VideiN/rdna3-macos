@@ -1,4 +1,4 @@
-# RDNA3Graphics.kext — Phase 2.2 (BAR mapping + IP Discovery + PSP 13.0.0 SOS load + KM ring / TOC / SMC / TMR
+# RDNA3Graphics.kext — Phase 2.6 (user VM + N48N user client; see iokit/RDNA3Graphics.hpp); earlier: Phase 2.2 (BAR mapping + IP Discovery + PSP 13.0.0 SOS load + KM ring / TOC / SMC / TMR
 #                                + SMU 13.0.0 version queries + IH 6.0 MSI ring + non-PSP FW load + AUTOLOAD_RLC)
 #   make          build build/RDNA3Graphics.kext   (macOS guest, Xcode)
 #   make test     host unit tests (discovery/reg_base vs golden dump; psp_ucode/smu_ucode/smu13/psp13 vs firmware +
@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.5.0
+VERSION  = 0.6.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -23,11 +23,12 @@ GEN      = $(BUILD)/gen
 .DEFAULT_GOAL := all
 
 SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
-           amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/gfx11_cp.cpp amd/mes11.cpp
+           amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/gfx11_cp.cpp amd/mes11.cpp amd/gpuvm.cpp \
+           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp
 SRCS_C   = iokit/kmod_info.c
 OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
            $(BUILD)/obj/gen/smu_13_0_0_fw.o $(GFX_OBJS)
-HDRS     = $(wildcard amd/*.hpp iokit/*.hpp)
+HDRS     = $(wildcard amd/*.hpp amd/*.h iokit/*.hpp)
 
 # firmware embedded at build time (tools/bin2c.py); build/ is git-ignored
 $(GEN)/psp_13_0_0_sos_fw.c: $(SOS_BIN) tools/bin2c.py
@@ -106,14 +107,28 @@ MES_SRCS = tools/test_mes.cpp amd/mes11.cpp amd/gfx11_cp.cpp
 $(BUILD)/test_mes: $(MES_SRCS) amd/mes11.hpp $(CP_HDRS)
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(MES_SRCS) -o $@
+LINUX_REF ?= $(HOME)/.cache/rdna3-ref/linux-ref
+GC_OFFSET_H = $(LINUX_REF)/gc_11_0_0_offset.h
+VM_SRCS = tools/test_vm.cpp amd/gpuvm.cpp amd/gfx11_cp.cpp
+$(BUILD)/test_vm: $(VM_SRCS) amd/gpuvm.hpp amd/vm_tables.hpp amd/n48n_abi.h $(CP_HDRS)
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(HOSTFLAGS) $(VM_SRCS) -o $@
+# guest tool (macOS): N48N user-client end-to-end test, tests 1-5 of task 018
+$(BUILD)/rdna3_submit_test: tools/rdna3_submit_test.c tools/fd3_shader.h amd/n48n_abi.h
+	@mkdir -p $(BUILD)
+	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_submit_test.c -framework IOKit \
+	    -framework CoreFoundation -o $@
+submit_test: $(BUILD)/rdna3_submit_test
+.PHONY: submit_test
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma \
-      $(BUILD)/test_cp $(BUILD)/test_mes
+      $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
 	./$(BUILD)/test_gfx $(FW)
 	./$(BUILD)/test_smu
 	./$(BUILD)/test_sdma
 	./$(BUILD)/test_cp $(FW)
 	./$(BUILD)/test_mes
+	./$(BUILD)/test_vm $(GC_OFFSET_H)
 	./$(BUILD)/test_discovery $(GOLDEN)
 	./$(BUILD)/test_discovery $(GOLDEN) --emit > $(BUILD)/emit_selftest.log
 	python3 tools/verify_discovery.py $(BUILD)/emit_selftest.log $(GOLDEN)

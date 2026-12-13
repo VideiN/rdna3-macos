@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// RDNA3Graphics — Phases 1.0-2.1. See RDNA3Graphics.hpp.
+// RDNA3Graphics — Phases 1.0-2.6. See RDNA3Graphics.hpp.
 #include "RDNA3Graphics.hpp"
 
 #include <IOKit/IOLib.h>
@@ -136,6 +136,7 @@ bool RDNA3Graphics::start(IOService *provider)
 		runPspAutoload();  // non-PSP FW -> AUTOLOAD_RLC -> wait for RLC bootload -> RDNA3PostProbe
 		runSdma6();        // GFXHUB VMID0 aperture check -> SDMA0 queue 0 -> NOP+FENCE, COPY+FENCE+TRAP self-test
 		runCp11();         // RS64 CP + doorbells + MES 11 + KIQ / KCQ / KGQ ring tests
+		runUserVm();       // GFXHUB VMIDs 1..7, PT / BO pools, KCQ0 / KGQ0 handed to the N48N user client
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
@@ -148,7 +149,17 @@ bool RDNA3Graphics::start(IOService *provider)
 void RDNA3Graphics::stop(IOService *provider)
 {
 	LOG("stop");
+	if (gpuLock_) {   // no new user-VM work from here on (user clients are terminated before stop())
+		IOLockLock(gpuLock_);
+		uvmOk_ = false;
+		IOLockUnlock(gpuLock_);
+	}
 	cpTeardown("stop");   // legacy queues unmapped through MES, CP / MES halted, KIQ cleared, doorbell aperture off
+	if (faultPage_) {     // answer 018-2: the GCVM fault default page goes with the CP
+		faultPage_->complete();
+		faultPage_->release();
+		faultPage_ = nullptr;
+	}
 	if (sdmaQ_.running && mmio_) {
 		// sdma_v6_0_hw_fini(): trap / ctxempty off, RB_ENABLE 0, IB_ENABLE 0, F32 HALT 1 (before the IH goes away)
 		const uint32_t w = rdna3::sdma6::stop(sdmaQ_);
@@ -174,6 +185,23 @@ void RDNA3Graphics::stop(IOService *provider)
 
 void RDNA3Graphics::free()
 {
+	uvmOk_ = false;
+	if (vmCtx_) {
+		IOFree(vmCtx_, sizeof(*vmCtx_) * kMaxVmCtx);
+		vmCtx_ = nullptr;
+	}
+	if (ptShadowMem_) {
+		IOFree(ptShadowMem_, vmt::Shadow::bytes(gpuvm::kPtTables));
+		ptShadowMem_ = nullptr;
+	}
+	if (gran_) {
+		IOFree(gran_, sizeof(*gran_));
+		gran_ = nullptr;
+	}
+	if (gpuLock_) {
+		IOLockFree(gpuLock_);
+		gpuLock_ = nullptr;
+	}
 	detachMsi();
 	unmapBars();
 	if (regs_) {
@@ -2482,6 +2510,7 @@ void RDNA3Graphics::lateProbe(IOTimerEventSource *)
 	}
 	setProperty("RDNA3PostProbeLate", d);
 	d->release();
+	uvmPublish("late +10 s");
 	if (ihEnabled_ && ihRegsOk_ && mmio_)
 		serviceRing();
 	publishIhStats("late +10 s");
@@ -3024,7 +3053,8 @@ const char *RDNA3Graphics::cpBringup(OSDictionary *cp, OSDictionary *db, OSDicti
 
 	// ---- 9. KCQ (compute ring 0: mec 1 pipe 0 queue 0) through MES ADD_QUEUE(map_legacy_kq) ----
 	{
-		Ring q = makeRing("kcq", cplayout::kKcq, nbio43db::kDbByteKcq0, false);
+		Ring &q = kcqRing_;
+		q = makeRing("kcq", cplayout::kKcq, nbio43db::kDbByteKcq0, false);
 		static uint32_t mqd[kMqdDwords];
 		buildComputeMqd(mqd, mqdParams(fb, cplayout::kKcq, nbio43db::kDbIdxKcq0));
 		if (!m.write(m.ctx, cplayout::kKcq.mqd, mqd, sizeof(mqd)))
@@ -3060,6 +3090,7 @@ const char *RDNA3Graphics::cpBringup(OSDictionary *cp, OSDictionary *db, OSDicti
 		dictPoll(kcq, "write_data", p);
 		if (p.status != kOk)
 			return "KCQ WRITE_DATA not seen in VRAM";
+		const uint32_t wdVal = p.val;
 		const SInt32 eop0 = cpEopCount_;
 		n = buildReleaseMem64(pk, fb + cplayout::kKcq.wb + cplayout::kWbFence, kKcqFence, true);
 		p = Poll{};
@@ -3087,12 +3118,13 @@ const char *RDNA3Graphics::cpBringup(OSDictionary *cp, OSDictionary *db, OSDicti
 		dictNum(kcq, "wptr", q.wptr, 64);
 		dictNum(kcq, "doorbells", q.doorbells);
 		LOG("cp11: KCQ scratch 0x%08x, WRITE_DATA 0x%08x, fence 0x%08x:%08x (%s), EOP IV %d, rptr %u wptr %llu",
-		    rd(c, r.scratch0), p.val, fenceHi, p.val, statusName(p.status), (int)(cpEopCount_ - eop0), rp, q.wptr);
+		    rd(c, r.scratch0), wdVal, fenceHi, p.val, statusName(p.status), (int)(cpEopCount_ - eop0), rp, q.wptr);
 		if (p.status != kOk || fenceHi != (uint32_t)(kKcqFence >> 32))
 			return "KCQ RELEASE_MEM fence not seen";
 		if (!faultCheck(kcq, "vm_fault_after"))
 			return "VM fault after the KCQ tests";
 		dictBool(kcq, "ok", true);
+		cpKcqOk_ = true;
 	}
 
 	// ---- 10. KGQ (gfx ring 0: me 0 pipe 0 queue 0) ----
@@ -3102,7 +3134,8 @@ const char *RDNA3Graphics::cpBringup(OSDictionary *cp, OSDictionary *db, OSDicti
 		return nullptr;
 	}
 	{
-		Ring q = makeRing("kgq", cplayout::kKgq, nbio43db::kDbByteKgq0, false);
+		Ring &q = kgqRing_;
+		q = makeRing("kgq", cplayout::kKgq, nbio43db::kDbByteKgq0, false);
 		static uint32_t mqd[kMqdDwords];
 		buildGfxMqd(mqd, mqdParams(fb, cplayout::kKgq, nbio43db::kDbIdxKgq0));
 		if (!m.write(m.ctx, cplayout::kKgq.mqd, mqd, sizeof(mqd)))
@@ -3169,6 +3202,7 @@ const char *RDNA3Graphics::cpBringup(OSDictionary *cp, OSDictionary *db, OSDicti
 		if (!faultCheck(kgq, "vm_fault_after"))
 			return "VM fault after the KGQ tests";
 		dictBool(kgq, "ok", true);
+		cpKgqOk_ = true;
 	}
 	cpRlcSample(cp, "after_rings");
 	return nullptr;
@@ -3206,6 +3240,7 @@ void RDNA3Graphics::runCp11()
 		// any failure after the first write: unmap / halt / clear, leaving the pre-017 state
 		cpTeardown("failure");
 		halted = true;
+		cpKcqOk_ = cpKgqOk_ = false;
 	}
 	const uint32_t cpWrites = cp_.writes;
 	dictBool(cp, "skipped", skipped);

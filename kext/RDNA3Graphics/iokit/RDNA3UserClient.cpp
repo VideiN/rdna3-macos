@@ -1,0 +1,686 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Vermilion contributors (IOAccelPhxNativeClient, adapted)
+// RDNA3Graphics — Phase 2.6 (task 018): N48N user client. See RDNA3UserClient.hpp.
+// Adapted from Vermilion src/vermilion-boot/phx_client.cpp (doHello, doQueryInfo, doReadRegs, doBoCreate, doBoFree,
+// finishFree, reap, settleOverlaps, doGemVa, doCtx, ibCovered, doSubmit, clientClose, clientMemoryForType, shape),
+// phx_wait.cpp (doWaitSeq: 20 us spin, then 50 us timed sleeps, capped at PHXN_WAIT_CAP_NS) and phx_classes.cpp
+// (ensureVmid, waitGpuPastLast). MIT; THIRD_PARTY_NOTICES.md.
+#include "RDNA3UserClient.hpp"
+
+#include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include <libkern/OSAtomic.h>
+#include <mach/mach_time.h>
+#include <string.h>
+
+#include "RDNA3Graphics.hpp"
+#include "amd/gpuvm.hpp"
+#include "amd/n48n_abi.h"
+
+#define LOG(fmt, ...) IOLog("[RDNA3] " fmt "\n", ##__VA_ARGS__)
+
+OSDefineMetaClassAndStructors(RDNA3UserClient, IOUserClient)
+
+using namespace rdna3;
+
+namespace {
+constexpr uint32_t kKextBuild = 600;   // 0.6.0
+constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
+
+uint64_t nowNs()
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+// Exact shape check, as in the contract: scalar counts and struct sizes must match, no descriptors.
+bool shape(const IOExternalMethodArguments *a, uint32_t sin, uint32_t sout, uint32_t stin, uint32_t stout)
+{
+	return a->scalarInputCount == sin && a->scalarOutputCount == sout && a->structureInputSize == stin &&
+	       a->structureOutputSize == stout && !a->structureInputDescriptor && !a->structureOutputDescriptor;
+}
+}  // namespace
+
+// ---- lifecycle ------------------------------------------------------------------------------------------------
+
+bool RDNA3UserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+{
+	if (!IOUserClient::initWithTask(owningTask, securityID, type))
+		return false;
+	privileged_ = clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+	lock_ = IOLockAlloc();
+	sleepLock_ = IOLockAlloc();
+	bos_ = static_cast<Bo *>(IOMalloc(sizeof(Bo) * PHXN_MAX_BOS));
+	maps_ = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
+	if (bos_) bzero(bos_, sizeof(Bo) * PHXN_MAX_BOS);
+	if (maps_) bzero(maps_, sizeof(Map) * kMaxMaps);
+	return lock_ && sleepLock_ && bos_ && maps_;
+}
+
+bool RDNA3UserClient::start(IOService *provider)
+{
+	owner_ = OSDynamicCast(RDNA3Graphics, provider);
+	if (!owner_ || !owner_->uvmReady())
+		return false;
+	if (!IOUserClient::start(provider))
+		return false;
+	owner_->uvmClientEvent(0);
+	return true;
+}
+
+void RDNA3UserClient::boRelease(Bo &b)
+{
+	if (b.md) {
+		if (!b.vram) {
+			b.md->complete();
+			owner_->uvmGttAccount(-(int64_t)b.size);
+			gttUsed_ -= b.size;
+		} else {
+			owner_->uvmVramFree(b.vramOff, b.size);
+			vramUsed_ -= b.size;
+		}
+		b.md->release();
+	}
+	b = Bo{};
+}
+
+void RDNA3UserClient::freeAll()
+{
+	if (!bos_)
+		return;
+	for (int i = 0; maps_ && i < kMaxMaps; i++) maps_[i] = Map{};
+	for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
+		if (bos_[h].md) boRelease(bos_[h]);
+	deferred_ = 0;
+}
+
+// Answer 018 / question item 3: (1) wait until the client's last submission retired (<= 2 s), (2) zero its tables,
+// HDP flush, TLB flush of its VMID, release the VMID and the context (uvmCtxFree), (3) free the BOs. A client whose work
+// did not finish keeps its BOs wired and mapped (leak counted) instead of freeing pages the GPU may still touch.
+IOReturn RDNA3UserClient::clientClose()
+{
+	if (closed_)
+		return kIOReturnSuccess;
+	closed_ = true;
+	bool idle = true;
+	if (owner_ && vmCtx_) {
+		idle = owner_->uvmCtxFree(vmCtx_, lastSeq_);
+		if (idle) vmCtx_ = 0;
+	}
+	IOLockLock(lock_);
+	if (idle)
+		freeAll();
+	else
+		leaked_ = true;
+	IOLockUnlock(lock_);
+	if (owner_) {
+		if (leaked_) owner_->uvmClientEvent(2);
+		owner_->uvmClientEvent(1);
+		owner_->uvmPublish("client close");
+	}
+	LOG("uc: client closed (last seq %llu, VMID %u, %s)", lastSeq_, lastVmid_, idle ? "freed" : "NOT IDLE: BOs kept");
+	terminate();
+	return kIOReturnSuccess;
+}
+
+void RDNA3UserClient::free()
+{
+	if (!closed_ && owner_) {
+		// clientDied without clientClose: same order
+		bool idle = true;
+		if (vmCtx_) idle = owner_->uvmCtxFree(vmCtx_, lastSeq_);
+		if (idle && bos_) freeAll();
+		owner_->uvmClientEvent(1);
+	} else if (!leaked_ && bos_ && owner_) {
+		freeAll();
+	}
+	if (bos_) IOFree(bos_, sizeof(Bo) * PHXN_MAX_BOS);
+	if (maps_) IOFree(maps_, sizeof(Map) * kMaxMaps);
+	if (lock_) IOLockFree(lock_);
+	if (sleepLock_) IOLockFree(sleepLock_);
+	bos_ = nullptr;
+	maps_ = nullptr;
+	lock_ = sleepLock_ = nullptr;
+	IOUserClient::free();
+}
+
+RDNA3UserClient::Bo *RDNA3UserClient::findBo(uint32_t h)
+{
+	if (h == 0 || h >= PHXN_MAX_BOS || !bos_[h].md || bos_[h].freeSeq)
+		return nullptr;
+	return &bos_[h];
+}
+
+IOReturn RDNA3UserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+{
+	IOLockLock(lock_);
+	Bo *b = findBo(type);
+	if (!b) {
+		IOLockUnlock(lock_);
+		return kIOReturnNotFound;
+	}
+	b->md->retain();
+	*memory = b->md;
+	*options = b->vram ? kIOMapWriteCombineCache : 0;   // BAR0 aperture: write-combined, as the kext's own mapping
+	IOLockUnlock(lock_);
+	return kIOReturnSuccess;
+}
+
+bool RDNA3UserClient::ensureCtx()
+{
+	if (vmCtx_) return true;
+	vmCtx_ = owner_->uvmCtxAlloc();
+	return vmCtx_ != 0;
+}
+
+// ---- dispatch -------------------------------------------------------------------------------------------------
+
+IOReturn RDNA3UserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
+                                         OSObject *, void *)
+{
+	if (!owner_ || !owner_->uvmReady() || closed_)
+		return kIOReturnNotReady;
+	if (selector == PHXN_SEL_WAITSEQ)
+		return hello_ ? doWaitSeq(a) : kIOReturnNotReady;   // waits without the client lock
+	IOLockLock(lock_);
+	reap();
+	IOReturn r;
+	if (selector != PHXN_SEL_HELLO && !hello_) {
+		r = kIOReturnNotReady;
+	} else {
+		switch (selector) {
+		case PHXN_SEL_HELLO:     r = doHello(a); break;
+		case PHXN_SEL_QUERYINFO: r = doQueryInfo(a); break;
+		case PHXN_SEL_READREGS:  r = doReadRegs(a); break;
+		case PHXN_SEL_BOCREATE:  r = doBoCreate(a); break;
+		case PHXN_SEL_BOFREE:    r = doBoFree(a); break;
+		case PHXN_SEL_GEMVA:     r = doGemVa(a); break;
+		case PHXN_SEL_CTX:       r = doCtx(a); break;
+		case PHXN_SEL_SUBMIT:    r = doSubmit(a); break;
+		default:                 r = kIOReturnBadArgument; break;
+		}
+	}
+	IOLockUnlock(lock_);
+	return r;
+}
+
+IOReturn RDNA3UserClient::doHello(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 2, 4, 0, 0))
+		return kIOReturnBadArgument;
+	if (a->scalarInput[1] != 0 && a->scalarInput[1] != PHXN_HELLO_F_MINOR)
+		return kIOReturnBadArgument;
+	if (a->scalarInput[0] != PHXN_ABI_VERSION)
+		return kIOReturnUnsupported;
+	hello_ = true;
+	a->scalarOutput[0] = PHXN_ABI_VERSION | (a->scalarInput[1] ? (uint64_t)PHXN_ABI_MINOR << 16 : 0);
+	a->scalarOutput[1] = kKextBuild;
+	a->scalarOutput[2] = PHXN_MAX_IBS;
+	a->scalarOutput[3] = vmCtx_ ? owner_->uvmVmidOf(vmCtx_) : 0;   // 0 until the context is first bound
+	return kIOReturnSuccess;
+}
+
+IOReturn RDNA3UserClient::doQueryInfo(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 0, 0, 0, sizeof(phxn_info)))
+		return kIOReturnBadArgument;
+	phxn_info inf;
+	bzero(&inf, sizeof(inf));
+	owner_->uvmFillInfo(&inf);
+	inf.abi_version = PHXN_ABI_VERSION;
+	inf.kext_build = kKextBuild;
+	inf.reserved[2] = PHXN_ABI_MINOR;
+	inf.vmid = vmCtx_ ? owner_->uvmVmidOf(vmCtx_) : 0;
+	inf.seq_emitted = emitted_;
+	inf.seq_retired = owner_->uvmRetired();
+	bcopy(&inf, a->structureOutput, sizeof(inf));
+	return kIOReturnSuccess;
+}
+
+IOReturn RDNA3UserClient::doReadRegs(IOExternalMethodArguments *a)
+{
+	if (a->scalarInputCount != 3 || a->scalarOutputCount != 0 || a->structureInputSize != 0 ||
+	    a->structureOutputDescriptor)
+		return kIOReturnBadArgument;
+	const uint64_t count = a->scalarInput[1];
+	if (count < 1 || count > 16 || a->scalarInput[2] != 0xFFFFFFFFull || a->structureOutputSize != count * 4 ||
+	    a->scalarInput[0] > 0xFFFFFFFFull)
+		return kIOReturnBadArgument;
+	if (!privileged_)
+		return kIOReturnNotPrivileged;
+	return owner_->uvmReadRegs((uint32_t)a->scalarInput[0], (uint32_t)count, static_cast<uint32_t *>(a->structureOutput));
+}
+
+// ---- BOs ------------------------------------------------------------------------------------------------------
+
+IOReturn RDNA3UserClient::doBoCreate(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 0, 4, sizeof(phxn_gem_create_in), 0))
+		return kIOReturnBadArgument;
+	const phxn_gem_create_in *in = static_cast<const phxn_gem_create_in *>(a->structureInput);
+	uint64_t size = in->bo_size;
+	if (size == 0 || size > (1ull << 32))
+		return kIOReturnBadArgument;
+	size = (size + 4095) & ~4095ull;
+	const uint64_t align = in->alignment;
+	if (align && ((align & (align - 1)) || align > (2ull << 20)))
+		return kIOReturnBadArgument;
+	const uint64_t d = in->domains, f = in->domain_flags;
+	if (d == 0 || (d & ~(uint64_t)(PHX_AMDGPU_GEM_DOMAIN_GTT | PHX_AMDGPU_GEM_DOMAIN_VRAM)))
+		return kIOReturnUnsupported;
+	if (f & (PHX_AMDGPU_GEM_CREATE_ENCRYPTED | PHX_AMDGPU_GEM_CREATE_CP_MQD_GFX9 | PHX_AMDGPU_GEM_CREATE_PREEMPTIBLE))
+		return kIOReturnUnsupported;
+	uint32_t h = 1;
+	while (h < PHXN_MAX_BOS && bos_[h].md)
+		h++;
+	if (h >= PHXN_MAX_BOS)
+		return kIOReturnNoResources;
+
+	Bo b{};
+	b.size = size;
+	// VRAM requested: the visible pool (64 KiB granules, zeroed, CPU-mappable through BAR0); full -> GTT if allowed
+	if (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) {
+		uint64_t off = 0;
+		const uint64_t vsize = (size + gpuvm::kBoGranule - 1) & ~(uint64_t)(gpuvm::kBoGranule - 1);
+		if (owner_->uvmVramAlloc(vsize, &off)) {
+			b.md = IOMemoryDescriptor::withPhysicalAddress(owner_->uvmBar0Phys() + off, size, kIODirectionInOut);
+			if (!b.md) {
+				owner_->uvmVramFree(off, vsize);
+				return kIOReturnNoMemory;
+			}
+			b.vram = true;
+			b.vramOff = off;
+			b.size = vsize;   // granules are owned whole; the map / CPU size stays `size` (md length)
+			b.domain = PHX_AMDGPU_GEM_DOMAIN_VRAM;
+			b.bits = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
+			vramUsed_ += vsize;
+		} else if (!(d & PHX_AMDGPU_GEM_DOMAIN_GTT) && (f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS)) {
+			return kIOReturnNoMemory;
+		}
+	}
+	if (!b.md) {
+		if (size > gpuvm::kGttMaxBo || owner_->uvmGttUsed() + size > gpuvm::kGttCap)
+			return kIOReturnNoMemory;
+		// page alignment only: the GPU maps BOs page by page (Vermilion: a larger alignment made XNU allocate
+		// physically contiguous memory)
+		IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+		    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, PAGE_SIZE);
+		if (!md)
+			return kIOReturnNoMemory;
+		if (md->prepare() != kIOReturnSuccess) {
+			md->release();
+			return kIOReturnNoMemory;
+		}
+		bzero(md->getBytesNoCopy(), size);
+		b.md = md;
+		b.kva = static_cast<uint8_t *>(md->getBytesNoCopy());
+		b.domain = PHX_AMDGPU_GEM_DOMAIN_GTT;
+		b.bits = PHXN_PLACED_ZEROED;
+		owner_->uvmGttAccount((int64_t)size);
+		gttUsed_ += size;
+	}
+	bos_[h] = b;
+	a->scalarOutput[0] = h;
+	a->scalarOutput[1] = b.vram ? size : b.size;
+	a->scalarOutput[2] = b.domain;
+	a->scalarOutput[3] = b.bits;
+	return kIOReturnSuccess;
+}
+
+void RDNA3UserClient::finishFree(uint32_t h)
+{
+	for (int i = 0; i < kMaxMaps; i++)
+		if (maps_[i].used && maps_[i].handle == h) {
+			if (maps_[i].unmapSeq) {
+				maps_[i].unmapSeq = 0;
+				deferred_--;
+			}
+			maps_[i].used = false;
+			if (vmCtx_) owner_->uvmUnmap(vmCtx_, maps_[i].va, maps_[i].size);
+		}
+	boRelease(bos_[h]);
+}
+
+bool RDNA3UserClient::waitRetired(uint64_t s)
+{
+	for (int i = 0; i < 2000 && owner_->uvmRetired() < s; i++)
+		IODelay(1000);
+	return owner_->uvmRetired() >= s;
+}
+
+IOReturn RDNA3UserClient::doBoFree(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 1, 0, 0, 0))
+		return kIOReturnBadArgument;
+	const uint32_t h = (uint32_t)a->scalarInput[0];
+	Bo *b = findBo(h);
+	if (!b)
+		return kIOReturnNotFound;
+	// the GPU may still run work that uses this BO: released by reap() once the client's last submission retired
+	if (vmCtx_ && owner_->uvmRetired() < lastSeq_) {
+		b->freeSeq = lastSeq_;
+		deferred_++;
+		return kIOReturnSuccess;
+	}
+	finishFree(h);
+	return kIOReturnSuccess;
+}
+
+void RDNA3UserClient::reap()
+{
+	if (!deferred_)
+		return;
+	const uint64_t r = owner_->uvmRetired();
+	if (r == reapedAt_)
+		return;
+	reapedAt_ = r;
+	for (int i = 0; i < kMaxMaps && deferred_; i++)
+		if (maps_[i].used && maps_[i].unmapSeq && maps_[i].unmapSeq <= r) {
+			maps_[i].unmapSeq = 0;
+			maps_[i].used = false;
+			deferred_--;
+			if (vmCtx_) owner_->uvmUnmap(vmCtx_, maps_[i].va, maps_[i].size);
+		}
+	for (uint32_t h = 1; h < PHXN_MAX_BOS && deferred_; h++)
+		if (bos_[h].md && bos_[h].freeSeq && bos_[h].freeSeq <= r) {
+			deferred_--;
+			bos_[h].freeSeq = 0;
+			finishFree(h);
+		}
+}
+
+// A new map over a VA whose release still waits for the GPU: finish that release first.
+bool RDNA3UserClient::settleOverlaps(uint64_t va, uint64_t size)
+{
+	for (int i = 0; i < kMaxMaps; i++) {
+		Map &m = maps_[i];
+		if (!m.used || !(va < m.va + m.size && m.va < va + size))
+			continue;
+		const uint64_t s = m.unmapSeq ? m.unmapSeq : bos_[m.handle].freeSeq;
+		if (!s)
+			continue;   // a live map: the caller refuses the overlap
+		if (!waitRetired(s))
+			return false;
+		if (m.unmapSeq) {
+			m.unmapSeq = 0;
+			m.used = false;
+			deferred_--;
+			if (vmCtx_) owner_->uvmUnmap(vmCtx_, m.va, m.size);
+		} else {
+			deferred_--;
+			bos_[m.handle].freeSeq = 0;
+			finishFree(m.handle);
+		}
+	}
+	return true;
+}
+
+// ---- GPU VA ---------------------------------------------------------------------------------------------------
+
+IOReturn RDNA3UserClient::mapBo(Bo &b, uint64_t va, uint64_t off, uint64_t size, uint32_t flags)
+{
+	if (!ensureCtx())
+		return kIOReturnNoResources;
+	return b.vram ? owner_->uvmMapVram(vmCtx_, va, b.vramOff + off, size, flags)
+	              : owner_->uvmMapGtt(vmCtx_, va, b.md, off, size, flags);
+}
+
+IOReturn RDNA3UserClient::doGemVa(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 0, 0, sizeof(phxn_gem_va), 0))
+		return kIOReturnBadArgument;
+	const phxn_gem_va *v = static_cast<const phxn_gem_va *>(a->structureInput);
+	if (v->_pad || v->vm_timeline_point || v->vm_timeline_syncobj_out || v->num_syncobj_handles ||
+	    v->input_fence_syncobj_handles)
+		return kIOReturnBadArgument;
+	if (v->handle == 0 || (v->flags & PHX_AMDGPU_VM_PAGE_PRT))
+		return kIOReturnUnsupported;
+	if (v->operation == PHX_AMDGPU_VA_OP_CLEAR || v->operation == PHX_AMDGPU_VA_OP_REPLACE)
+		return kIOReturnUnsupported;
+	if (v->operation != PHX_AMDGPU_VA_OP_MAP && v->operation != PHX_AMDGPU_VA_OP_UNMAP)
+		return kIOReturnBadArgument;
+	Bo *b = findBo(v->handle);
+	if (!b)
+		return kIOReturnNotFound;
+	if (!gpuvm::vaCanonical(v->va_address))
+		return kIOReturnBadArgument;
+	const uint64_t va = v->va_address & gpuvm::kVaMask;
+	if (((v->va_address | v->offset_in_bo | v->map_size) & 4095) || v->map_size == 0)
+		return kIOReturnBadArgument;
+	if (va < gpuvm::kVaLowFirst || va + v->map_size > (1ull << 48) || va + v->map_size < va)
+		return kIOReturnBadArgument;
+	const uint64_t boLen = b->md->getLength();
+	if (v->offset_in_bo + v->map_size > boLen || v->offset_in_bo + v->map_size < v->offset_in_bo)
+		return kIOReturnBadArgument;
+
+	if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
+		if (deferred_ && !settleOverlaps(va, v->map_size))
+			return kIOReturnTimeout;
+		int freei = -1;
+		for (int i = 0; i < kMaxMaps; i++) {
+			if (!maps_[i].used) {
+				if (freei < 0) freei = i;
+				continue;
+			}
+			if (va < maps_[i].va + maps_[i].size && maps_[i].va < va + v->map_size)
+				return kIOReturnBadArgument;   // overlaps a live map
+		}
+		if (freei < 0)
+			return kIOReturnNoMemory;
+		const IOReturn r = mapBo(*b, va, v->offset_in_bo, v->map_size, v->flags);
+		if (r != kIOReturnSuccess)
+			return r;
+		maps_[freei] = Map{true, v->handle, va, v->map_size, v->offset_in_bo, v->flags, 0};
+		return kIOReturnSuccess;
+	}
+	for (int i = 0; i < kMaxMaps; i++) {
+		Map &m = maps_[i];
+		if (m.used && !m.unmapSeq && m.handle == v->handle && m.va == va && m.size == v->map_size) {
+			if (vmCtx_ && owner_->uvmRetired() < lastSeq_) {   // cleared by reap() once the GPU is past it
+				m.unmapSeq = lastSeq_;
+				deferred_++;
+				return kIOReturnSuccess;
+			}
+			m.used = false;
+			if (vmCtx_) owner_->uvmUnmap(vmCtx_, va, v->map_size);
+			return kIOReturnSuccess;
+		}
+	}
+	return kIOReturnBadArgument;
+}
+
+IOReturn RDNA3UserClient::doCtx(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 0, 0, sizeof(phxn_ctx), sizeof(phxn_ctx)))
+		return kIOReturnBadArgument;
+	phxn_ctx in, out;
+	bcopy(a->structureInput, &in, sizeof(in));
+	bzero(&out, sizeof(out));
+	if (in.op == PHX_AMDGPU_CTX_OP_ALLOC_CTX) {
+		uint32_t id = 1;
+		while (id <= PHXN_MAX_CTX && ctx_[id])
+			id++;
+		if (id > PHXN_MAX_CTX)
+			return kIOReturnNoResources;
+		ctx_[id] = true;
+		out.op = id;
+	} else if (in.op == PHX_AMDGPU_CTX_OP_FREE_CTX) {
+		if (in.ctx_id == 0 || in.ctx_id > PHXN_MAX_CTX || !ctx_[in.ctx_id])
+			return kIOReturnNotFound;
+		ctx_[in.ctx_id] = false;
+	} else if (in.op == PHX_AMDGPU_CTX_OP_QUERY_STATE2) {
+		out.op = 0;   // no GPU reset / recovery in this phase
+	} else {
+		return kIOReturnBadArgument;
+	}
+	bcopy(&out, a->structureOutput, sizeof(out));
+	return kIOReturnSuccess;
+}
+
+// ---- submission -----------------------------------------------------------------------------------------------
+
+bool RDNA3UserClient::ibCovered(uint64_t vaCanon, uint64_t bytes)
+{
+	uint64_t cur = vaCanon & gpuvm::kVaMask;
+	const uint64_t end = cur + bytes;
+	while (cur < end) {
+		bool ok = false;
+		for (int i = 0; i < kMaxMaps; i++) {
+			const Map &mp = maps_[i];
+			if (mp.used && !mp.unmapSeq && !bos_[mp.handle].freeSeq && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) &&
+			    cur >= mp.va && cur < mp.va + mp.size) {
+				cur = mp.va + mp.size < end ? mp.va + mp.size : end;
+				ok = true;
+				break;
+			}
+		}
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
+// Optional (-rdna3-gttflush, answer 018 item 5): write back + invalidate the CPU lines of every GTT BO.
+void RDNA3UserClient::flushGtt()
+{
+	for (uint32_t h = 1; h < PHXN_MAX_BOS; h++) {
+		if (!bos_[h].kva)
+			continue;
+		for (uint64_t o = 0; o < bos_[h].size; o += 64)
+			__asm__ volatile("clflush (%0)" ::"r"(bos_[h].kva + o) : "memory");
+	}
+	__asm__ volatile("mfence" ::: "memory");
+}
+
+IOReturn RDNA3UserClient::doSubmit(IOExternalMethodArguments *a)
+{
+	if (a->scalarInputCount != 0 || a->scalarOutputCount != 1 || a->structureOutputSize != 0 ||
+	    a->structureInputDescriptor || a->structureInputSize < sizeof(phxn_cs_in) + sizeof(phxn_cs_ib) ||
+	    a->structureInputSize > sizeof(phxn_cs_in) + sizeof(phxn_cs_ib) * PHXN_MAX_IBS)
+		return kIOReturnBadArgument;
+	const uint8_t *in = static_cast<const uint8_t *>(a->structureInput);
+	phxn_cs_in h;
+	bcopy(in, &h, sizeof(h));
+	if (h.abi != PHXN_ABI_VERSION || h.num_ibs < 1 || h.num_ibs > PHXN_MAX_IBS ||
+	    a->structureInputSize != sizeof(h) + h.num_ibs * sizeof(phxn_cs_ib) || h.reserved != 0 ||
+	    (h.flags & ~PHXN_CS_HAS_FENCE))
+		return kIOReturnBadArgument;
+	if (h.ctx_id == 0 || h.ctx_id > PHXN_MAX_CTX || !ctx_[h.ctx_id])
+		return kIOReturnNotFound;
+	gpuvm::Ib ibs[PHXN_MAX_IBS];
+	uint32_t ip0 = 0;
+	for (uint32_t i = 0; i < h.num_ibs; i++) {
+		phxn_cs_ib ib;
+		bcopy(in + sizeof(h) + i * sizeof(ib), &ib, sizeof(ib));
+		if (ib._pad || (ib.ip_type != PHX_AMDGPU_HW_IP_GFX && ib.ip_type != PHX_AMDGPU_HW_IP_COMPUTE) ||
+		    ib.ip_instance != 0 || ib.ring != 0)
+			return kIOReturnBadArgument;
+		if (i == 0) ip0 = ib.ip_type;
+		else if (ib.ip_type != ip0)
+			return kIOReturnBadArgument;   // one engine per submission
+		if (ib.ib_bytes == 0 || (ib.ib_bytes & 3) || ib.ib_bytes > gpuvm::kIbMaxDw * 4)
+			return kIOReturnBadArgument;
+		if (!gpuvm::vaCanonical(ib.va_start) || (ib.va_start & 3))
+			return kIOReturnBadArgument;
+		if (ib.flags & (PHX_AMDGPU_IB_FLAG_CE | PHX_AMDGPU_IB_FLAG_RESET_GDS_MAX_WAVE_ID | PHX_AMDGPU_IB_FLAGS_SECURE |
+		                PHX_AMDGPU_IB_FLAG_EMIT_MEM_SYNC))
+			return kIOReturnUnsupported;
+		if (ib.flags & ~(uint32_t)(PHX_AMDGPU_IB_FLAG_PREAMBLE | PHX_AMDGPU_IB_FLAG_PREEMPT |
+		                           PHX_AMDGPU_IB_FLAG_TC_WB_NOT_INVALIDATE))
+			return kIOReturnBadArgument;
+		if (!ibCovered(ib.va_start, ib.ib_bytes))
+			return kIOReturnBadArgument;
+		ibs[i].va = ib.va_start & gpuvm::kVaMask;   // uvmSubmit puts the canonical form in the packet
+		ibs[i].dwords = ib.ib_bytes / 4;
+	}
+	Bo *fb = nullptr;
+	if (h.flags & PHXN_CS_HAS_FENCE) {
+		fb = findBo(h.fence_handle);
+		if (!fb)
+			return kIOReturnNotFound;
+		if (!fb->kva || (h.fence_offset & 7) || (uint64_t)h.fence_offset + 8 > fb->size)
+			return kIOReturnBadArgument;   // the kernel writes the fence: GTT BOs only
+	} else if (h.fence_handle || h.fence_offset) {
+		return kIOReturnBadArgument;
+	}
+	if (!ensureCtx())
+		return kIOReturnNoResources;
+	if (owner_->uvmGttFlush())
+		flushGtt();
+	uint64_t seq = 0;
+	uint32_t vmid = 0;
+	const IOReturn r = owner_->uvmSubmit(vmCtx_, ip0 == PHX_AMDGPU_HW_IP_GFX, ibs, h.num_ibs, &seq, &vmid);
+	if (r != kIOReturnSuccess)
+		return r;
+	lastSeq_ = seq;
+	emitted_ = seq;
+	lastVmid_ = vmid;
+	if (fb) {
+		pendFenceHandle_ = h.fence_handle;
+		pendFenceOffset_ = h.fence_offset;
+		pendFenceSeq_ = seq;
+	}
+	a->scalarOutput[0] = seq;
+	return kIOReturnSuccess;
+}
+
+// ---- WAITSEQ (phx_wait.cpp: spin 20 us, then 50 us timed sleeps; real-time timeout capped at 2 s) ----------------
+
+IOReturn RDNA3UserClient::doWaitSeq(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 3, 3, 0, 0))
+		return kIOReturnBadArgument;
+	IOLockLock(lock_);
+	uint64_t target = a->scalarInput[0];
+	const uint64_t em = emitted_;
+	IOLockUnlock(lock_);
+	if (target == PHXN_SEQ_LAST)
+		target = em;
+	if (target > em)
+		return kIOReturnBadArgument;
+	uint64_t timeout = a->scalarInput[1];
+	if (timeout > PHXN_WAIT_CAP_NS)
+		timeout = PHXN_WAIT_CAP_NS;
+	uint64_t retired = owner_->uvmRetired();
+	const uint64_t w0 = nowNs();
+	while (retired < target) {
+		const uint64_t waited = nowNs() - w0;
+		if (waited >= timeout)
+			break;
+		if (waited < (uint64_t)kWaitSpinUs * 1000) {
+			IODelay(5);
+		} else {
+			uint64_t dl;
+			clock_interval_to_deadline(kWaitStepUs, kMicrosecondScale, &dl);
+			IOLockLock(sleepLock_);
+			IOLockSleepDeadline(sleepLock_, &sleepLock_, dl, THREAD_UNINT);
+			IOLockUnlock(sleepLock_);
+		}
+		retired = owner_->uvmRetired();
+	}
+	const bool reached = retired >= target;
+	if (reached) {
+		IOLockLock(lock_);
+		reap();
+		if (owner_->uvmGttFlush())
+			flushGtt();
+		if (pendFenceSeq_ && pendFenceSeq_ <= retired) {
+			Bo *fb = findBo(pendFenceHandle_);
+			if (fb && fb->kva && pendFenceOffset_ + 8 <= fb->size)
+				bcopy(&pendFenceSeq_, fb->kva + pendFenceOffset_, 8);
+			pendFenceSeq_ = 0;
+		}
+		IOLockUnlock(lock_);
+	} else {
+		uint32_t lo = 0, hi = 0;
+		const uint32_t st = owner_->uvmFaultStatus(&lo, &hi);
+		owner_->uvmDiag("WAITSEQ timeout");
+		LOG("uc: fence stalled at %llu (want %llu, emitted %llu): VM fault 0x%08x VMID %u CID %u VA 0x%llx", retired,
+		    target, em, st, (st >> 20) & 15, (st >> 9) & 0x1ff, (((uint64_t)(hi & 0xf) << 32) | lo) << 12);
+	}
+	a->scalarOutput[0] = !reached;
+	a->scalarOutput[1] = retired;
+	a->scalarOutput[2] = em;
+	return kIOReturnSuccess;
+}

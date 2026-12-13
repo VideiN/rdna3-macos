@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: MIT
+// Host unit test for Phase 2.6 (task 018): amd/vm_tables.hpp (4-level walk, map / unmap / empty-leaf reclaim, park /
+// cancel / reset) against a simulated VRAM page-table pool and a simulated GPU walker; amd/gpuvm.hpp (PTE / PDE
+// encodings, VRAM vs scatter-gather GTT PTEs, canonical VA, pool / TMR / arena refusal, VMID LRU, PM4 submission
+// stream, queue retirement + ring wrap through the 017 gfx11cp::commit, visible-VRAM granule allocator, register
+// locals vs gc_11_0_0_offset.h); amd/cp_layout.hpp pool windows; amd/n48n_abi.h layouts.
+// usage: test_vm [path to gc_11_0_0_offset.h]   (register cross-check skipped with a note if the header is absent)
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "amd/cp_layout.hpp"
+#include "amd/gfx11_cp.hpp"
+#include "amd/gpuvm.hpp"
+#include "amd/n48n_abi.h"
+#include "amd/navi31_regs.hpp"
+#include "amd/vm_tables.hpp"
+
+using namespace rdna3;
+
+static int g_fail = 0, g_pass = 0;
+#define CHECK(c)                                                                     \
+	do {                                                                             \
+		if (c) {                                                                     \
+			g_pass++;                                                                \
+		} else {                                                                     \
+			g_fail++;                                                                \
+			std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                 \
+		}                                                                            \
+	} while (0)
+#define CHECK_EQ(a, b)                                                                                     \
+	do {                                                                                                   \
+		const unsigned long long va_ = (unsigned long long)(a), vb_ = (unsigned long long)(b);             \
+		if (va_ == vb_) {                                                                                  \
+			g_pass++;                                                                                      \
+		} else {                                                                                           \
+			g_fail++;                                                                                      \
+			std::printf("FAIL %s:%d: %s == %s (0x%llx != 0x%llx)\n", __FILE__, __LINE__, #a, #b, va_, vb_); \
+		}                                                                                                  \
+	} while (0)
+
+// ---- simulated page-table pool + GPU walker -------------------------------------------------------------------
+// The pool sits at VRAM [80 MiB, 144 MiB) as in the kext (poolPhys = vram_base_offset 0 + kPtPoolLo).
+struct Sim {
+	std::vector<uint8_t> pool = std::vector<uint8_t>((size_t)(gpuvm::kPtPoolHi - gpuvm::kPtPoolLo), 0xCD);
+	std::vector<uint8_t> shadowMem = std::vector<uint8_t>(vmt::Shadow::bytes(gpuvm::kPtTables));
+	vmt::Shadow sh{};
+	uint32_t next = 0;           // chunks handed out
+	uint32_t ev[vmt::EvCount] = {};
+	uint64_t seq = 0, ret = 0;
+	int md = 1;
+	uint32_t kp = 0;
+	uint32_t flushes = 0;
+	Sim() { sh.carve(shadowMem.data(), gpuvm::kPtTables); }
+	uint64_t poolPhys() const { return gpuvm::kPtPoolLo; }
+	uint64_t *at(uint64_t phys)
+	{
+		if (phys < gpuvm::kPtPoolLo || phys + 8 > gpuvm::kPtPoolHi) return nullptr;
+		return reinterpret_cast<uint64_t *>(pool.data() + (phys - gpuvm::kPtPoolLo));
+	}
+};
+struct Env {
+	Sim *s;
+	vmt::Shadow *sh;
+	uint64_t poolPhys;
+	uint8_t *poolCpu;
+	uint64_t tablePhys(vmt::Ctx &c, uint32_t i)
+	{
+		const uint32_t k = i / vmt::kChunkPages;
+		if (k >= vmt::kChunks) return 0;
+		if (!c.chunk[k]) {
+			if (s->next >= gpuvm::kPtChunks) return 0;
+			const uint64_t off = gpuvm::kPtPoolLo + (uint64_t)s->next * gpuvm::kPtChunkBytes;
+			if (!gpuvm::inPtPool(off, gpuvm::kPtChunkBytes) || !gpuvm::poolRangeSafe(off, gpuvm::kPtChunkBytes)) return 0;
+			s->next++;
+			uint8_t *p = s->pool.data() + (off - gpuvm::kPtPoolLo);
+			memset(p, 0, gpuvm::kPtChunkBytes);
+			c.chunk[k] = p;
+			c.chunkPhys[k] = off;
+		}
+		return c.chunkPhys[k] + (uint64_t)(i % vmt::kChunkPages) * 4096;
+	}
+	void flush(const volatile void *) const { s->flushes++; }
+	void event(vmt::Ev e) const { s->ev[e]++; }
+	int mode() const { return s->md; }
+	uint32_t keep() const { return s->kp; }
+	uint64_t emitted() const { return s->seq; }
+	uint64_t retired() const { return s->ret; }
+};
+static Env env(Sim &s) { return Env{&s, &s.sh, s.poolPhys(), s.pool.data()}; }
+
+// GPU walk (gmc_v11 4 levels, 9 bits each, 4 KiB leaves): 0 = fault
+static uint64_t gpuWalk(Sim &s, uint64_t rootPhys, uint64_t va, uint64_t *pdes = nullptr)
+{
+	uint64_t tbl = rootPhys;
+	int lvl = 0;
+	for (int shift = 39; shift >= 21; shift -= 9, lvl++) {
+		uint64_t *e = s.at(tbl + ((va >> shift) & 511) * 8);
+		if (!e || !(*e & 1)) return 0;
+		if (*e & (gpuvm::kPteSystem)) return 0;   // navi31: PDEs must be local (VRAM)
+		if (pdes) pdes[lvl] = *e;
+		tbl = *e & gpuvm::kPteAddrMask;
+	}
+	uint64_t *p = s.at(tbl + ((va >> 12) & 511) * 8);
+	return p && (*p & 1) ? *p : 0;
+}
+
+static vmt::Ctx newCtx(Sim &s)
+{
+	vmt::Ctx c{};
+	Env e = env(s);
+	c.phys = e.tablePhys(c, 0);
+	c.pages = vmt::kTables;
+	c.used = 1;
+	c.busy = true;
+	vmt::reset(e, c);
+	return c;
+}
+
+static void testWalk()
+{
+	Sim s;
+	vmt::Ctx c = newCtx(s);
+	CHECK_EQ(c.phys, gpuvm::kPtPoolLo);
+	Env e = env(s);
+	bool noPage = false;
+	// RADV upper-half VA 0xFFFF800100000000 -> 48-bit 0x800100000000, a 3 x 64 KiB VRAM BO at 144 MiB + 64 KiB
+	const uint64_t va = 0x800100000000ull, vram = gpuvm::kBoPoolLo + 0x10000;
+	const uint64_t done = vmt::map(e, c, va, 0x30000, [&](uint64_t p) { return gpuvm::pteVram(vram + p, 0xe); }, &noPage);
+	CHECK_EQ(done, 0x30000ull);
+	CHECK_EQ(c.used, 4u);   // root + PDB1 + PDB0 + PTB
+	uint64_t pdes[3] = {};
+	for (uint64_t p = 0; p < 0x30000; p += 4096) {
+		const uint64_t pte = gpuWalk(s, c.phys, va + p, pdes);
+		CHECK_EQ(pte, gpuvm::pteVram(vram + p, 0xe));
+	}
+	CHECK_EQ(pdes[0] & 0xFFF, 1u);   // PDE = child | VALID (local), no SYSTEM / C / BFS
+	CHECK_EQ(pdes[1] & 0xFFF, 1u);
+	CHECK_EQ(pdes[2] & 0xFFF, 1u);
+	CHECK_EQ(pdes[0] & gpuvm::kPteAddrMask, gpuvm::kPtPoolLo + 0x1000);
+	CHECK_EQ(gpuvm::pdeLocal(gpuvm::kPtPoolLo + 0x1000), pdes[0]);
+	// level indices of the upper-half VA: root slot 256 (bit 47), PDB1 4, PDB0 0, PTE 0..2
+	CHECK_EQ((va >> 39) & 511, 256u);
+	CHECK_EQ((va >> 30) & 511, 4u);
+	CHECK(*s.at(c.phys + 256 * 8) & 1);
+	CHECK_EQ(gpuWalk(s, c.phys, va + 0x30000), 0u);   // past the BO: fault
+	CHECK_EQ(gpuWalk(s, c.phys, va - 0x1000), 0u);
+	// low VA in the same context: a new root slot, new directories
+	const uint64_t lva = 0x100000000ull;
+	CHECK_EQ(vmt::map(e, c, lva, 0x1000, [&](uint64_t) { return gpuvm::pteVram(vram, 0x6); }, &noPage), 0x1000ull);
+	CHECK_EQ(c.used, 7u);
+	CHECK_EQ(gpuWalk(s, c.phys, lva) & (gpuvm::kPteExec | gpuvm::kPteRead | gpuvm::kPteWrite),
+	         gpuvm::kPteRead | gpuvm::kPteWrite);
+	// a mapping across a 2 MiB leaf boundary
+	const uint64_t xva = 0x200000000ull - 0x2000;
+	CHECK_EQ(vmt::map(e, c, xva, 0x4000, [&](uint64_t p) { return gpuvm::pteVram(vram + p, 0xe); }, &noPage), 0x4000ull);
+	for (uint64_t p = 0; p < 0x4000; p += 4096) CHECK_EQ(gpuWalk(s, c.phys, xva + p), gpuvm::pteVram(vram + p, 0xe));
+	CHECK(s.flushes > 0);
+	// census: every table accounted
+	const vmt::Census z = vmt::census(e, c, 0);
+	CHECK_EQ(z.tables, c.used);
+	CHECK_EQ(z.dirs + z.leaves, c.used);
+	CHECK_EQ(z.livePtes, 48u + 1u + 4u);
+}
+
+static void testGttSg()
+{
+	Sim s;
+	vmt::Ctx c = newCtx(s);
+	Env e = env(s);
+	// a deliberately fragmented scatter list (no contiguity assumed): page i -> sg[i]
+	const uint64_t sg[8] = {0x12345000ull, 0x7000ull, 0x2FFFFF000ull, 0x12346000ull, 0x1000ull,
+	                        0x3ABCD000ull, 0xFEDCB000ull, 0x400000000ull};
+	bool noPage = false;
+	const uint64_t va = 0x200000ull;
+	CHECK_EQ(vmt::map(e, c, va, 0x8000, [&](uint64_t p) { return gpuvm::pteGtt(sg[p / 4096], 0xe); }, &noPage), 0x8000ull);
+	for (int i = 0; i < 8; i++) {
+		const uint64_t pte = gpuWalk(s, c.phys, va + (uint64_t)i * 4096);
+		CHECK_EQ(pte & gpuvm::kPteAddrMask, sg[i]);
+		CHECK_EQ(pte & 0xFFF, 0x77u);                     // VALID SYSTEM SNOOPED EXEC READ WRITE
+		CHECK_EQ((pte >> 48) & 7, (uint64_t)gpuvm::kMtypeNc);
+	}
+	// a missing physical page fails the map and undoes what it wrote
+	const uint64_t sg2[3] = {0x9000ull, 0, 0xA000ull};
+	noPage = false;
+	const uint64_t va2 = 0x400000ull;
+	CHECK_EQ(vmt::map(e, c, va2, 0x3000, [&](uint64_t p) { return gpuvm::pteGtt(sg2[p / 4096], 0xe); }, &noPage), 0x1000ull);
+	CHECK(noPage);
+	CHECK_EQ(gpuWalk(s, c.phys, va2), 0u);
+	CHECK_EQ(gpuvm::pteGtt(0, 0xe), 0u);
+	// permissions follow the GEMVA flags
+	CHECK_EQ(gpuvm::pteGtt(0x5000, gpuvm::kVmPageReadable) & 0x7F, 0x27u);
+	CHECK_EQ(gpuvm::pteVram(0x5000, 0) & 0x7F, 0x01u);
+	CHECK_EQ(gpuvm::pteVram(0x0000123456789000ull, 0xe) & gpuvm::kPteAddrMask, 0x0000123456789000ull);
+	CHECK_EQ(gpuvm::pteVram(0xFFFF123456789FFFull, 0xe) & ~0x7FFull & ~gpuvm::kPteAddrMask, 0u);   // no stray bits
+}
+
+static void testReclaim()
+{
+	Sim s;
+	s.kp = 1;   // keep one empty leaf attached
+	vmt::Ctx c = newCtx(s);
+	Env e = env(s);
+	bool np = false;
+	const auto v = [](uint64_t p) { return gpuvm::pteVram(gpuvm::kBoPoolLo + p, 0xe); };
+	// 3 leaves (3 x 2 MiB regions)
+	for (int r = 0; r < 3; r++) CHECK_EQ(vmt::map(e, c, 0x40000000ull + (uint64_t)r * 0x200000, 0x2000, v, &np), 0x2000ull);
+	const uint32_t used = c.used;
+	CHECK_EQ(s.ev[vmt::EvFresh], 3u);
+	s.seq = 10;
+	// unmap all three: 3 leaves empty, keep 1 -> 2 parked (detached) with seq 10
+	for (int r = 0; r < 3; r++) {
+		vmt::Park mk = vmt::unmap(e, c, 0x40000000ull + (uint64_t)r * 0x200000, 0x2000);
+		(void)mk;
+	}
+	CHECK_EQ(c.parked, 2u);
+	CHECK_EQ(c.empties, 1u);
+	CHECK_EQ(s.ev[vmt::EvReclaim], 2u);
+	for (int r = 0; r < 3; r++) CHECK_EQ(gpuWalk(s, c.phys, 0x40000000ull + (uint64_t)r * 0x200000), 0u);
+	// a new leaf while seq 10 is not retired: a fresh table, not a parked one
+	s.ret = 9;
+	CHECK_EQ(vmt::map(e, c, 0x80000000ull, 0x1000, v, &np), 0x1000ull);
+	CHECK_EQ(c.used, used + 2);   // new PDB0 + new leaf (same root / PDB1 slot? 0x80000000 is PDB1 slot 2)
+	CHECK_EQ(s.ev[vmt::EvReuse], 0u);
+	// retired: the next new leaf reuses a parked table
+	s.ret = 10;
+	const uint32_t used2 = c.used;
+	CHECK_EQ(vmt::map(e, c, 0x80200000ull, 0x1000, v, &np), 0x1000ull);
+	CHECK_EQ(c.used, used2);
+	CHECK_EQ(s.ev[vmt::EvReuse], 1u);
+	CHECK_EQ(gpuWalk(s, c.phys, 0x80200000ull), v(0));
+	// cancel: an unacknowledged TLB flush after unmap makes what that unmap parked lost
+	s.seq = 20;
+	CHECK_EQ(vmt::map(e, c, 0xC0000000ull, 0x1000, v, &np), 0x1000ull);
+	vmt::Park mk1 = vmt::unmap(e, c, 0x80000000ull, 0x1000);
+	vmt::Park mk2 = vmt::unmap(e, c, 0xC0000000ull, 0x1000);
+	const uint32_t parkedBefore = c.parked;
+	vmt::cancel(e, c, mk2);
+	CHECK_EQ(c.parked, parkedBefore - mk2.n);
+	(void)mk1;
+	const vmt::Census z = vmt::census(e, c, s.ret);
+	CHECK_EQ(z.lost, mk2.n);
+	CHECK_EQ(z.tables, c.used);
+	// reset (context freed after its tables were zeroed): everything forgotten, root a directory again
+	for (uint32_t i = 0; i < c.used; i++) {
+		const uint64_t tp = c.chunkPhys[i / vmt::kChunkPages] + (uint64_t)(i % vmt::kChunkPages) * 4096;
+		memset(s.at(tp), 0, 4096);
+	}
+	vmt::reset(e, c);
+	c.used = 1;
+	CHECK_EQ(c.parked, 0u);
+	CHECK_EQ(c.empties, 0u);
+	const vmt::Census z2 = vmt::census(e, c, s.ret);
+	CHECK_EQ(z2.tables, 1u);
+	CHECK_EQ(z2.dirs, 1u);
+	CHECK_EQ(gpuWalk(s, c.phys, 0x80200000ull), 0u);
+	// the context reuses its chunks: no new pool chunk for the same mapping again
+	const uint32_t chunks = s.next;
+	CHECK_EQ(vmt::map(e, c, 0x40000000ull, 0x2000, v, &np), 0x2000ull);
+	CHECK_EQ(s.next, chunks);
+	// table cap per context: pages = 4 forces EvCap
+	vmt::Ctx small = newCtx(s);
+	small.pages = 3;
+	Env e2 = env(s);
+	CHECK(vmt::map(e2, small, 0x1000000ull, 0x1000, v, &np) < 0x1000ull);
+	CHECK(s.ev[vmt::EvCap] >= 1u);
+}
+
+static void testPoolExhaustion()
+{
+	Sim s;
+	s.next = gpuvm::kPtChunks - 1;   // one chunk left: the root's
+	vmt::Ctx c = newCtx(s);
+	Env e = env(s);
+	bool np = false;
+	const auto v = [](uint64_t p) { return gpuvm::pteVram(gpuvm::kBoPoolLo + p, 0xe); };
+	// 16 tables in the chunk: root + 3 levels -> fine; regions far apart need more than 16 -> pool full
+	uint32_t fails = 0;
+	for (int r = 0; r < 12; r++)
+		if (vmt::map(e, c, (uint64_t)r << 39, 0x1000, v, &np) < 0x1000) fails++;
+	CHECK(fails > 0);
+	CHECK(s.ev[vmt::EvPoolFull] > 0);
+	CHECK(s.next <= gpuvm::kPtChunks);
+	// every pool chunk lies inside the PT pool, never in the refused ranges
+	for (uint32_t k = 0; k < gpuvm::kPtChunks; k++) {
+		const uint64_t off = gpuvm::kPtPoolLo + (uint64_t)k * gpuvm::kPtChunkBytes;
+		CHECK(gpuvm::poolRangeSafe(off, gpuvm::kPtChunkBytes));
+	}
+}
+
+static void testLayout()
+{
+	using namespace cplayout;
+	const uint64_t bar = 0x40000000ull;
+	// pools refused without the flag (017 behaviour unchanged), accepted inside with it
+	CHECK_EQ(checkCpuWrite(kPtPoolLo, 4, bar), kWinOutside);
+	CHECK_EQ(checkCpuWrite(kPtPoolLo, 4, bar, true), kWinOk);
+	CHECK_EQ(checkCpuWrite(kPtPoolHi - 4, 4, bar, true), kWinOk);
+	CHECK_EQ(checkCpuWrite(kPtPoolHi - 4, 8, bar, true), kWinOutside);   // straddles PT / BO pools
+	CHECK_EQ(checkCpuWrite(kBoPoolLo, 4, bar, true), kWinOk);
+	CHECK_EQ(checkCpuWrite(kBoPoolHi - 4, 4, bar, true), kWinOk);
+	CHECK_EQ(checkCpuWrite(kBoPoolHi, 4, bar, true), kWinOutside);
+	CHECK_EQ(checkCpuWrite(kBoPoolHi - 4, 4, bar - 4, true), kWinBar);
+	CHECK_EQ(checkCpuWrite(kArenaHi - 4, 8, bar, true), kWinOutside);    // arena / PT pool straddle
+	// the refused ranges stay refused first, with or without pools
+	for (int pools = 0; pools < 2; pools++) {
+		CHECK_EQ(checkCpuWrite(0, 4, bar, pools), kWinForbiddenLow);
+		CHECK_EQ(checkCpuWrite(kForbidLowHi - 4, 4, bar, pools), kWinForbiddenLow);
+		CHECK_EQ(checkCpuWrite(kForbidTmrLo, 4, bar, pools), kWinForbiddenTmr);
+		CHECK_EQ(checkCpuWrite(kForbidTmrLo - 4, 8, bar, pools), kWinForbiddenTmr);
+		CHECK_EQ(checkCpuWrite(kForbidTmrHi - 4, 4, bar, pools), kWinForbiddenTmr);
+		CHECK_EQ(checkCpuWrite(kForbidTmrHi - 4, 8, bar, pools), kWinForbiddenTmr);
+		CHECK_EQ(checkCpuWrite(kForbidTmrLo, kBoPoolHi - kForbidTmrLo, bar, pools), kWinForbiddenTmr);
+		CHECK_EQ(checkCpuWrite(0, bar, bar, pools), kWinForbiddenLow);
+	}
+	CHECK_EQ(checkCpuWrite(kForbidTmrHi, 4, bar, true), kWinOk);   // arena
+	// gpuvm pool predicates
+	CHECK(gpuvm::inPtPool(gpuvm::kPtPoolLo, 4096) && !gpuvm::inPtPool(gpuvm::kPtPoolLo - 4096, 4096));
+	CHECK(!gpuvm::inPtPool(gpuvm::kPtPoolHi - 4096, 8192) && !gpuvm::inPtPool(gpuvm::kPtPoolLo, 0));
+	CHECK(gpuvm::inBoPool(gpuvm::kBoPoolLo, 4096) && !gpuvm::inBoPool(gpuvm::kBoPoolLo - 4096, 8192));
+	CHECK(!gpuvm::inBoPool(0xFFFFFFFFFFFFF000ull, 0x2000));
+	CHECK(!gpuvm::poolRangeSafe(16 * gpuvm::kMiB, 4) && !gpuvm::poolRangeSafe(64 * gpuvm::kMiB - 4, 8) &&
+	      !gpuvm::poolRangeSafe(1 * gpuvm::kMiB, 4) && !gpuvm::poolRangeSafe(64 * gpuvm::kMiB, 4) &&
+	      !gpuvm::poolRangeSafe(80 * gpuvm::kMiB - 4, 8) && gpuvm::poolRangeSafe(80 * gpuvm::kMiB, 4));
+	CHECK_EQ(gpuvm::kPtTables, 16384u);
+	CHECK_EQ(gpuvm::kPtChunks, 1024u);
+	CHECK(gpuvm::kPtTables < vmt::kNil);
+	CHECK_EQ(kPtPoolLo, gpuvm::kPtPoolLo);
+	CHECK_EQ(kBoPoolHi, gpuvm::kBoPoolHi);
+}
+
+static void testCanonical()
+{
+	CHECK_EQ(gpuvm::canonical(0x800100000000ull), 0xFFFF800100000000ull);
+	CHECK_EQ(gpuvm::canonical(0xFFFF800100000000ull & gpuvm::kVaMask), 0xFFFF800100000000ull);
+	CHECK_EQ(gpuvm::canonical(0x7FFFFFFFF000ull), 0x7FFFFFFFF000ull);
+	CHECK(gpuvm::vaCanonical(0));
+	CHECK(gpuvm::vaCanonical(0x00007FFFFFFFFFFFull));
+	CHECK(!gpuvm::vaCanonical(0x0000800000000000ull));
+	CHECK(gpuvm::vaCanonical(0xFFFF800000000000ull));
+	CHECK(!gpuvm::vaCanonical(0xFFFF7FFFFFFFFFFFull));
+	CHECK(!gpuvm::vaCanonical(0x0001000000000000ull));
+	uint32_t ib[4];
+	gpuvm::buildIndirectBuffer(ib, 0x800100000000ull, 16, 3, true);
+	CHECK_EQ(ib[0], 0xC0023F00u);
+	CHECK_EQ(ib[1], 0x00000000u);
+	CHECK_EQ(ib[2], 0xFFFF8001u);   // canonical high half
+	CHECK_EQ(ib[3], 16u | (1u << 23) | (3u << 24));
+	gpuvm::buildIndirectBuffer(ib, 0xFFFF800100000040ull, 7, 1, false);
+	CHECK_EQ(ib[1], 0x40u);
+	CHECK_EQ(ib[2], 0xFFFF8001u);
+	CHECK_EQ(ib[3], 7u | (1u << 24));   // gfx: no VALID bit
+	gpuvm::buildIndirectBuffer(ib, 0x100000000ull, 5, 7, true);
+	CHECK_EQ(ib[2], 1u);
+	CHECK_EQ(ib[3], 5u | (1u << 23) | (7u << 24));
+}
+
+static void testPackets()
+{
+	uint32_t b[gpuvm::submissionDw(64)];
+	gpuvm::Ib ibs[2] = {{0x800100000000ull, 64}, {0x100000000ull, 8}};
+	const uint64_t fence = 0x8004022030ull, seq = 0x100000005ull;
+	uint32_t n = gpuvm::buildSubmission(b, sizeof(b) / 4, ibs, 2, 2, true, fence, seq);
+	CHECK_EQ(n, 8u + 8u + 8u);
+	// ACQUIRE_MEM exactly as gfx_v11_0_emit_mem_sync
+	const uint32_t acq[8] = {0xC0065800u, 0, 0xFFFFFFFFu, 0x00FFFFFFu, 0, 0, 0xAu, 0xC3B1u};
+	for (int i = 0; i < 8; i++) CHECK_EQ(b[i], acq[i]);
+	CHECK_EQ(b[8], 0xC0023F00u);
+	CHECK_EQ(b[10], 0xFFFF8001u);
+	CHECK_EQ(b[11], 64u | (1u << 23) | (2u << 24));
+	CHECK_EQ(b[15], 8u | (1u << 23) | (2u << 24));
+	// RELEASE_MEM 64-bit, INT_SEL 0 (gfx_v11_0_ring_emit_fence, 017 encoding without IRQ)
+	CHECK_EQ(b[16], 0xC0064900u);
+	CHECK_EQ(b[17], 0x06603514u);
+	CHECK_EQ(b[18], 0x40000000u);
+	CHECK_EQ(b[19], 0x04022030u);
+	CHECK_EQ(b[20], 0x80u);
+	CHECK_EQ(b[21], 5u);
+	CHECK_EQ(b[22], 1u);
+	CHECK_EQ(b[23], 0u);
+	// the same through the 017 builder
+	uint32_t r17[8];
+	gfx11cp::buildReleaseMem64(r17, fence, seq, false);
+	for (int i = 0; i < 8; i++) CHECK_EQ(b[16 + i], r17[i]);
+	n = gpuvm::buildSubmission(b, sizeof(b) / 4, ibs, 1, 1, false, fence, seq);
+	CHECK_EQ(n, 20u);
+	CHECK_EQ(b[11], 64u | (1u << 24));   // gfx IB
+	// refusals
+	CHECK_EQ(gpuvm::buildSubmission(b, 23, ibs, 2, 2, true, fence, seq), 0u);    // too small
+	CHECK_EQ(gpuvm::buildSubmission(b, 512, ibs, 2, 0, true, fence, seq), 0u);   // VMID 0
+	CHECK_EQ(gpuvm::buildSubmission(b, 512, ibs, 2, 2, true, fence + 4, seq), 0u);
+	gpuvm::Ib bad = {0x1002, 4};
+	CHECK_EQ(gpuvm::buildSubmission(b, 512, &bad, 1, 2, true, fence, seq), 0u);
+	gpuvm::Ib zero = {0x1000, 0};
+	CHECK_EQ(gpuvm::buildSubmission(b, 512, &zero, 1, 2, true, fence, seq), 0u);
+	CHECK_EQ(gpuvm::submissionDw(64), 8u + 256u + 8u);
+	// GCVM_CONTEXTn_CNTL / invalidate request / SH_MEM values (answer 018 items 1-2)
+	CHECK_EQ(gpuvm::ctxCntl(0), 0x007FFE07u);
+	CHECK_EQ(gpuvm::ctxCntl(0x00000100u), 0x007FFF07u);   // RETRY_OTHER_FAULT kept
+	CHECK_EQ(gpuvm::ctxCntl(0x01fffe07u), 0x01FFFE07u);   // Vermilion value: bits 23..24 kept
+	CHECK_EQ(gpuvm::ctxCntl(0x000000F8u), 0x007FFE07u);   // block size / retry-permission cleared
+	CHECK_EQ(gpuvm::invReq(1), 0x00F80002u);
+	CHECK_EQ(gpuvm::invReq(5) & 1u, 0u);   // no VMID 0 bit
+	CHECK_EQ(gpuvm::kShMemBases, 0x20001000u);
+	CHECK_EQ(gpuvm::kShMemConfig, gfx11cp::kShMemConfigVmid0);
+}
+
+// ---- queue retirement + ring wrap through gfx11cp::commit -----------------------------------------------------
+struct RingSim {
+	std::vector<uint32_t> ring = std::vector<uint32_t>(cplayout::kRingSize / 4, 0);
+	uint64_t shadow = 0;
+	uint32_t doorbells = 0;
+	uint64_t lastDb = 0;
+	uint64_t rptr = 0;   // CP consumed (dwords, monotonic)
+};
+static bool rsWrite(void *ctx, uint64_t off, const void *src, uint32_t len)
+{
+	RingSim *r = static_cast<RingSim *>(ctx);
+	if (off >= cplayout::kKcq.ring && off + len <= cplayout::kKcq.ring + cplayout::kRingSize) {
+		memcpy(reinterpret_cast<uint8_t *>(r->ring.data()) + (off - cplayout::kKcq.ring), src, len);
+		return true;
+	}
+	if (off == cplayout::kKcq.wb + cplayout::kWbWptr && len == 8) {
+		memcpy(&r->shadow, src, 8);
+		return true;
+	}
+	return false;
+}
+static bool rsRead(void *, uint64_t, void *, uint32_t) { return false; }
+static bool rsZero(void *, uint64_t, uint32_t) { return true; }
+static bool rsDb(void *ctx, uint32_t, uint64_t v)
+{
+	RingSim *r = static_cast<RingSim *>(ctx);
+	r->doorbells++;
+	r->lastDb = v;
+	return true;
+}
+
+static void testRingWrap()
+{
+	RingSim rs;
+	gfx11cp::Mem m{&rs, rsWrite, rsRead, rsZero, rsDb};
+	gfx11cp::Ring q{};
+	q.name = "kcq";
+	q.ringOff = cplayout::kKcq.ring;
+	q.sizeBytes = cplayout::kRingSize;
+	q.wbOff = cplayout::kKcq.wb;
+	q.alignMask = 0xff;
+	q.wptr = 768;   // the 017 boot tests left KCQ0 here (wptr 768 in the 017 report)
+	gpuvm::Track t;
+	gpuvm::trackInit(t, q.wptr);
+	const uint32_t ringDw = cplayout::kRingSize / 4;
+	uint64_t seq = 0, fence = 0;
+	uint32_t refusedFull = 0, wraps = 0;
+	gpuvm::Ib ib = {0x800100000000ull, 16};
+	uint32_t buf[gpuvm::submissionDw(64)];
+	std::map<uint64_t, uint64_t> endOf;
+	for (int i = 0; i < 100; i++) {
+		const uint32_t need = gpuvm::submissionDw(1);
+		if (!gpuvm::trackHasSpace(t, q.wptr, need, 256, ringDw)) {
+			refusedFull++;
+			// the CP finishes the oldest two submissions; the RELEASE_MEM fence says so
+			fence = t.fseq[(t.head + 1) % gpuvm::kHist];
+			gpuvm::trackRetire(t, fence);
+			CHECK(gpuvm::trackHasSpace(t, q.wptr, need, 256, ringDw));
+		}
+		const uint64_t s = ++seq;
+		const uint32_t n = gpuvm::buildSubmission(buf, sizeof(buf) / 4, &ib, 1, 1, true, 0x8000000030ull, s);
+		const uint64_t w0 = q.wptr;
+		CHECK_EQ(gfx11cp::commit(q, m, buf, n), gfx11cp::kOk);
+		if ((w0 % ringDw) + 256 > ringDw || (q.wptr % ringDw) < (w0 % ringDw)) wraps++;
+		CHECK_EQ(q.wptr % 256, 0u);
+		CHECK_EQ(rs.shadow, q.wptr);
+		CHECK_EQ(rs.lastDb, q.wptr);
+		// the packet landed at w0 modulo the ring
+		CHECK_EQ(rs.ring[w0 % ringDw], 0xC0065800u);
+		CHECK_EQ(rs.ring[(w0 + 8) % ringDw], 0xC0023F00u);
+		CHECK_EQ(rs.ring[(w0 + 12) % ringDw], 0xC0064900u);
+		gpuvm::trackPush(t, s, q.wptr);
+		endOf[s] = q.wptr;
+		// never more than ringDw - 256 dwords between the oldest unretired start and the new end
+		CHECK(q.wptr - t.doneEnd <= ringDw - 256);
+	}
+	CHECK(refusedFull > 0);
+	CHECK(wraps > 0);
+	CHECK_EQ(rs.doorbells, 100u);
+	// retirement arithmetic: everything up to the fence is retired, the global seqno caps it
+	CHECK_EQ(gpuvm::trackRetiredUpTo(t, fence, seq), t.head == t.tail ? seq : t.fseq[t.head % gpuvm::kHist] - 1);
+	gpuvm::trackRetire(t, seq);
+	CHECK_EQ(t.head, t.tail);
+	CHECK_EQ(t.doneEnd, q.wptr);
+	CHECK_EQ(gpuvm::trackRetiredUpTo(t, seq, seq), seq);
+	// history cap: 63 entries in flight at most
+	gpuvm::Track h;
+	gpuvm::trackInit(h, 0);
+	for (uint32_t i = 0; i < 63; i++) gpuvm::trackPush(h, i + 1, 0);
+	CHECK(!gpuvm::trackHasSpace(h, 0, 8, 256, 1u << 20));
+	gpuvm::trackRetire(h, 1);
+	CHECK(gpuvm::trackHasSpace(h, 0, 8, 256, 1u << 20));
+	CHECK_EQ(gpuvm::trackRetiredUpTo(h, 1, 100), 1u);
+	CHECK_EQ(gpuvm::padTo(768, 24, 256), 232u);
+	CHECK_EQ(gpuvm::padTo(1024, 256, 256), 0u);
+}
+
+static void testVmidLru()
+{
+	gpuvm::HwVmid hv[gpuvm::kNumVmids] = {};
+	// free first, in order
+	CHECK_EQ(gpuvm::pickVmid(hv, gpuvm::kNumVmids, 0), 0);
+	for (uint32_t i = 0; i < gpuvm::kNumVmids; i++) {
+		const int p = gpuvm::pickVmid(hv, gpuvm::kNumVmids, 0);
+		CHECK_EQ(p, (int)i);
+		hv[p] = gpuvm::HwVmid{i + 1, 100 + i, 10 + i};
+	}
+	// all busy, nothing retired: none
+	CHECK_EQ(gpuvm::pickVmid(hv, gpuvm::kNumVmids, 99), -1);
+	// only VMID slot 3 retired (lastSeq 103): that one, even if not least recently used
+	CHECK_EQ(gpuvm::pickVmid(hv, gpuvm::kNumVmids, 103), 0);   // slots 0..3 retired: LRU = slot 0
+	hv[0].lastUse = 50;
+	CHECK_EQ(gpuvm::pickVmid(hv, gpuvm::kNumVmids, 103), 1);   // slot 1 now least recently used among retired
+	hv[1].lastSeq = 500;
+	hv[2].lastSeq = 500;
+	CHECK_EQ(gpuvm::pickVmid(hv, gpuvm::kNumVmids, 103), 3);   // never an unretired one
+	hv[5].ctx = 0;
+	CHECK_EQ(gpuvm::pickVmid(hv, gpuvm::kNumVmids, 0), 5);     // a free one beats any LRU
+	// hardware VMIDs 1..7, never 0 or MES's 8..15
+	CHECK_EQ(gpuvm::kFirstVmid, 1u);
+	CHECK_EQ(gpuvm::kFirstVmid + gpuvm::kNumVmids - 1, 7u);
+}
+
+static void testGranules()
+{
+	static gpuvm::Granules g;
+	gpuvm::granInit(g);
+	const int32_t a = gpuvm::granAlloc(g, 1), b = gpuvm::granAlloc(g, 16), c = gpuvm::granAlloc(g, 2);
+	CHECK_EQ(a, 0);
+	CHECK_EQ(b, 1);
+	CHECK_EQ(c, 17);
+	CHECK_EQ(g.used, 19u);
+	CHECK(gpuvm::granFree(g, (uint32_t)b, 16));
+	CHECK(!gpuvm::granFree(g, (uint32_t)b, 16));   // double free refused
+	CHECK(!gpuvm::granFree(g, 17, 3));             // granule 19 never allocated
+	CHECK_EQ(gpuvm::granAlloc(g, 8), 1);           // first fit into the hole
+	CHECK_EQ(gpuvm::granAlloc(g, 9), 19);          // too big for the remaining hole (8)
+	CHECK_EQ(g.highWater, 20u);   // most granules in use at once
+	CHECK_EQ(gpuvm::granAlloc(g, gpuvm::kBoGranules), -1);
+	CHECK_EQ(gpuvm::granAlloc(g, 0), -1);
+	CHECK(!gpuvm::granFree(g, gpuvm::kBoGranules - 1, 2));
+	// fill everything, then nothing more
+	gpuvm::granInit(g);
+	CHECK_EQ(gpuvm::granAlloc(g, gpuvm::kBoGranules), 0);
+	CHECK_EQ(gpuvm::granAlloc(g, 1), -1);
+	CHECK(gpuvm::granFree(g, 0, gpuvm::kBoGranules));
+	CHECK_EQ(g.used, 0u);
+	// every granule lies in the BO pool and none touches the refused ranges
+	for (uint32_t i = 0; i < gpuvm::kBoGranules; i++) {
+		const uint64_t off = gpuvm::granOff(i);
+		if (!gpuvm::inBoPool(off, gpuvm::kBoGranule) || !gpuvm::poolRangeSafe(off, gpuvm::kBoGranule) ||
+		    cplayout::checkCpuWrite(off, gpuvm::kBoGranule, 0x40000000ull, true) != cplayout::kWinOk) {
+			CHECK(false);
+			break;
+		}
+	}
+	CHECK_EQ(gpuvm::granOff(gpuvm::kBoGranules - 1) + gpuvm::kBoGranule, gpuvm::kBoPoolHi);
+	CHECK_EQ(gpuvm::granCount(1), 1u);
+	CHECK_EQ(gpuvm::granCount(0x10001), 2u);
+}
+
+// answer 018-2 Option A values (gfxhub_v3_0_init_tlb_regs / init_cache_regs / disable_identity_aperture)
+static void testHubEnable()
+{
+	using namespace gpuvm;
+	CHECK_EQ(hubTlbCntl(0x00000501u), 0x00001859u);            // from the reset default seen live
+	CHECK_EQ(hubTlbCntl(0x00001859u), 0x00001859u);            // idempotent
+	CHECK_EQ(hubTlbCntl(0xFFFFFFFFu) & 0x3FFFu, 0x0000185Fu);  // named fields forced; reserved bits 1-2 kept (RMW)
+	CHECK_EQ(hubTlbCntl(0xFFFFFFFFu) >> 14, 0xFFFFFFFFu >> 14);
+	CHECK_EQ(hubL2Cntl(0x00080602u, true), 0x00080E01u);
+	CHECK_EQ(hubL2Cntl(0x00080E01u, true), 0x00080E01u);
+	CHECK_EQ(hubL2Cntl(0x00080602u, false) & kL2PageOutSys, 0u);
+	CHECK_EQ(hubL2Cntl(0xFFFFFFFFu, true) & 0x03E40103u, 0x00000001u);   // FRAG, PDE0_TAG, FAULT_CLASS, ID_FRAG cleared
+	CHECK_EQ(kL2Cntl3, 0x80130009u);
+	CHECK_EQ(kL2Cntl4, 0x00000001u);
+	CHECK_EQ(kL2Cntl5, 0x00003fe0u);
+	CHECK_EQ(kL2Cntl2Invalidate, 3u);
+	CHECK_EQ(kIdentityValue[0], 0xFFFFFFFFu);
+	CHECK_EQ(kIdentityValue[1], 0xFu);
+	// the system-aperture default page sits in the arena, CPU-writable, outside every refused range
+	CHECK_EQ(cplayout::checkCpuWrite(cplayout::kSysDefaultPage, cplayout::kPage, 0x40000000ull), cplayout::kWinOk);
+	CHECK(cplayout::inArena(cplayout::kSysDefaultPage, cplayout::kPage));
+	CHECK(cplayout::kSysDefaultPage >= cplayout::kUsedHi);
+	CHECK((cplayout::kSysDefaultPage >> 12) != 0);
+	// the guard fence packet (VMID 0, RELEASE_MEM only) as the 017 builder makes it
+	uint32_t a[8], b[8];
+	CHECK_EQ(gpuvm::buildReleaseMemFence(a, 0x8004022030ull, 0x6A7D0001ull), 8u);
+	gfx11cp::buildReleaseMem64(b, 0x8004022030ull, 0x6A7D0001ull, false);
+	for (int i = 0; i < 8; i++) CHECK_EQ(a[i], b[i]);
+}
+
+static void testAbi()
+{
+	CHECK_EQ(PHXN_UC_TYPE, 0x4E34384Eu);
+	CHECK_EQ(PHXN_ABI_VERSION, 1u);
+	CHECK_EQ(PHXN_ABI_MINOR, 12u);
+	CHECK_EQ(PHXN_SEL_HELLO, 0);
+	CHECK_EQ(PHXN_SEL_WAITSEQ, 8);
+	CHECK_EQ(sizeof(phxn_gem_create_in), 32u);
+	CHECK_EQ(sizeof(phxn_gem_va), 64u);
+	CHECK_EQ(sizeof(phxn_ctx), 16u);
+	CHECK_EQ(sizeof(phxn_cs_ib), 32u);
+	CHECK_EQ(sizeof(phxn_cs_in), 32u);
+	CHECK_EQ(sizeof(phxn_info), 192u);
+	CHECK_EQ(offsetof(phxn_gem_va, va_address), 16u);
+	CHECK_EQ(offsetof(phxn_gem_va, input_fence_syncobj_handles), 56u);
+	CHECK_EQ(offsetof(phxn_cs_ib, va_start), 8u);
+	CHECK_EQ(offsetof(phxn_cs_ib, ip_type), 20u);
+	CHECK_EQ(offsetof(phxn_cs_in, fence_offset), 20u);
+	CHECK_EQ(offsetof(phxn_info, gb_addr_config), 16u);
+	CHECK_EQ(offsetof(phxn_info, vram_vis_total), 32u);
+	CHECK_EQ(offsetof(phxn_info, seq_emitted), 104u);   // = Vermilion PhxNativeABI.h
+	CHECK_EQ(offsetof(phxn_info, va_low_first), 120u);
+	CHECK_EQ(offsetof(phxn_info, max_bos), 152u);
+	CHECK_EQ(offsetof(phxn_info, reserved), 160u);
+	CHECK_EQ(PHX_AMDGPU_VM_PAGE_EXECUTABLE, gpuvm::kVmPageExecutable);
+	CHECK_EQ(PHX_AMDGPU_VM_PAGE_READABLE, gpuvm::kVmPageReadable);
+	CHECK_EQ(PHX_AMDGPU_VM_PAGE_WRITEABLE, gpuvm::kVmPageWriteable);
+	CHECK_EQ(PHX_AMDGPU_VM_PAGE_PRT, gpuvm::kVmPagePrt);
+	CHECK_EQ(gpuvm::kVaLowFirst, 0x10000u);
+	CHECK_EQ(gpuvm::kVaHighFirst, 0xFFFF800000000000ull);
+	// SUBMIT struct size bounds: 32 + 32 * n, n 1..64
+	CHECK_EQ(sizeof(phxn_cs_in) + sizeof(phxn_cs_ib) * PHXN_MAX_IBS, 32u + 32u * 64u);
+}
+
+// ---- register locals vs the upstream header --------------------------------------------------------------------
+static void testRegs(const char *hdr)
+{
+	using namespace gpuvm;
+	for (uint32_t v = kFirstVmid; v < kFirstVmid + kNumVmids; v++) {
+		const VmidRegs l = vmidLocals(v);
+		CHECK_EQ(l.cntl + kGoldenGcBase0, 0x28E8u + v);
+		CHECK_EQ(l.baseLo + kGoldenGcBase0, 0x2953u + 2 * v);
+		CHECK_EQ(l.startLo + kGoldenGcBase0, 0x2973u + 2 * v);
+		CHECK_EQ(l.endLo + kGoldenGcBase0, 0x2993u + 2 * v);
+	}
+	CHECK_EQ(regs::kVmRegDefs[0].expectDword, 0x291Cu);   // Vermilion kRegInvEng17Req
+	CHECK_EQ(regs::kVmRegDefs[2].expectDword, 0x292Eu);   // kRegInvEng17Ack
+	for (unsigned i = 0; i < regs::kVmRegCount; i++)
+		CHECK_EQ(regs::kVmRegDefs[i].expectDword,
+		         regs::kVmRegDefs[i].local + (regs::kVmRegDefs[i].seg ? kGoldenGcBase1 : kGoldenGcBase0));
+	FILE *f = hdr ? fopen(hdr, "r") : nullptr;
+	if (!f) {
+		std::printf("test_vm: NOTE %s not found: upstream offset cross-check skipped\n", hdr ? hdr : "(none)");
+		return;
+	}
+	std::map<std::string, unsigned long> def;
+	char line[512];
+	while (fgets(line, sizeof(line), f)) {
+		char name[256];
+		unsigned long v;
+		if (sscanf(line, "#define reg%255s %li", name, (long *)&v) == 2) def[name] = v;
+	}
+	fclose(f);
+	auto want = [&](const std::string &n, uint32_t local, uint32_t seg) {
+		const bool have = def.count(n) && def.count(n + "_BASE_IDX");
+		if (!have) {
+			std::printf("FAIL upstream header lacks reg%s\n", n.c_str());
+			g_fail++;
+			return;
+		}
+		CHECK_EQ(def[n], local);
+		CHECK_EQ(def[n + "_BASE_IDX"], seg);
+	};
+	for (uint32_t v = kFirstVmid; v < kFirstVmid + kNumVmids; v++) {
+		const VmidRegs l = vmidLocals(v);
+		const std::string p = "GCVM_CONTEXT" + std::to_string(v);
+		want(p + "_CNTL", l.cntl, 0);
+		want(p + "_PAGE_TABLE_BASE_ADDR_LO32", l.baseLo, 0);
+		want(p + "_PAGE_TABLE_BASE_ADDR_HI32", l.baseHi, 0);
+		want(p + "_PAGE_TABLE_START_ADDR_LO32", l.startLo, 0);
+		want(p + "_PAGE_TABLE_START_ADDR_HI32", l.startHi, 0);
+		want(p + "_PAGE_TABLE_END_ADDR_LO32", l.endLo, 0);
+		want(p + "_PAGE_TABLE_END_ADDR_HI32", l.endHi, 0);
+	}
+	for (uint32_t e = 0; e < kInvEngines; e++) {
+		want("GCVM_INVALIDATE_ENG" + std::to_string(e) + "_ADDR_RANGE_LO32", engRangeLocal(e, false), 0);
+		want("GCVM_INVALIDATE_ENG" + std::to_string(e) + "_ADDR_RANGE_HI32", engRangeLocal(e, true), 0);
+	}
+	for (unsigned i = 0; i < regs::kVmRegCount; i++)
+		want(regs::kVmRegDefs[i].name, regs::kVmRegDefs[i].local, regs::kVmRegDefs[i].seg);
+	want("SH_MEM_CONFIG", 0x09e4, 1);
+	for (unsigned i = 0; i < regs::kDiagRegCount; i++)
+		want(regs::kDiagRegDefs[i].name, regs::kDiagRegDefs[i].local, regs::kDiagRegDefs[i].seg);
+	const char *idn[kIdentityRegs] = {"GCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32",
+	                                  "GCVM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32",
+	                                  "GCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32",
+	                                  "GCVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32",
+	                                  "GCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32",
+	                                  "GCVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32"};
+	for (uint32_t i = 0; i < kIdentityRegs; i++) want(idn[i], kIdentityLocal0 + i, 0);
+	want("GCVM_L2_PROTECTION_FAULT_STATUS", 0x15c8, 0);
+}
+
+int main(int argc, char **argv)
+{
+	const char *hdr = argc > 1 ? argv[1] : nullptr;
+	testWalk();
+	testGttSg();
+	testReclaim();
+	testPoolExhaustion();
+	testLayout();
+	testCanonical();
+	testPackets();
+	testRingWrap();
+	testVmidLru();
+	testGranules();
+	testHubEnable();
+	testAbi();
+	testRegs(hdr);
+	std::printf("test_vm: %d passed, %d failed\n", g_pass, g_fail);
+	return g_fail ? 1 : 0;
+}

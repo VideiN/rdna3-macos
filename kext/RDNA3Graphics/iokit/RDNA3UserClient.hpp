@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Vermilion contributors (IOAccelPhxNativeClient, adapted)
+// RDNA3Graphics — Phase 2.6 (task 018): the RADV-compatible "N48N" IOUserClient (UC type 0x4E34384E, ABI 1.12,
+// selectors 0..8 of amd/n48n_abi.h). Adapted from Vermilion src/vermilion-boot/phx_client.cpp, phx_wait.cpp and
+// phx_classes.cpp (MIT; THIRD_PARTY_NOTICES.md). Changes: no scanout / host-import / surface-mark / debug selectors (the
+// PolyForm-NC vermilion-accel code is not used), real visible-VRAM BOs next to the GTT ones, IOBufferMemoryDescriptor
+// prepare() / complete(), READREGS limited to a read-only allowlist, the hardware VMID taken from the kext (1..7).
+#pragma once
+
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+
+class RDNA3Graphics;
+
+class RDNA3UserClient : public IOUserClient {
+	OSDeclareDefaultStructors(RDNA3UserClient)
+
+public:
+	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
+	bool start(IOService *provider) override;
+	IOReturn clientClose() override;
+	void free() override;
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *dispatch,
+	                        OSObject *target, void *reference) override;
+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
+
+private:
+	struct Bo {
+		IOMemoryDescriptor *md;   // GTT: IOBufferMemoryDescriptor (prepared); VRAM: physical BAR0 range
+		uint64_t size;
+		uint32_t domain, bits;
+		uint8_t *kva;             // GTT only (kernel mapping)
+		uint64_t vramOff;         // VRAM only
+		uint64_t freeSeq;         // deferred BOFREE: released once this seqno retired
+		bool vram;
+	};
+	struct Map {
+		bool used;
+		uint32_t handle;
+		uint64_t va, size, off;
+		uint32_t flags;
+		uint64_t unmapSeq;        // deferred UNMAP
+	};
+	static constexpr int kMaxMaps = 1024;
+
+	RDNA3Graphics *owner_ = nullptr;
+	IOLock *lock_ = nullptr;
+	IOLock *sleepLock_ = nullptr;   // WAITSEQ timed sleeps (never signalled)
+	bool privileged_ = false, hello_ = false, leaked_ = false, closed_ = false;
+	uint32_t vmCtx_ = 0;            // kext VM context (taken on the first map / submit)
+	uint64_t lastSeq_ = 0, emitted_ = 0;
+	uint32_t lastVmid_ = 0;
+	Bo *bos_ = nullptr;             // PHXN_MAX_BOS, index = handle
+	Map *maps_ = nullptr;           // kMaxMaps
+	bool ctx_[65] = {};
+	uint32_t deferred_ = 0;
+	uint64_t reapedAt_ = ~0ull;
+	uint32_t pendFenceHandle_ = 0, pendFenceOffset_ = 0;
+	uint64_t pendFenceSeq_ = 0;
+	uint64_t gttUsed_ = 0, vramUsed_ = 0;
+
+	bool ensureCtx();
+	Bo *findBo(uint32_t h);
+	void boRelease(Bo &b);
+	void finishFree(uint32_t h);
+	void freeAll();
+	void reap();
+	bool waitRetired(uint64_t s);
+	bool settleOverlaps(uint64_t va, uint64_t size);
+	bool ibCovered(uint64_t vaCanon, uint64_t bytes);
+	void flushGtt();
+	IOReturn mapBo(Bo &b, uint64_t va, uint64_t off, uint64_t size, uint32_t flags);
+
+	IOReturn doHello(IOExternalMethodArguments *a);
+	IOReturn doQueryInfo(IOExternalMethodArguments *a);
+	IOReturn doReadRegs(IOExternalMethodArguments *a);
+	IOReturn doBoCreate(IOExternalMethodArguments *a);
+	IOReturn doBoFree(IOExternalMethodArguments *a);
+	IOReturn doGemVa(IOExternalMethodArguments *a);
+	IOReturn doCtx(IOExternalMethodArguments *a);
+	IOReturn doSubmit(IOExternalMethodArguments *a);
+	IOReturn doWaitSeq(IOExternalMethodArguments *a);
+};

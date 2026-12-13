@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Vermilion contributors (VMID LRU, fence history: adapted from phx_vm.cpp / phx_queue.cpp, MIT;
+// THIRD_PARTY_NOTICES.md)
+// RDNA3Graphics — Phase 2.6 GPUVM helpers. See gpuvm.hpp.
+#include "gpuvm.hpp"
+
+namespace rdna3 {
+namespace gpuvm {
+
+namespace {
+constexpr uint32_t lo32(uint64_t v) { return (uint32_t)v; }
+constexpr uint32_t hi32(uint64_t v) { return (uint32_t)(v >> 32); }
+}  // namespace
+
+uint32_t buildAcquireMem(uint32_t *out)
+{
+	out[0] = pkt3(kOpAcquireMem, 6);
+	out[1] = 0;             // CP_COHER_CNTL
+	out[2] = 0xFFFFFFFFu;   // CP_COHER_SIZE
+	out[3] = 0x00FFFFFFu;   // CP_COHER_SIZE_HI
+	out[4] = 0;             // CP_COHER_BASE
+	out[5] = 0;             // CP_COHER_BASE_HI
+	out[6] = 0x0000000Au;   // POLL_INTERVAL
+	out[7] = kGcrMemSync;   // GCR_CNTL
+	return kAcquireMemDw;
+}
+
+uint32_t buildIndirectBuffer(uint32_t *out, uint64_t va, uint32_t dwords, uint32_t vmid, bool compute)
+{
+	const uint64_t cva = canonical(va & kVaMask);
+	out[0] = pkt3(kOpIndirectBuffer, 2);
+	out[1] = lo32(cva) & ~3u;
+	out[2] = hi32(cva);
+	out[3] = (dwords & kIbMaxDw) | (compute ? kIbValid : 0u) | ((vmid & 0xFu) << 24);
+	return kIbDw;
+}
+
+uint32_t buildReleaseMemFence(uint32_t *out, uint64_t mc, uint64_t seq)
+{
+	out[0] = pkt3(kOpReleaseMem, 6);
+	out[1] = kRelMemDw1;
+	out[2] = kRelMemDataSel64;
+	out[3] = lo32(mc);
+	out[4] = hi32(mc);
+	out[5] = lo32(seq);
+	out[6] = hi32(seq);
+	out[7] = 0;
+	return kReleaseMemDw;
+}
+
+uint32_t buildSubmission(uint32_t *out, uint32_t maxDw, const Ib *ibs, uint32_t n, uint32_t vmid, bool compute,
+                         uint64_t fenceMc, uint64_t seq)
+{
+	if (!out || !ibs || !n || n > 64 || submissionDw(n) > maxDw || vmid == 0 || vmid > 15 || (fenceMc & 7))
+		return 0;
+	for (uint32_t i = 0; i < n; i++)
+		if (!ibs[i].dwords || ibs[i].dwords > kIbMaxDw || (ibs[i].va & 3))
+			return 0;
+	uint32_t k = buildAcquireMem(out);
+	for (uint32_t i = 0; i < n; i++)
+		k += buildIndirectBuffer(out + k, ibs[i].va, ibs[i].dwords, vmid, compute);
+	k += buildReleaseMemFence(out + k, fenceMc, seq);
+	return k;
+}
+
+void trackInit(Track &t, uint64_t wptr)
+{
+	for (uint32_t i = 0; i < kHist; i++) t.fseq[i] = t.fend[i] = 0;
+	t.head = t.tail = 0;
+	t.doneEnd = wptr;
+}
+
+void trackRetire(Track &t, uint64_t fence)
+{
+	while (t.head != t.tail && t.fseq[t.head % kHist] <= fence) {
+		t.doneEnd = t.fend[t.head % kHist];
+		t.head++;
+	}
+}
+
+bool trackHasSpace(const Track &t, uint64_t wptr, uint32_t n, uint32_t align, uint32_t ringDw)
+{
+	if (!align || (align & (align - 1)) || !ringDw || align > ringDw || wptr < t.doneEnd)
+		return false;
+	if (t.tail - t.head >= kHist - 1)
+		return false;
+	const uint64_t end = wptr + n + padTo(wptr, n, align);
+	return end - t.doneEnd <= (uint64_t)ringDw - align;
+}
+
+void trackPush(Track &t, uint64_t seq, uint64_t endWptr)
+{
+	t.fseq[t.tail % kHist] = seq;
+	t.fend[t.tail % kHist] = endWptr;
+	t.tail++;
+}
+
+uint64_t trackRetiredUpTo(const Track &t, uint64_t fence, uint64_t global)
+{
+	for (uint32_t i = t.head; i != t.tail; i++)
+		if (t.fseq[i % kHist] > fence)
+			return t.fseq[i % kHist] - 1 < global ? t.fseq[i % kHist] - 1 : global;
+	return global;
+}
+
+int pickVmid(const HwVmid *hw, uint32_t count, uint64_t retired)
+{
+	int pick = -1;
+	uint64_t oldest = ~0ull;
+	for (uint32_t i = 0; i < count; i++) {
+		if (!hw[i].ctx)
+			return (int)i;
+		if (hw[i].lastSeq <= retired && hw[i].lastUse < oldest) {
+			oldest = hw[i].lastUse;
+			pick = (int)i;
+		}
+	}
+	return pick;
+}
+
+void granInit(Granules &g)
+{
+	for (auto &w : g.bits) w = 0;
+	g.used = g.highWater = 0;
+}
+
+namespace {
+bool granTest(const Granules &g, uint32_t i) { return (g.bits[i / 64] >> (i % 64)) & 1; }
+}  // namespace
+
+int32_t granAlloc(Granules &g, uint32_t n)
+{
+	if (!n || n > kBoGranules || g.used + n > kBoGranules)
+		return -1;
+	uint32_t run = 0;
+	for (uint32_t i = 0; i < kBoGranules; i++) {
+		if (granTest(g, i)) {
+			run = 0;
+			continue;
+		}
+		if (++run == n) {
+			const uint32_t first = i + 1 - n;
+			for (uint32_t k = first; k <= i; k++) g.bits[k / 64] |= 1ull << (k % 64);
+			g.used += n;
+			if (g.used > g.highWater) g.highWater = g.used;
+			return (int32_t)first;
+		}
+	}
+	return -1;
+}
+
+bool granFree(Granules &g, uint32_t first, uint32_t n)
+{
+	if (!n || first >= kBoGranules || n > kBoGranules - first)
+		return false;
+	for (uint32_t k = first; k < first + n; k++)
+		if (!granTest(g, k))
+			return false;
+	for (uint32_t k = first; k < first + n; k++) g.bits[k / 64] &= ~(1ull << (k % 64));
+	g.used -= n;
+	return true;
+}
+
+}  // namespace gpuvm
+}  // namespace rdna3

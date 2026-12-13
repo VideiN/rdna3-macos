@@ -444,6 +444,56 @@ constexpr RegDef kHubpSurfaceDefs[] = {
 };
 constexpr unsigned kHubpSurfaceCount = sizeof(kHubpSurfaceDefs) / sizeof(kHubpSurfaceDefs[0]);
 
+// ---- Phase 2.6 (task 018): GFXHUB user VM (gc_11_0_0_offset.h; GC base[0] 0x1260, base[1] 0xA000) ---------------
+// Per-VMID GCVM_CONTEXTn_* and GCVM_INVALIDATE_ENGn_ADDR_RANGE_* come from gpuvm::vmidLocals() / engRangeLocal() and are
+// resolved with the same golden check (local + golden GC base[0]). Order == the kext's vm register block.
+constexpr RegDef kVmRegDefs[] = {
+	// written (runtime, allowlisted)
+	{"GCVM_INVALIDATE_ENG17_REQ", 11, 0, 0x16bc, 0x0291C},
+	{"SH_MEM_BASES", 11, 1, 0x09e3, 0x0A9E3},
+	// read only
+	{"GCVM_INVALIDATE_ENG17_ACK", 11, 0, 0x16ce, 0x0292E},
+	{"GCVM_L2_STATUS", 11, 0, 0x15bf, 0x0281F},
+	{"GCVM_L2_PROTECTION_FAULT_ADDR_LO32", 11, 0, 0x15c9, 0x02829},
+	{"GCVM_L2_PROTECTION_FAULT_ADDR_HI32", 11, 0, 0x15ca, 0x0282A},
+	{"GCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32", 11, 0, 0x15cb, 0x0282B},
+	{"GCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32", 11, 0, 0x15cc, 0x0282C},
+	{"CP_DEBUG", 11, 0, 0x1e1f, 0x0307F},
+	{"GB_ADDR_CONFIG", 11, 0, 0x13de, 0x0263E},
+	{"CP_ME1_PIPE0_INT_CNTL", 11, 0, 0x1e25, 0x03085},
+};
+constexpr unsigned kVmRegCount = sizeof(kVmRegDefs) / sizeof(kVmRegDefs[0]);
+constexpr unsigned kVmWritableCount = 2;
+
+// Phase 2.6 stall diagnostics (read only, never written; gc_11_0_0_offset.h). The last three are header-dump FIFOs
+// read kDiagHeaderReads times each.
+constexpr RegDef kDiagRegDefs[] = {
+	{"CP_STAT", 11, 0, 0x0f40, 0x021A0},
+	{"CP_BUSY_STAT", 11, 0, 0x0f3f, 0x0219F},
+	{"CP_STALLED_STAT1", 11, 0, 0x0f3d, 0x0219D},
+	{"CP_STALLED_STAT2", 11, 0, 0x0f3e, 0x0219E},
+	{"CP_STALLED_STAT3", 11, 0, 0x0f3c, 0x0219C},
+	{"CP_CPC_STATUS", 11, 0, 0x0e24, 0x02084},
+	{"CP_CPC_BUSY_STAT", 11, 0, 0x0e25, 0x02085},
+	{"CP_CPC_BUSY_STAT2", 11, 0, 0x0e2a, 0x0208A},
+	{"CP_CPC_STALLED_STAT1", 11, 0, 0x0e26, 0x02086},
+	{"CP_CPF_STATUS", 11, 0, 0x0e27, 0x02087},
+	{"CP_CPF_BUSY_STAT", 11, 0, 0x0e28, 0x02088},
+	{"CP_CPF_STALLED_STAT1", 11, 0, 0x0e29, 0x02089},
+	{"GRBM_STATUS2", 11, 0, 0x0da2, 0x02002},
+	{"CP_IB1_BASE_LO", 11, 1, 0x20cc, 0x0C0CC},
+	{"CP_IB1_BASE_HI", 11, 1, 0x20cd, 0x0C0CD},
+	{"CP_IB1_BUFSZ", 11, 1, 0x20ce, 0x0C0CE},
+	{"CP_MEC_RS64_INSTR_PNTR", 11, 1, 0x2908, 0x0C908},
+	{"CP_ME_INSTR_PNTR", 11, 0, 0x0f46, 0x021A6},
+	{"CP_GFX_HQD_RPTR", 11, 0, 0x1e88, 0x030E8},
+	{"CP_MEC_ME1_HEADER_DUMP", 11, 0, 0x0e2e, 0x0208E},
+	{"CP_ME_HEADER_DUMP", 11, 0, 0x0f41, 0x021A1},
+	{"CP_PFP_HEADER_DUMP", 11, 0, 0x0f42, 0x021A2},
+};
+constexpr unsigned kDiagRegCount = sizeof(kDiagRegDefs) / sizeof(kDiagRegDefs[0]);
+constexpr unsigned kDiagHeaderDumps = 3, kDiagHeaderReads = 8;
+
 // golden-dump/amdgpu_firmware_info.txt
 constexpr uint32_t kGoldenSdma = 0x1b, kGoldenPfp = 0xa50, kGoldenMe = 0x9a6, kGoldenMec = 0xa78, kGoldenMes = 0x86,
                    kGoldenMesKiq = 0x104, kGoldenImu = 0x0b1f4b00, kGoldenRlc = 0x80, kGoldenRlcp = 0x19,
