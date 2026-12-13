@@ -362,6 +362,88 @@ static_assert(kSdmaSrcVramOffset + kSdmaBufSize <= kSdmaDstVramOffset, "SDMA src
 static_assert(kSdmaDstVramOffset + kSdmaBufSize <= kSdmaRegionEnd, "SDMA dst / region end");
 static_assert(kSdmaRegionVramOffset >= kVramWriteLo && kSdmaRegionEnd <= kVramWriteHi, "SDMA region / CPU window");
 
+// ---- Phase 2.5: RS64 CP + doorbells + MES 11 (gc_11_0_0_offset.h; GC base[0] 0x1260, base[1] 0xA000) ----------
+// order == gfx11cp::Regs; the first 41 entries are written (gfx11cp::kWritableCount), the rest are read only.
+constexpr RegDef kCpRegDefs[] = {
+	{"GRBM_GFX_CNTL", 11, 1, 0x0900, 0x0A900},
+	{"CP_ME_CNTL", 11, 1, 0x0803, 0x0A803},
+	{"CP_MEC_RS64_CNTL", 11, 1, 0x2904, 0x0C904},
+	{"CP_MES_CNTL", 11, 1, 0x2807, 0x0C807},
+	{"CP_PFP_PRGRM_CNTR_START", 11, 0, 0x1e44, 0x030A4},
+	{"CP_PFP_PRGRM_CNTR_START_HI", 11, 0, 0x1e59, 0x030B9},
+	{"CP_ME_PRGRM_CNTR_START", 11, 0, 0x1e45, 0x030A5},
+	{"CP_ME_PRGRM_CNTR_START_HI", 11, 0, 0x1e79, 0x030D9},
+	{"CP_MEC_RS64_PRGRM_CNTR_START", 11, 1, 0x2900, 0x0C900},
+	{"CP_MEC_RS64_PRGRM_CNTR_START_HI", 11, 1, 0x2938, 0x0C938},
+	{"CP_MES_PRGRM_CNTR_START", 11, 1, 0x2800, 0x0C800},
+	{"CP_MES_PRGRM_CNTR_START_HI", 11, 1, 0x289d, 0x0C89D},
+	{"CP_INT_CNTL_RING0", 11, 0, 0x1e0a, 0x0306A},
+	{"CP_RB_DOORBELL_RANGE_LOWER", 11, 0, 0x1dfa, 0x0305A},
+	{"CP_RB_DOORBELL_RANGE_UPPER", 11, 0, 0x1dfb, 0x0305B},
+	{"CP_MEC_DOORBELL_RANGE_LOWER", 11, 0, 0x1dfc, 0x0305C},
+	{"CP_MEC_DOORBELL_RANGE_UPPER", 11, 0, 0x1dfd, 0x0305D},
+	{"SH_MEM_CONFIG", 11, 1, 0x09e4, 0x0A9E4},
+	{"RLC_CSIB_ADDR_LO", 11, 1, 0x0987, 0x0A987},
+	{"RLC_CSIB_ADDR_HI", 11, 1, 0x0988, 0x0A988},
+	{"RLC_CSIB_LENGTH", 11, 1, 0x0989, 0x0A989},
+	{"RLC_SRM_CNTL", 11, 1, 0x4c80, 0x0EC80},
+	{"RLC_CP_SCHEDULERS", 11, 1, 0x098a, 0x0A98A},
+	{"SCRATCH_REG0", 11, 1, 0x2040, 0x0C040},
+	{"SCRATCH_REG1", 11, 1, 0x2041, 0x0C041},
+	{"CP_MAX_CONTEXT", 11, 0, 0x1e4e, 0x030AE},
+	{"CP_DEVICE_ID", 11, 0, 0x1deb, 0x0304B},
+	{"CP_HQD_VMID", 11, 0, 0x1fac, 0x0320C},
+	{"CP_HQD_PQ_DOORBELL_CONTROL", 11, 0, 0x1fb8, 0x03218},
+	{"CP_MQD_BASE_ADDR", 11, 0, 0x1fa9, 0x03209},
+	{"CP_MQD_BASE_ADDR_HI", 11, 0, 0x1faa, 0x0320A},
+	{"CP_MQD_CONTROL", 11, 0, 0x1fcb, 0x0322B},
+	{"CP_HQD_PQ_BASE", 11, 0, 0x1fb1, 0x03211},
+	{"CP_HQD_PQ_BASE_HI", 11, 0, 0x1fb2, 0x03212},
+	{"CP_HQD_PQ_RPTR_REPORT_ADDR", 11, 0, 0x1fb4, 0x03214},
+	{"CP_HQD_PQ_RPTR_REPORT_ADDR_HI", 11, 0, 0x1fb5, 0x03215},
+	{"CP_HQD_PQ_CONTROL", 11, 0, 0x1fba, 0x0321A},
+	{"CP_HQD_PQ_WPTR_POLL_ADDR", 11, 0, 0x1fb6, 0x03216},
+	{"CP_HQD_PQ_WPTR_POLL_ADDR_HI", 11, 0, 0x1fb7, 0x03217},
+	{"CP_HQD_PERSISTENT_STATE", 11, 0, 0x1fad, 0x0320D},
+	{"CP_HQD_ACTIVE", 11, 0, 0x1fab, 0x0320B},
+	// read only
+	{"CP_STAT", 11, 0, 0x0f40, 0x021A0},
+	{"RLC_STAT", 11, 1, 0x4c04, 0x0EC04},
+	{"CP_HQD_PQ_RPTR", 11, 0, 0x1fb3, 0x03213},
+	{"CP_HQD_PQ_WPTR_LO", 11, 0, 0x1fdf, 0x0323F},
+	{"CP_HQD_PQ_WPTR_HI", 11, 0, 0x1fe0, 0x03240},
+	{"CP_GFX_HQD_ACTIVE", 11, 0, 0x1e80, 0x030E0},
+	{"CP_GFX_HQD_RPTR", 11, 0, 0x1e88, 0x030E8},
+	{"CP_GFX_HQD_WPTR", 11, 0, 0x1e91, 0x030F1},
+	{"CP_MES_GP3_LO", 11, 1, 0x2849, 0x0C849},
+	{"CP_MES_INSTR_PNTR", 11, 1, 0x2813, 0x0C813},
+	{"CP_MEC_RS64_INSTR_PNTR", 11, 1, 0x2908, 0x0C908},
+	{"CP_ME_INSTR_PNTR", 11, 0, 0x0f46, 0x021A6},
+	{"GRBM_STATUS", 11, 0, 0x0da4, 0x02004},
+	{"CP_CPC_STATUS", 11, 0, 0x0e24, 0x02084},
+	{"CP_CPF_STATUS", 11, 0, 0x0e27, 0x02087},
+	{"GCVM_L2_PROTECTION_FAULT_STATUS", 11, 0, 0x15c8, 0x02828},
+};
+constexpr unsigned kCpRegCount = sizeof(kCpRegDefs) / sizeof(kCpRegDefs[0]);
+constexpr unsigned kCpWritableCount = 41;
+// PA_SC_TILE_STEERING_OVERRIDE (SET_CONTEXT_REG target in the CSB, never MMIO-written)
+constexpr RegDef kCpTileSteering = {"PA_SC_TILE_STEERING_OVERRIDE", 11, 1, 0x00d7, 0x0A0D7};
+// nbio_4_3_0_offset.h regRCC_DEV0_EPF0_RCC_DOORBELL_APER_EN 0x00c0 BASE_IDX 2 (NBIF base[2] 0xD20)
+constexpr RegDef kNbioDoorbellAperEn = {"RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN", 108, 2, 0x00c0, 0x0DE0};
+// HUBPREQ0..3_DCSURF_PRIMARY_SURFACE_ADDRESS(_HIGH) (dcn_3_2_0_offset.h, BASE_IDX 2, DMU base[2] 0x34C0; HUBP
+// instances 0x00dc dwords apart): read-only arena guard (Director answer 017 Q4)
+constexpr RegDef kHubpSurfaceDefs[] = {
+	{"HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS", 271, 2, 0x060a, 0x03ACA},
+	{"HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH", 271, 2, 0x060b, 0x03ACB},
+	{"HUBPREQ1_DCSURF_PRIMARY_SURFACE_ADDRESS", 271, 2, 0x06e6, 0x03BA6},
+	{"HUBPREQ1_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH", 271, 2, 0x06e7, 0x03BA7},
+	{"HUBPREQ2_DCSURF_PRIMARY_SURFACE_ADDRESS", 271, 2, 0x07c2, 0x03C82},
+	{"HUBPREQ2_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH", 271, 2, 0x07c3, 0x03C83},
+	{"HUBPREQ3_DCSURF_PRIMARY_SURFACE_ADDRESS", 271, 2, 0x089e, 0x03D5E},
+	{"HUBPREQ3_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH", 271, 2, 0x089f, 0x03D5F},
+};
+constexpr unsigned kHubpSurfaceCount = sizeof(kHubpSurfaceDefs) / sizeof(kHubpSurfaceDefs[0]);
+
 // golden-dump/amdgpu_firmware_info.txt
 constexpr uint32_t kGoldenSdma = 0x1b, kGoldenPfp = 0xa50, kGoldenMe = 0x9a6, kGoldenMec = 0xa78, kGoldenMes = 0x86,
                    kGoldenMesKiq = 0x104, kGoldenImu = 0x0b1f4b00, kGoldenRlc = 0x80, kGoldenRlcp = 0x19,

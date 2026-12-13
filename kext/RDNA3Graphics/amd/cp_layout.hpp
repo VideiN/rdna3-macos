@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT
+// RDNA3Graphics — Phase 2.5 VRAM arena (Director answer 017 Q4): CPU write windows and the fixed layout of the KIQ,
+// MES scheduler, compute (KCQ0) and gfx (KGQ0) queues, the RLC clear-state buffer and the test buffers.
+// Freestanding C++17, constexpr only (host-testable).
+//
+// CPU write policy (BAR0 + HDP flush), checked in this order:
+//   1. [0, 2 MiB)            permanently refused (GOP / firmware-owned low VRAM)
+//   2. [16 MiB, 64 MiB)      permanently refused (PSP TMR, kTmrVramOffset + kTmrMax)
+//   3. allowed only if fully inside [2 MiB, 16 MiB) (window 1, Phase 2.0-2.4) or [64 MiB, 80 MiB) (window 2, arena)
+//   4. and fully inside the mapped BAR0
+// Every GPU (MC) address handed to CP / MES / KIQ firmware lies inside the arena (inArena()), so GPU-side writes
+// (rptr report, fences, test buffers) stay there too. MC address = fb_start (read at runtime) + VRAM offset.
+#pragma once
+
+#include <stdint.h>
+
+namespace rdna3 {
+namespace cplayout {
+
+constexpr uint64_t kMiB = 0x100000ull;
+constexpr uint64_t kForbidLowLo = 0, kForbidLowHi = 2 * kMiB;
+constexpr uint64_t kForbidTmrLo = 16 * kMiB, kForbidTmrHi = 64 * kMiB;
+constexpr uint64_t kWin1Lo = 2 * kMiB, kWin1Hi = 16 * kMiB;
+constexpr uint64_t kArenaLo = 0x04000000ull, kArenaHi = 0x05000000ull;   // [64 MiB, 80 MiB)
+
+enum WinStatus : int {
+	kWinOk = 0,
+	kWinEmpty = 60,     // len == 0
+	kWinAlign,          // off not dword aligned
+	kWinOverflow,       // off + len wraps
+	kWinForbiddenLow,   // overlaps [0, 2 MiB)
+	kWinForbiddenTmr,   // overlaps [16 MiB, 64 MiB)
+	kWinOutside,        // not fully inside window 1 or window 2
+	kWinBar,            // beyond the mapped BAR0
+};
+
+constexpr bool overlaps(uint64_t a, uint64_t aEnd, uint64_t b, uint64_t bEnd) { return a < bEnd && b < aEnd; }
+constexpr bool within(uint64_t a, uint64_t aEnd, uint64_t lo, uint64_t hi) { return a >= lo && aEnd <= hi; }
+
+constexpr int checkCpuWrite(uint64_t off, uint64_t len, uint64_t bar0Size)
+{
+	if (len == 0) return kWinEmpty;
+	if (off & 3) return kWinAlign;
+	if (off + len < off) return kWinOverflow;
+	const uint64_t end = off + len;
+	if (overlaps(off, end, kForbidLowLo, kForbidLowHi)) return kWinForbiddenLow;
+	if (overlaps(off, end, kForbidTmrLo, kForbidTmrHi)) return kWinForbiddenTmr;
+	if (!within(off, end, kWin1Lo, kWin1Hi) && !within(off, end, kArenaLo, kArenaHi)) return kWinOutside;
+	if (end > bar0Size) return kWinBar;
+	return kWinOk;
+}
+
+constexpr bool inArena(uint64_t off, uint64_t len) { return len && off + len >= off && within(off, off + len, kArenaLo, kArenaHi); }
+// MC variant: mc = fbStart + off
+constexpr bool mcInArena(uint64_t fbStart, uint64_t mc, uint64_t len)
+{
+	return mc >= fbStart && inArena(mc - fbStart, len);
+}
+
+const char *winStatusName(int s);
+
+// ---- queue blocks ----------------------------------------------------------------------------------------------
+// Ring 8 KiB = upstream amdgpu_ring_init(max_dw 1024) * sched_hw_submission 2 (roundup_pow_of_two).
+constexpr uint32_t kRingSize = 0x2000;
+constexpr uint32_t kMqdSize = 0x800;            // sizeof(struct v11_compute_mqd) == sizeof(struct v11_gfx_mqd) == 2 KiB
+constexpr uint32_t kEopSize = 0x800;            // MES_EOP_SIZE == GFX11_MEC_HPD_SIZE == 2048
+// write-back page layout (byte offsets inside the 4 KiB wb page)
+constexpr uint32_t kWbRptr = 0x00;              // rptr report (u32 dwords; written by CP)
+constexpr uint32_t kWbWptr = 0x10;              // wptr poll shadow (u64 dwords; 8-aligned)
+constexpr uint32_t kWbFence = 0x20;             // ring fence (u64; RELEASE_MEM / MES QUERY_STATUS fence)
+constexpr uint32_t kWbApiStatus = 0x40;         // MES API completion status (u64)
+constexpr uint32_t kWbSchCtx = 0x80;            // MES g_sch_ctx_gpu_mc_ptr (u64)
+constexpr uint32_t kWbQueryFence = 0x88;        // MES query_status_fence_gpu_mc_ptr (u64)
+
+struct Block {
+	uint64_t ring, wb, mqd, eop;   // VRAM offsets; eop == 0 -> none
+};
+constexpr Block kKiq = {0x04000000ull, 0x04002000ull, 0x04003000ull, 0x04004000ull};
+constexpr Block kMes = {0x04010000ull, 0x04012000ull, 0x04013000ull, 0x04014000ull};
+constexpr Block kKcq = {0x04020000ull, 0x04022000ull, 0x04023000ull, 0x04024000ull};
+constexpr Block kKgq = {0x04030000ull, 0x04032000ull, 0x04033000ull, 0};
+constexpr uint64_t kCsbOff = 0x04040000ull;
+constexpr uint64_t kHwRes1Off = 0x04041000ull;  // SET_HW_RESOURCES_1 cleaner_shader_fence page (1 page)
+constexpr uint64_t kTestOff = 0x04050000ull;    // test buffers, 0x100 apart
+constexpr uint64_t kTestKiq = kTestOff + 0x000, kTestKcq = kTestOff + 0x100, kTestKgq = kTestOff + 0x200;
+constexpr uint64_t kUsedHi = 0x04060000ull;     // end of everything above (zeroed before use)
+constexpr uint32_t kPage = 0x1000;
+
+constexpr uint32_t kCsbDwords = 960;            // gfx_v11_0_get_csb_size() for gfx11_cs_data (host test recomputes)
+constexpr uint32_t kCsbBytes = kCsbDwords * 4;
+
+// ---- static checks (Director answer 017 Q4) ----
+static_assert(kArenaLo >= kForbidTmrHi, "arena must start at or above the end of the TMR window");
+static_assert(kArenaLo == 0x01000000ull + 0x03000000ull, "arena starts at kTmrVramOffset + kTmrMax");
+static_assert(kArenaHi <= 0x40000000ull, "arena inside the 1 GiB BAR0");
+static_assert(kCsbBytes <= kPage, "CSB must not reach the SET_HW_RESOURCES_1 page");
+static_assert(kCsbOff + kPage <= kHwRes1Off, "CSB / HW_RES_1 overlap");
+static_assert(kUsedHi <= kArenaHi, "layout inside the arena");
+
+constexpr bool blockOk(const Block &b)
+{
+	return inArena(b.ring, kRingSize) && (b.ring & 0xff) == 0 && b.ring + kRingSize <= b.wb &&
+	       inArena(b.wb, kPage) && (b.wb & (kPage - 1)) == 0 && b.wb + kPage <= b.mqd &&
+	       inArena(b.mqd, kPage) && (b.mqd & (kPage - 1)) == 0 &&
+	       (b.eop == 0 || (b.mqd + kPage <= b.eop && inArena(b.eop, kPage) && (b.eop & 0xff) == 0));
+}
+constexpr uint64_t blockEnd(const Block &b) { return (b.eop ? b.eop : b.mqd) + kPage; }
+static_assert(blockOk(kKiq) && blockOk(kMes) && blockOk(kKcq) && blockOk(kKgq), "queue block layout");
+static_assert(blockEnd(kKiq) <= kMes.ring && blockEnd(kMes) <= kKcq.ring && blockEnd(kKcq) <= kKgq.ring &&
+              blockEnd(kKgq) <= kCsbOff, "queue blocks overlap");
+static_assert(kHwRes1Off + kPage <= kTestOff && kTestKgq + 0x100 <= kUsedHi, "test buffers");
+static_assert(kWbWptr % 8 == 0 && kWbFence % 8 == 0 && kWbApiStatus % 8 == 0 && kWbSchCtx % 8 == 0 &&
+              kWbQueryFence % 8 == 0, "wb slots 8-aligned");
+static_assert(checkCpuWrite(kArenaLo, kArenaHi - kArenaLo, 0x40000000ull) == kWinOk, "arena writable");
+static_assert(checkCpuWrite(kForbidTmrHi - 4, 8, 0x40000000ull) == kWinForbiddenTmr, "TMR edge refused");
+
+}  // namespace cplayout
+}  // namespace rdna3

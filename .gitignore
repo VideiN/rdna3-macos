@@ -21,3 +21,6 @@ bridge/artifacts/
 
 # OS / editor noise
 .DS_Store
+
+# reference only, never committed (task 017)
+third_party/ref-vermilion/

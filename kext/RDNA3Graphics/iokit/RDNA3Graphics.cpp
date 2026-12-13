@@ -15,10 +15,12 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 
+#include "amd/cp_layout.hpp"
 #include "amd/discovery.hpp"
 #include "amd/gfx_ucode.hpp"
 #include "amd/ih6.hpp"
 #include "amd/navi31_regs.hpp"
+#include "amd/nbio43_db.hpp"
 #include "amd/psp13.hpp"
 #include "amd/psp_ucode.hpp"
 #include "amd/smu13.hpp"
@@ -133,6 +135,7 @@ bool RDNA3Graphics::start(IOService *provider)
 		runIh6();       // MSI event source + IH 6.0 ring 0 (VRAM, MC_SPACE 4) if the MMHUB aperture covers it
 		runPspAutoload();  // non-PSP FW -> AUTOLOAD_RLC -> wait for RLC bootload -> RDNA3PostProbe
 		runSdma6();        // GFXHUB VMID0 aperture check -> SDMA0 queue 0 -> NOP+FENCE, COPY+FENCE+TRAP self-test
+		runCp11();         // RS64 CP + doorbells + MES 11 + KIQ / KCQ / KGQ ring tests
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
@@ -145,6 +148,7 @@ bool RDNA3Graphics::start(IOService *provider)
 void RDNA3Graphics::stop(IOService *provider)
 {
 	LOG("stop");
+	cpTeardown("stop");   // legacy queues unmapped through MES, CP / MES halted, KIQ cleared, doorbell aperture off
 	if (sdmaQ_.running && mmio_) {
 		// sdma_v6_0_hw_fini(): trap / ctxempty off, RB_ENABLE 0, IB_ENABLE 0, F32 HALT 1 (before the IH goes away)
 		const uint32_t w = rdna3::sdma6::stop(sdmaQ_);
@@ -716,14 +720,15 @@ bool RDNA3Graphics::stageFw(const uint8_t *data, uint32_t len)
 }
 
 // Phase 2.1 VRAM writes (KM ring / cmd_resp / fence / SMC payload): BAR0 (WC) dword copy, write barrier, HDP flush,
-// then read the head and tail (up to 256 B each) back through MM_INDEX/MM_DATA. Refused outside
-// [kVramWriteLo, kVramWriteHi) -- in particular the TMR is never touched by the CPU.
+// then read the head and tail (up to 256 B each) back through MM_INDEX/MM_DATA. Refused unless
+// cplayout::checkCpuWrite() accepts the range: [2 MiB, 16 MiB) or the CP arena [64 MiB, 80 MiB); [0, 2 MiB) and the
+// TMR span [16 MiB, 64 MiB) are refused first, independently (answer 017 Q5).
 bool RDNA3Graphics::vramWrite(uint64_t off, const void *src, uint32_t len)
 {
-	if (!src || !len || (off & 3) || off < regs::kVramWriteLo || off + len > regs::kVramWriteHi || !bar0_.map ||
-	    off + len > bar0_.size || !hdpFlushDw_) {
+	const int wst = cplayout::checkCpuWrite(off, len, bar0_.map ? bar0_.size : 0);
+	if (!src || wst != cplayout::kWinOk || !bar0_.map || !hdpFlushDw_) {
 		vramWriteRefused_++;
-		LOG("VRAM WRITE REFUSED: off 0x%llx len 0x%x", off, len);
+		LOG("VRAM WRITE REFUSED: off 0x%llx len 0x%x (%s)", off, len, cplayout::winStatusName(wst));
 		return false;
 	}
 	const uint8_t *data = static_cast<const uint8_t *>(src);
@@ -1333,6 +1338,11 @@ void RDNA3Graphics::decodeIvs()
 			if (sdmaTrapCount_ == 0)
 				memcpy(sdmaTrapIv_, dw, sizeof(dw));
 			OSIncrementAtomic(&sdmaTrapCount_);
+		}
+		if (src == rdna3::gfx11cp::kIvSrcCpEop) {
+			if (cpEopCount_ == 0)
+				memcpy(cpEopIv_, dw, sizeof(dw));
+			OSIncrementAtomic(&cpEopCount_);
 		}
 		unsigned i = 0;
 		while (i < ivClassN_ && !(ivClass_[i].client == client && ivClass_[i].src == src)) i++;
@@ -2445,9 +2455,831 @@ void RDNA3Graphics::lateProbe(IOTimerEventSource *)
 	dictBool(d, "rlc_bootload_complete", cp != 0xFFFFFFFFu && (bl & regs::kBootloadComplete));
 	dictBool(d, "cp_stat_idle", cp == 0);
 	dictBool(d, "smu_setup_ok", smuSetupOk_);
+	if (cpRegsOk_) {
+		// Phase 2.5: CP / MES still alive 10 s after bring-up (read only)
+		OSDictionary *c = OSDictionary::withCapacity(12);
+		if (c) {
+			const rdna3::gfx11cp::Regs &r = cp_.r;
+			const uint32_t me = rreg32(r.cpMeCntl), mec = rreg32(r.cpMecRs64Cntl), mes = rreg32(r.cpMesCntl);
+			dictHex(c, "CP_STAT", rreg32(r.cpStat));
+			dictHex(c, "CP_ME_CNTL", me);
+			dictHex(c, "CP_MEC_RS64_CNTL", mec);
+			dictHex(c, "CP_MES_CNTL", mes);
+			dictHex(c, "GRBM_STATUS", rreg32(r.grbmStatus));
+			dictHex(c, "CP_CPC_STATUS", rreg32(r.cpcStatus));
+			dictHex(c, "CP_CPF_STATUS", rreg32(r.cpfStatus));
+			dictHex(c, "RLC_STAT", rreg32(r.rlcStat));
+			dictHex(c, "SCRATCH_REG0", rreg32(r.scratch0));
+			dictHex(c, "SCRATCH_REG1", rreg32(r.scratch1));
+			dictHex(c, "GCVM_L2_PROTECTION_FAULT_STATUS", rreg32(r.vmFaultStatus));
+			dictBool(c, "unhalted_as_left", cpGfxOn_ == ((me & rdna3::gfx11cp::kMeCntlMeHalt) == 0) &&
+			                                    cpComputeOn_ == ((mec & rdna3::gfx11cp::kMecPipeActive) != 0));
+			d->setObject("cp", c);
+			c->release();
+			LOG("postprobe+%us: CP_STAT 0x%08x ME 0x%08x MEC 0x%08x MES 0x%08x fault 0x%08x", regs::kLateProbeMs / 1000,
+			    rreg32(r.cpStat), me, mec, mes, rreg32(r.vmFaultStatus));
+		}
+	}
 	setProperty("RDNA3PostProbeLate", d);
 	d->release();
 	if (ihEnabled_ && ihRegsOk_ && mmio_)
 		serviceRing();
 	publishIhStats("late +10 s");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 2.5 (answer 017): RS64 CP + doorbells + MES 11 + legacy KIQ / KCQ / KGQ
+// ---------------------------------------------------------------------------------------------------------------
+
+// amdgpu_device_indirect_wreg(): index <- addr, read back index, data <- value, read back data (under the lock).
+// Only the two S2A doorbell entries of nbio_v4_3_gc_doorbell_init() are accepted (answer 017 Q2).
+bool RDNA3Graphics::wreg32Smn(uint32_t smnByteAddr, uint32_t v)
+{
+	if (!nbio43db::smnWriteAllowed(smnByteAddr) || !rsmuIndexDw_ || !regInRange(rsmuIndexDw_) ||
+	    !regInRange(rsmuDataDw_)) {
+		smnRefused_++;
+		LOG("SMN WRITE REFUSED: 0x%08x <- 0x%08x", smnByteAddr, v);
+		return false;
+	}
+	IOLockLock(mmioIdxLock_);
+	wreg32(rsmuIndexDw_, smnByteAddr);
+	(void)rreg32(rsmuIndexDw_);
+	wreg32(rsmuDataDw_, v);
+	(void)rreg32(rsmuDataDw_);
+	IOLockUnlock(mmioIdxLock_);
+	smnWrites_++;
+	return true;
+}
+
+// WDOORBELL64(): WC barrier + HDP flush (ring / shadow already written through BAR0), 64-bit BAR2 store, sfence.
+bool RDNA3Graphics::doorbellWrite(uint32_t byteOff, uint64_t v)
+{
+	const int st = nbio43db::checkDoorbell(byteOff, bar2_.map ? bar2_.size : 0);
+	if (st != nbio43db::kDbOk || !bar2_.map || !cpDbAperOn_) {
+		dbRefused_++;
+		LOG("DOORBELL REFUSED: 0x%x <- 0x%llx (%s, aperture %d)", byteOff, v, nbio43db::dbStatusName(st), cpDbAperOn_);
+		return false;
+	}
+	wcFence();
+	hdpFlush();
+	volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(bar2_.map->getVirtualAddress() + byteOff);
+	*p = v;
+	__asm__ volatile("sfence" ::: "memory");
+	dbWrites_++;
+	return true;
+}
+
+bool RDNA3Graphics::ioDoorbell(void *ctx, uint32_t byteOff, uint64_t v)
+{
+	return static_cast<RDNA3Graphics *>(ctx)->doorbellWrite(byteOff, v);
+}
+
+bool RDNA3Graphics::ioCpVramWrite(void *ctx, uint64_t off, const void *src, uint32_t len)
+{
+	RDNA3Graphics *self = static_cast<RDNA3Graphics *>(ctx);
+	if (!cplayout::inArena(off, len)) {
+		self->cpVramRefused_++;
+		LOG("CP VRAM WRITE REFUSED (outside the arena): off 0x%llx len 0x%x", off, len);
+		return false;
+	}
+	return self->vramWrite(off, src, len);
+}
+
+bool RDNA3Graphics::ioCpVramZero(void *ctx, uint64_t off, uint32_t len)
+{
+	RDNA3Graphics *self = static_cast<RDNA3Graphics *>(ctx);
+	if (!cplayout::inArena(off, len)) {
+		self->cpVramRefused_++;
+		return false;
+	}
+	return self->vramZero(off, len);
+}
+
+rdna3::gfx11cp::Mem RDNA3Graphics::cpMem() { return gfx11cp::Mem{this, ioCpVramWrite, ioVramRead, ioCpVramZero, ioDoorbell}; }
+
+uint32_t RDNA3Graphics::cpRlcSample(OSDictionary *d, const char *checkpoint)
+{
+	const uint32_t v = cp_.r.rlcStat ? rreg32(cp_.r.rlcStat) : 0xFFFFFFFFu;
+	if (cpRlcSamples_ < 8) {
+		char k[48];
+		snprintf(k, sizeof(k), "rlc_stat_%s", checkpoint);
+		dictHex(d, k, v);
+		cpRlcSamples_++;
+	}
+	return v;
+}
+
+namespace {
+struct Poll {
+	int status;
+	uint32_t val, waitedUs;
+};
+constexpr uint32_t kRingTestUs = 100000;   // adev->usec_timeout
+constexpr uint32_t kEopWaitMs = 100;
+constexpr uint32_t kScratchPreset = 0xCAFEDEADu;
+constexpr uint32_t kKiqScratch = 0xDEADBEEFu, kMapScratch = 0xDEADBEE2u, kKcqScratch = 0xCAFE1100u,
+                   kKgqScratch = 0xCAFE1101u, kKcqMem = 0x4B1D0002u, kKgqMem = 0x6F7A6F7Au;
+constexpr uint64_t kKcqFence = 0x11000001ull, kKgqFence = 0x11000002ull;
+static_assert(cplayout::kCsbBytes <= 0x1000, "CSB fits in its page");
+
+void dictPoll(OSDictionary *d, const char *prefix, const Poll &p)
+{
+	char k[64];
+	snprintf(k, sizeof(k), "%s_status", prefix);
+	dictStr(d, k, gfx11cp::statusName(p.status));
+	snprintf(k, sizeof(k), "%s_val", prefix);
+	dictHex(d, k, p.val);
+	snprintf(k, sizeof(k), "%s_wait_us", prefix);
+	dictNum(d, k, p.waitedUs);
+}
+
+void dictSubmit(OSDictionary *d, const char *prefix, const mes11::SubmitResult &r)
+{
+	char k[64];
+	snprintf(k, sizeof(k), "%s_status", prefix);
+	dictStr(d, k, gfx11cp::statusName(r.status));
+	snprintf(k, sizeof(k), "%s_api_status", prefix);
+	dictNum(d, k, r.apiStatus, 64);
+	snprintf(k, sizeof(k), "%s_fence", prefix);
+	dictHex(d, k, r.fence);
+	snprintf(k, sizeof(k), "%s_seq", prefix);
+	dictNum(d, k, r.seq, 64);
+	snprintf(k, sizeof(k), "%s_wait_us", prefix);
+	dictNum(d, k, r.waitedUs);
+}
+
+gfx11cp::Ring makeRing(const char *name, const cplayout::Block &b, uint32_t dbByte, bool mes)
+{
+	gfx11cp::Ring r{};
+	r.name = name;
+	r.ringOff = b.ring;
+	r.sizeBytes = cplayout::kRingSize;
+	r.wbOff = b.wb;
+	r.doorbellByte = dbByte;
+	r.alignMask = mes ? 1 : 0xff;
+	r.mesPad = mes;
+	return r;
+}
+
+gfx11cp::MqdParams mqdParams(uint64_t fb, const cplayout::Block &b, uint32_t dbIdx)
+{
+	gfx11cp::MqdParams p{};
+	p.mqdMc = fb + b.mqd;
+	p.ringMc = fb + b.ring;
+	p.rptrMc = fb + b.wb + cplayout::kWbRptr;
+	p.wptrMc = fb + b.wb + cplayout::kWbWptr;
+	p.eopMc = b.eop ? fb + b.eop : 0;
+	p.ringSizeBytes = cplayout::kRingSize;
+	p.doorbellIndex = dbIdx;
+	return p;
+}
+}  // namespace
+
+// Returns nullptr on success, otherwise the reason (all telemetry goes into the five dictionaries as it is produced).
+const char *RDNA3Graphics::cpBringup(OSDictionary *cp, OSDictionary *db, OSDictionary *mesD, OSDictionary *kcq,
+                                     OSDictionary *kgq)
+{
+	using namespace gfx11cp;
+	Ctx &c = cp_;
+	const Regs &r = c.r;
+	const uint64_t fb = fbBase_;
+	const Mem m = cpMem();
+
+	// ---- registers (IpRegTable, expected-dword checked) ----
+	{
+		bool rok = true;
+		uint32_t *f = &cp_.r.grbmGfxCntl;
+		static_assert(sizeof(Regs) == regs::kCpRegCount * sizeof(uint32_t), "gfx11cp::Regs / kCpRegDefs");
+		static_assert(kWritableCount == regs::kCpWritableCount, "writable prefix");
+		for (unsigned i = 0; i < regs::kCpRegCount; i++) {
+			const regs::RegDef &rd = regs::kCpRegDefs[i];
+			rok &= resolveExact(*regs_, rd.hwId, rd.seg, rd.local, rd.expectDword, &f[i]);
+		}
+		uint32_t ts = 0;
+		rok &= resolveExact(*regs_, regs::kCpTileSteering.hwId, regs::kCpTileSteering.seg, regs::kCpTileSteering.local,
+		                    regs::kCpTileSteering.expectDword, &ts);
+		rok &= ts - kSetContextRegStart == kPaScTileSteeringOverrideLocal;
+		rok &= resolveExact(*regs_, regs::kNbioDoorbellAperEn.hwId, regs::kNbioDoorbellAperEn.seg,
+		                    regs::kNbioDoorbellAperEn.local, regs::kNbioDoorbellAperEn.expectDword, &cpDbAperDw_);
+		uint32_t s0 = 0, s3 = 0;
+		rok &= resolveExact(*regs_, hwid::kNbif, nbio43db::kS2aSeg, nbio43db::kS2aEntry0Local,
+		                    nbio43db::kS2aEntry0Dword, &s0);
+		rok &= resolveExact(*regs_, hwid::kNbif, nbio43db::kS2aSeg, nbio43db::kS2aEntry3Local,
+		                    nbio43db::kS2aEntry3Dword, &s3);
+		if (!rok)
+			return "GC / NBIF offset check failed";
+		cp_.io = makeIo();
+		cpRegsOk_ = true;
+	}
+	// dynamic IP bases (MES SET_HW_RESOURCES + log, answer 017 Q7)
+	mes11::HwResParams hw{};
+	{
+		OSArray *ag = OSArray::withCapacity(5), *am = OSArray::withCapacity(5), *ao = OSArray::withCapacity(5);
+		for (uint8_t i = 0; i < 5; i++) {
+			regs_->base(hwid::kGc, 0, i, &hw.gcBase[i]);
+			regs_->base(hwid::kMmhub, 0, i, &hw.mmhubBase[i]);
+			regs_->base(hwid::kOsssys, 0, i, &hw.osssysBase[i]);
+			OSNumber *n;
+			if (ag && (n = OSNumber::withNumber(hw.gcBase[i], 32))) { ag->setObject(n); n->release(); }
+			if (am && (n = OSNumber::withNumber(hw.mmhubBase[i], 32))) { am->setObject(n); n->release(); }
+			if (ao && (n = OSNumber::withNumber(hw.osssysBase[i], 32))) { ao->setObject(n); n->release(); }
+		}
+		if (ag) { mesD->setObject("gc_base", ag); ag->release(); }
+		if (am) { mesD->setObject("mmhub_base", am); am->release(); }
+		if (ao) { mesD->setObject("osssys_base", ao); ao->release(); }
+		LOG("cp11: gc_base %x %x %x %x %x mmhub_base %x %x osssys_base %x %x", hw.gcBase[0], hw.gcBase[1],
+		    hw.gcBase[2], hw.gcBase[3], hw.gcBase[4], hw.mmhubBase[0], hw.mmhubBase[1], hw.osssysBase[0],
+		    hw.osssysBase[1]);
+	}
+
+	// ---- read-only gates (0 writes on any mismatch) ----
+	PreState ps{};
+	const int pre = precheck(c, &ps);
+	dictHex(cp, "pre_cp_stat", ps.cpStat);
+	dictHex(cp, "pre_cp_me_cntl", ps.meCntl);
+	dictHex(cp, "pre_cp_mec_rs64_cntl", ps.mecCntl);
+	dictHex(cp, "pre_cp_mes_cntl", ps.mesCntl);
+	dictHex(cp, "pre_grbm_gfx_cntl", ps.grbmGfxCntl);
+	dictBool(cp, "pre_rlc_bootload_done", rlcBootloadDone_);
+	cpRlcSample(cp, "pre");
+	LOG("cp11: pre CP_STAT 0x%08x ME_CNTL 0x%08x MEC_RS64_CNTL 0x%08x MES_CNTL 0x%08x", ps.cpStat, ps.meCntl,
+	    ps.mecCntl, ps.mesCntl);
+	if (pre != kOk)
+		return "CP pre-check: not in the post-autoload default state (0 writes)";
+	uint32_t fault = rd(c, r.vmFaultStatus);
+	dictHex(cp, "vm_fault_pre", fault);
+	if (fault)
+		return "GCVM_L2_PROTECTION_FAULT_STATUS != 0 before any CP write";
+	{
+		gfxhub3::Regs hr{};
+		bool rok = true;
+		uint32_t *f = &hr.fbLocationBase;
+		for (unsigned i = 0; i < regs::kGfxhubRegCount; i++) {
+			const regs::RegDef &rd = regs::kGfxhubRegDefs[i];
+			rok &= resolveExact(*regs_, rd.hwId, rd.seg, rd.local, rd.expectDword, &f[i]);
+		}
+		if (!rok)
+			return "GFXHUB offset check failed";
+		gfxhub3::State st{};
+		gfxhub3::dump(c.io, hr, &st);
+		const bool cov = gfxhub3::rangeCovered(st, fb + cplayout::kArenaLo, fb + cplayout::kArenaHi);
+		dictBool(cp, "arena_mc_covered", cov);
+		dictBool(cp, "context0_enabled", st.ctx0Enabled);
+		if (!cov || st.ctx0Enabled)
+			return "GFXHUB VMID0: arena not covered by the system aperture (or CONTEXT0 enabled)";
+	}
+	{
+		// HUBPREQ0..3 primary surfaces must not point into the arena (answer 017 Q5)
+		bool conflict = false;
+		OSArray *a = OSArray::withCapacity(4);
+		for (unsigned i = 0; i < regs::kHubpSurfaceCount; i += 2) {
+			uint32_t lo = 0, hi = 0;
+			const regs::RegDef &dl = regs::kHubpSurfaceDefs[i], &dh = regs::kHubpSurfaceDefs[i + 1];
+			uint32_t dwl = 0, dwh = 0;
+			if (!resolveExact(*regs_, dl.hwId, dl.seg, dl.local, dl.expectDword, &dwl) ||
+			    !resolveExact(*regs_, dh.hwId, dh.seg, dh.local, dh.expectDword, &dwh)) {
+				if (a) a->release();
+				return "DCN HUBP offset check failed";
+			}
+			lo = rreg32Any(dwl, nullptr);
+			hi = rreg32Any(dwh, nullptr);
+			const uint64_t addr = (uint64_t)(hi & 0xFFFFu) << 32 | lo;
+			conflict |= addr && (cplayout::mcInArena(fb, addr, 1) || cplayout::inArena(addr, 1));
+			OSNumber *n = OSNumber::withNumber(addr, 64);
+			if (a && n) a->setObject(n);
+			if (n) n->release();
+		}
+		if (a) { cp->setObject("hubp_surface_addr", a); a->release(); }
+		dictBool(cp, "hubp_arena_conflict", conflict);
+		if (conflict)
+			return "a display surface points into the CP arena";
+	}
+
+	// ---- firmware start addresses (gfx v2.0 / MES v1.0 headers) ----
+	Rs64Start pfp{}, me{}, mec{};
+	MesStart ms{}, mk{};
+	if (parseRs64Start(rdna3_fw_gc_11_0_0_pfp, rdna3_fw_gc_11_0_0_pfp_len, &pfp) != kOk ||
+	    parseRs64Start(rdna3_fw_gc_11_0_0_me, rdna3_fw_gc_11_0_0_me_len, &me) != kOk ||
+	    parseRs64Start(rdna3_fw_gc_11_0_0_mec, rdna3_fw_gc_11_0_0_mec_len, &mec) != kOk ||
+	    parseMesStart(rdna3_fw_gc_11_0_0_mes_2, rdna3_fw_gc_11_0_0_mes_2_len, &ms) != kOk ||
+	    parseMesStart(rdna3_fw_gc_11_0_0_mes1, rdna3_fw_gc_11_0_0_mes1_len, &mk) != kOk)
+		return "firmware header parse failed";
+	dictHex(cp, "pfp_pc", pfp.pc);
+	dictHex(cp, "pfp_pc_hi", pfp.pcHi);
+	dictHex(cp, "me_pc", me.pc);
+	dictHex(cp, "me_pc_hi", me.pcHi);
+	dictHex(cp, "mec_pc", mec.pc);
+	dictHex(cp, "mec_pc_hi", mec.pcHi);
+	dictHex(cp, "mes_pc", ms.pc);
+	dictHex(cp, "mes_pc_hi", ms.pcHi);
+	dictHex(cp, "mes_kiq_pc", mk.pc);
+	dictHex(cp, "mes_kiq_pc_hi", mk.pcHi);
+
+	// ---- arena: zero everything that is used, then build the CSB ----
+	if (!vramZero(cplayout::kArenaLo, (uint32_t)(cplayout::kUsedHi - cplayout::kArenaLo)))
+		return "arena zero-fill failed";
+	{
+		static uint32_t csb[cplayout::kCsbDwords];
+		const uint32_t n = buildCsb(csb, cplayout::kCsbDwords, kPaScTileSteeringOverrideLocal, 0);
+		dictNum(cp, "csb_dwords", n);
+		if (n != cplayout::kCsbDwords || !m.write(m.ctx, cplayout::kCsbOff, csb, n * 4))
+			return "CSB build / write failed";
+	}
+
+	// ---- allowlist (41 CP dwords + doorbell aperture) ----
+	for (unsigned i = 0; i < kWritableCount; i++)
+		if (!allowWrite((&cp_.r.grbmGfxCntl)[i]))
+			return "write allowlist full";
+	if (!allowWrite(cpDbAperDw_))
+		return "write allowlist full";
+	dictNum(cp, "allowlist_used", wrAllowN_);
+
+	auto budget = [&c](uint32_t n) {
+		c.budget = c.writes + n;
+		c.overBudget = false;
+	};
+	auto faultCheck = [&](OSDictionary *d, const char *k) -> bool {
+		fault = rd(c, r.vmFaultStatus);
+		dictHex(d, k, fault);
+		return fault == 0;
+	};
+
+	// ---- 1. RS64 start addresses (gfx_v11_0_config_gfx_rs64) ----
+	cpTouched_ = true;
+	budget(33);
+	if (configRs64(c, pfp, me, mec) != kOk || c.overBudget)
+		return "config_gfx_rs64 failed / over budget";
+	dictNum(cp, "rs64_writes", c.writes);
+	cpRlcSample(cp, "after_rs64");
+
+	// ---- 2. doorbells: NBIO aperture (bit 0 RMW only) + S2A entries + CP doorbell ranges ----
+	{
+		const uint32_t before = rreg32(cpDbAperDw_);
+		wreg32Checked(cpDbAperDw_, before | nbio43db::kDoorbellAperEnBit);
+		const uint32_t after = rreg32(cpDbAperDw_);
+		cpDbAperOn_ = (after & nbio43db::kDoorbellAperEnBit) != 0;
+		dictHex(db, "aper_en_before", before);
+		dictHex(db, "aper_en_after", after);
+		uint32_t b0 = 0, b3 = 0, a0 = 0, a3 = 0;
+		rreg32Smn(nbio43db::kS2aEntry0Smn, &b0);
+		rreg32Smn(nbio43db::kS2aEntry3Smn, &b3);
+		const bool w0 = wreg32Smn(nbio43db::kS2aEntry0Smn, nbio43db::kS2aEntry0Value);
+		const bool w3 = wreg32Smn(nbio43db::kS2aEntry3Smn, nbio43db::kS2aEntry3Value);
+		rreg32Smn(nbio43db::kS2aEntry0Smn, &a0);
+		rreg32Smn(nbio43db::kS2aEntry3Smn, &a3);
+		dictHex(db, "s2a_entry0_before", b0);
+		dictHex(db, "s2a_entry0_after", a0);
+		dictHex(db, "s2a_entry3_before", b3);
+		dictHex(db, "s2a_entry3_after", a3);
+		budget(4);
+		setDoorbellRanges(c);
+		dictHex(db, "rb_range_lower", rd(c, r.rbDbLower));
+		dictHex(db, "rb_range_upper", rd(c, r.rbDbUpper));
+		dictHex(db, "mec_range_lower", rd(c, r.mecDbLower));
+		dictHex(db, "mec_range_upper", rd(c, r.mecDbUpper));
+		dictNum(db, "bar2_size", bar2_.size, 64);
+		LOG("cp11: doorbell aperture 0x%08x -> 0x%08x, S2A0 0x%08x -> 0x%08x, S2A3 0x%08x -> 0x%08x", before, after, b0,
+		    a0, b3, a3);
+		if (!cpDbAperOn_ || !w0 || !w3 || a0 != nbio43db::kS2aEntry0Value || a3 != nbio43db::kS2aEntry3Value ||
+		    c.overBudget)
+			return "doorbell aperture / S2A / range setup failed";
+		dictBool(db, "ok", true);
+	}
+
+	// ---- 3. VMID0 SH_MEM_CONFIG, clear-state buffer, SRM ----
+	budget(1);
+	initShMemVmid0(c);
+	dictHex(cp, "sh_mem_config", rd(c, r.shMemConfig));
+	budget(3);
+	initCsb(c, fb + cplayout::kCsbOff, cplayout::kCsbDwords);
+	dictHex(cp, "rlc_csib_addr_lo", rd(c, r.rlcCsibLo));
+	dictHex(cp, "rlc_csib_addr_hi", rd(c, r.rlcCsibHi));
+	dictHex(cp, "rlc_csib_length", rd(c, r.rlcCsibLen));
+	{
+		budget(1);
+		SrmResult srm{};
+		enableSrm(c, &srm);
+		dictHex(cp, "rlc_srm_cntl_before", srm.before);
+		dictHex(cp, "rlc_srm_cntl_after", srm.after);
+		dictBool(cp, "rlc_srm_cntl_written", srm.written);
+	}
+	if (c.overBudget || !faultCheck(cp, "vm_fault_after_setup"))
+		return "SH_MEM / CSB / SRM over budget or VM fault";
+
+	// ---- 4. unhalt (gfx_v11_0_cp_resume) ----
+	budget(1);
+	disableGuiIdleInterrupt(c);
+	budget(1);
+	computeEnable(c, true);
+	cpComputeOn_ = true;
+	{
+		budget(1);
+		uint32_t waited = 0;
+		const int ge = gfxEnable(c, true, kRingTestUs, &waited);
+		cpGfxOn_ = true;
+		dictNum(cp, "gfx_enable_wait_us", waited);
+		if (ge != kOk || c.overBudget)
+			return "CP_ME_CNTL unhalt: CP_STAT not idle";
+	}
+	dictHex(cp, "cp_me_cntl_after", rd(c, r.cpMeCntl));
+	dictHex(cp, "cp_mec_rs64_cntl_after", rd(c, r.cpMecRs64Cntl));
+	dictHex(cp, "cp_me_instr_pntr", rd(c, r.meInstrPntr));
+	dictHex(cp, "cp_mec_instr_pntr", rd(c, r.mecInstrPntr));
+	cpRlcSample(cp, "after_unhalt");
+	if (!faultCheck(cp, "vm_fault_after_unhalt"))
+		return "VM fault after CP unhalt";
+	dictBool(cp, "ok", true);
+
+	if (bootArgFlag("-rdna3-nomes")) {
+		dictBool(mesD, "skipped", true);   // CP left unhalted without MES / rings (answer 017 Q13)
+		return nullptr;
+	}
+
+	// ---- 5. MES enable (both pipes), versions, KIQ setting + KIQ queue registers ----
+	budget(9);
+	mesEnable(c, ms, mk);
+	cpMesOn_ = true;
+	IODelay(50);   // mes_v11_0_enable(): udelay(50) after unhalting
+	budget(3);
+	uint32_t schedV = 0, kiqV = 0;
+	mesVersions(c, &schedV, &kiqV);
+	dictHex(mesD, "sched_version", schedV);
+	dictHex(mesD, "kiq_version", kiqV);
+	dictBool(mesD, "sched_version_golden", (schedV & 0xFFF) == regs::kGoldenMes);
+	dictBool(mesD, "kiq_version_golden", (kiqV & 0xFFF) == regs::kGoldenMesKiq);
+	dictHex(mesD, "cp_mes_cntl_after", rd(c, r.cpMesCntl));
+	dictHex(mesD, "cp_mes_instr_pntr", rd(c, r.mesInstrPntr));
+	LOG("cp11: MES sched_version 0x%x kiq_version 0x%x CP_MES_CNTL 0x%08x", schedV, kiqV, rd(c, r.cpMesCntl));
+	if (c.overBudget || (schedV & 0xFFF) < 0x52)
+		return "MES enable over budget or sched_version < 0x52";
+	budget(1);
+	kiqSetting(c, 3, 1, 0);
+	cpKiqSet_ = true;
+	dictHex(mesD, "rlc_cp_schedulers", rd(c, r.rlcCpSchedulers));
+
+	Ring kiq = makeRing("kiq", cplayout::kKiq, nbio43db::kDbByteKiq, false);
+	{
+		static uint32_t mqd[kMqdDwords];
+		buildMesMqd(mqd, mqdParams(fb, cplayout::kKiq, nbio43db::kDbIdxKiq));
+		if (!m.write(m.ctx, cplayout::kKiq.mqd, mqd, sizeof(mqd)))
+			return "KIQ MQD write failed";
+		budget(17);
+		queueInitRegister(c, 3, 1, mqd);
+		if (c.overBudget)
+			return "KIQ queue_init_register over budget";
+	}
+	cpRlcSample(cp, "after_mes_enable");
+
+	// ---- 6. KIQ: SET_RESOURCES + WRITE_DATA(SCRATCH_REG0) ----
+	{
+		budget(1);
+		wr(c, r.scratch0, kScratchPreset);
+		uint32_t pk[16], n = 0;
+		n += buildSetResources(pk + n, ~0ull);
+		n += buildWriteDataReg(pk + n, kKiqWreg, r.scratch0, kKiqScratch);
+		Poll p{};
+		p.status = commit(kiq, m, pk, n);
+		if (p.status == kOk)
+			p.status = pollReg(c, r.scratch0, kKiqScratch, kRingTestUs, &p.val, &p.waitedUs);
+		dictPoll(mesD, "kiq_test", p);
+		uint32_t rp = 0;
+		readRptr(kiq, m, &rp);
+		dictNum(mesD, "kiq_rptr", rp);
+		dictNum(mesD, "kiq_wptr", kiq.wptr, 64);
+		LOG("cp11: KIQ SET_RESOURCES + WRITE_DATA -> %s SCRATCH_REG0 0x%08x after %u us, rptr %u wptr %llu",
+		    statusName(p.status), p.val, p.waitedUs, rp, kiq.wptr);
+		if (p.status != kOk)
+			return "KIQ ring test failed";
+		if (!faultCheck(mesD, "vm_fault_after_kiq"))
+			return "VM fault after the KIQ test";
+	}
+
+	// ---- 7. MES scheduler queue: MQD + KIQ MAP_QUEUES + WRITE_DATA ----
+	mesSched_ = mes11::Sched{};
+	mesSched_.ring = makeRing("mes", cplayout::kMes, nbio43db::kDbByteMes, true);
+	mesSched_.fbStart = fb;
+	{
+		static uint32_t mqd[kMqdDwords];
+		buildMesMqd(mqd, mqdParams(fb, cplayout::kMes, nbio43db::kDbIdxMes));
+		if (!m.write(m.ctx, cplayout::kMes.mqd, mqd, sizeof(mqd)))
+			return "MES MQD write failed";
+		budget(1);
+		wr(c, r.scratch0, kScratchPreset);
+		uint32_t pk[16], n = 0;
+		n += buildMapQueues(pk + n, 2, 0, 0, 5, nbio43db::kDbIdxMes, fb + cplayout::kMes.mqd,
+		                    fb + cplayout::kMes.wb + cplayout::kWbWptr);
+		n += buildWriteDataReg(pk + n, kKiqWreg, r.scratch0, kMapScratch);
+		Poll p{};
+		p.status = commit(kiq, m, pk, n);
+		if (p.status == kOk)
+			p.status = pollReg(c, r.scratch0, kMapScratch, kRingTestUs, &p.val, &p.waitedUs);
+		dictPoll(mesD, "map_queues", p);
+		LOG("cp11: KIQ MAP_QUEUES(MES 3/0/0) + WRITE_DATA -> %s 0x%08x after %u us", statusName(p.status), p.val,
+		    p.waitedUs);
+		if (p.status != kOk)
+			return "KIQ MAP_QUEUES (MES scheduler) failed";
+	}
+
+	// ---- 8. SET_HW_RESOURCES -> SET_HW_RESOURCES_1 -> QUERY_SCHEDULER_STATUS ----
+	{
+		const uint64_t st = cplayout::kMes.wb + cplayout::kWbApiStatus, fe = cplayout::kMes.wb + cplayout::kWbFence;
+		const RegIo io = c.io;
+		hw.vmidMaskMmhub = hw.vmidMaskGfxhub = mes11::kVmidMaskUq;
+		for (unsigned i = 0; i < 4; i++) hw.computeHqdMask[i] = mes11::kComputeHqdMask;
+		hw.gfxHqdMask[0] = mes11::kGfxHqdMask;
+		hw.sdmaHqdMask[0] = hw.sdmaHqdMask[1] = mes11::kSdmaHqdMask;
+		hw.schCtxMc = fb + cplayout::kMes.wb + cplayout::kWbSchCtx;
+		hw.queryFenceMc = fb + cplayout::kMes.wb + cplayout::kWbQueryFence;
+		mes11::Frame f{};
+		mes11::SubmitResult sr{};
+		mes11::buildSetHwResources(f, hw);
+		mes11::submit(mesSched_, m, io, f, st, fe, mes11::kTimeoutUs, &sr);
+		dictSubmit(mesD, "set_hw_resources", sr);
+		dictNum(mesD, "aggregated_doorbells", 0);
+		LOG("cp11: MES SET_HW_RESOURCES -> %s api 0x%llx fence 0x%x after %u us", statusName(sr.status), sr.apiStatus,
+		    sr.fence, sr.waitedUs);
+		if (sr.status != kOk)
+			return "MES SET_HW_RESOURCES failed";
+		mes11::buildSetHwResources1(f, fb + cplayout::kHwRes1Off);
+		mes11::submit(mesSched_, m, io, f, st, fe, mes11::kTimeoutUs, &sr);
+		dictSubmit(mesD, "set_hw_resources_1", sr);
+		if (sr.status != kOk)
+			return "MES SET_HW_RESOURCES_1 failed";
+		mes11::buildQueryStatus(f);
+		mes11::submit(mesSched_, m, io, f, st, fe, mes11::kTimeoutUs, &sr);
+		dictSubmit(mesD, "query_status", sr);
+		if (sr.status != kOk)
+			return "MES QUERY_SCHEDULER_STATUS failed";
+		cpMesHwResOk_ = true;
+		uint64_t schCtx = 0;
+		m.read(m.ctx, cplayout::kMes.wb + cplayout::kWbSchCtx, &schCtx, 8);
+		dictNum(mesD, "sch_ctx_ptr", schCtx, 64);
+		dictNum(mesD, "submits", mesSched_.submits);
+		dictNum(mesD, "failures", mesSched_.failures);
+		cpRlcSample(cp, "after_hw_resources");
+		if (!faultCheck(mesD, "vm_fault_after_mes"))
+			return "VM fault after MES init";
+		dictBool(mesD, "ok", true);
+	}
+
+	// ---- 9. KCQ (compute ring 0: mec 1 pipe 0 queue 0) through MES ADD_QUEUE(map_legacy_kq) ----
+	{
+		Ring q = makeRing("kcq", cplayout::kKcq, nbio43db::kDbByteKcq0, false);
+		static uint32_t mqd[kMqdDwords];
+		buildComputeMqd(mqd, mqdParams(fb, cplayout::kKcq, nbio43db::kDbIdxKcq0));
+		if (!m.write(m.ctx, cplayout::kKcq.mqd, mqd, sizeof(mqd)))
+			return "KCQ MQD write failed";
+		mes11::Frame f{};
+		mes11::SubmitResult sr{};
+		mes11::buildAddLegacyQueue(f, 0, 0, nbio43db::kDbIdxKcq0, fb + cplayout::kKcq.mqd,
+		                           fb + cplayout::kKcq.wb + cplayout::kWbWptr, mes11::kQueueTypeCompute);
+		mes11::submit(mesSched_, m, c.io, f, cplayout::kMes.wb + cplayout::kWbApiStatus,
+		              cplayout::kMes.wb + cplayout::kWbFence, mes11::kTimeoutUs, &sr);
+		dictSubmit(kcq, "add_queue", sr);
+		if (sr.status != kOk)
+			return "MES ADD_QUEUE (KCQ) failed";
+		cpKcqMapped_ = true;
+		// ring test: SET_UCONFIG_REG SCRATCH_REG0
+		budget(1);
+		wr(c, r.scratch0, kScratchPreset);
+		uint32_t pk[16];
+		uint32_t n = buildSetUconfigReg(pk, r.scratch0, kKcqScratch);
+		Poll p{};
+		p.status = commit(q, m, pk, n);
+		if (p.status == kOk)
+			p.status = pollReg(c, r.scratch0, kKcqScratch, kRingTestUs, &p.val, &p.waitedUs);
+		dictPoll(kcq, "ring_test", p);
+		if (p.status != kOk)
+			return "KCQ ring test failed";
+		// WRITE_DATA to VRAM, then RELEASE_MEM 64-bit fence with INT_SEL 2
+		n = buildWriteDataMem(pk, fb + cplayout::kTestKcq, kKcqMem);
+		p = Poll{};
+		p.status = commit(q, m, pk, n);
+		if (p.status == kOk)
+			p.status = pollVram32(c.io, m, cplayout::kTestKcq, kKcqMem, kRingTestUs, &p.val, &p.waitedUs);
+		dictPoll(kcq, "write_data", p);
+		if (p.status != kOk)
+			return "KCQ WRITE_DATA not seen in VRAM";
+		const SInt32 eop0 = cpEopCount_;
+		n = buildReleaseMem64(pk, fb + cplayout::kKcq.wb + cplayout::kWbFence, kKcqFence, true);
+		p = Poll{};
+		p.status = commit(q, m, pk, n);
+		if (p.status == kOk)
+			p.status = pollVram32(c.io, m, cplayout::kKcq.wb + cplayout::kWbFence, (uint32_t)kKcqFence, kRingTestUs,
+			                      &p.val, &p.waitedUs);
+		dictPoll(kcq, "fence", p);
+		uint32_t fenceHi = 0xFFFFFFFFu;
+		m.read(m.ctx, cplayout::kKcq.wb + cplayout::kWbFence + 4, &fenceHi, 4);
+		dictHex(kcq, "fence_hi", fenceHi);
+		uint32_t eopMs = 0;
+		while (p.status == kOk && cpEopCount_ == eop0 && eopMs < kEopWaitMs) {
+			IOSleep(1);
+			eopMs++;
+		}
+		dictBool(kcq, "eop_irq_received", cpEopCount_ != eop0);
+		dictNum(kcq, "eop_irq_count", (uint32_t)(cpEopCount_ - eop0));
+		dictNum(kcq, "eop_wait_ms", eopMs);
+		dictHex(kcq, "eop_iv_client_id", cpEopIv_[0] & 0xff);
+		dictHex(kcq, "eop_iv_ring_id", (cpEopIv_[0] >> 16) & 0xff);
+		uint32_t rp = 0;
+		readRptr(q, m, &rp);
+		dictNum(kcq, "rptr", rp);
+		dictNum(kcq, "wptr", q.wptr, 64);
+		dictNum(kcq, "doorbells", q.doorbells);
+		LOG("cp11: KCQ scratch 0x%08x, WRITE_DATA 0x%08x, fence 0x%08x:%08x (%s), EOP IV %d, rptr %u wptr %llu",
+		    rd(c, r.scratch0), p.val, fenceHi, p.val, statusName(p.status), (int)(cpEopCount_ - eop0), rp, q.wptr);
+		if (p.status != kOk || fenceHi != (uint32_t)(kKcqFence >> 32))
+			return "KCQ RELEASE_MEM fence not seen";
+		if (!faultCheck(kcq, "vm_fault_after"))
+			return "VM fault after the KCQ tests";
+		dictBool(kcq, "ok", true);
+	}
+
+	// ---- 10. KGQ (gfx ring 0: me 0 pipe 0 queue 0) ----
+	if (bootArgFlag("-rdna3-nogfx")) {
+		dictBool(kgq, "skipped", true);
+		cpRlcSample(cp, "after_rings");
+		return nullptr;
+	}
+	{
+		Ring q = makeRing("kgq", cplayout::kKgq, nbio43db::kDbByteKgq0, false);
+		static uint32_t mqd[kMqdDwords];
+		buildGfxMqd(mqd, mqdParams(fb, cplayout::kKgq, nbio43db::kDbIdxKgq0));
+		if (!m.write(m.ctx, cplayout::kKgq.mqd, mqd, sizeof(mqd)))
+			return "KGQ MQD write failed";
+		mes11::Frame f{};
+		mes11::SubmitResult sr{};
+		mes11::buildAddLegacyQueue(f, 0, 0, nbio43db::kDbIdxKgq0, fb + cplayout::kKgq.mqd,
+		                           fb + cplayout::kKgq.wb + cplayout::kWbWptr, mes11::kQueueTypeGfx);
+		mes11::submit(mesSched_, m, c.io, f, cplayout::kMes.wb + cplayout::kWbApiStatus,
+		              cplayout::kMes.wb + cplayout::kWbFence, mes11::kTimeoutUs, &sr);
+		dictSubmit(kgq, "add_queue", sr);
+		if (sr.status != kOk)
+			return "MES ADD_QUEUE (KGQ) failed";
+		cpKgqMapped_ = true;
+		// gfx_v11_0_cp_gfx_start(): CP_MAX_CONTEXT, CP_DEVICE_ID, then the clear-state stream on the ring
+		budget(2);
+		gfxStartRegs(c);
+		static uint32_t csb[cplayout::kCsbDwords];
+		uint32_t n = buildCsb(csb, cplayout::kCsbDwords, kPaScTileSteeringOverrideLocal, 0);
+		Poll p{};
+		p.status = commit(q, m, csb, n);
+		dictStr(kgq, "clear_state_status", statusName(p.status));
+		if (p.status != kOk)
+			return "KGQ clear-state stream commit failed";
+		budget(1);
+		wr(c, r.scratch1, kScratchPreset);
+		uint32_t pk[16];
+		n = buildSetUconfigReg(pk, r.scratch1, kKgqScratch);
+		p.status = commit(q, m, pk, n);
+		if (p.status == kOk)
+			p.status = pollReg(c, r.scratch1, kKgqScratch, kRingTestUs, &p.val, &p.waitedUs);
+		dictPoll(kgq, "ring_test", p);
+		if (p.status != kOk)
+			return "KGQ ring test failed";
+		n = buildWriteDataMem(pk, fb + cplayout::kTestKgq, kKgqMem);
+		p = Poll{};
+		p.status = commit(q, m, pk, n);
+		if (p.status == kOk)
+			p.status = pollVram32(c.io, m, cplayout::kTestKgq, kKgqMem, kRingTestUs, &p.val, &p.waitedUs);
+		dictPoll(kgq, "write_data", p);
+		if (p.status != kOk)
+			return "KGQ WRITE_DATA not seen in VRAM";
+		n = buildReleaseMem64(pk, fb + cplayout::kKgq.wb + cplayout::kWbFence, kKgqFence, false);
+		p = Poll{};
+		p.status = commit(q, m, pk, n);
+		if (p.status == kOk)
+			p.status = pollVram32(c.io, m, cplayout::kKgq.wb + cplayout::kWbFence, (uint32_t)kKgqFence, kRingTestUs,
+			                      &p.val, &p.waitedUs);
+		dictPoll(kgq, "fence", p);
+		uint32_t fenceHi = 0xFFFFFFFFu, rp = 0;
+		m.read(m.ctx, cplayout::kKgq.wb + cplayout::kWbFence + 4, &fenceHi, 4);
+		readRptr(q, m, &rp);
+		dictHex(kgq, "fence_hi", fenceHi);
+		dictNum(kgq, "rptr", rp);
+		dictNum(kgq, "wptr", q.wptr, 64);
+		dictNum(kgq, "doorbells", q.doorbells);
+		dictHex(kgq, "cp_gfx_hqd_active", rd(c, r.gfxHqdActive));
+		dictHex(kgq, "cp_gfx_hqd_rptr", rd(c, r.gfxHqdRptr));
+		dictHex(kgq, "cp_gfx_hqd_wptr", rd(c, r.gfxHqdWptr));
+		LOG("cp11: KGQ scratch1 0x%08x, fence 0x%08x:%08x (%s), rptr %u wptr %llu", rd(c, r.scratch1), fenceHi, p.val,
+		    statusName(p.status), rp, q.wptr);
+		if (p.status != kOk || fenceHi != (uint32_t)(kKgqFence >> 32))
+			return "KGQ RELEASE_MEM fence not seen";
+		if (!faultCheck(kgq, "vm_fault_after"))
+			return "VM fault after the KGQ tests";
+		dictBool(kgq, "ok", true);
+	}
+	cpRlcSample(cp, "after_rings");
+	return nullptr;
+}
+
+void RDNA3Graphics::runCp11()
+{
+	OSDictionary *cp = OSDictionary::withCapacity(64), *db = OSDictionary::withCapacity(16),
+	             *mesD = OSDictionary::withCapacity(48), *kcq = OSDictionary::withCapacity(32),
+	             *kgq = OSDictionary::withCapacity(32);
+	OSDictionary *const all[5] = {cp, db, mesD, kcq, kgq};
+	if (!cp || !db || !mesD || !kcq || !kgq) {
+		for (OSDictionary *d : all)
+			if (d) d->release();
+		return;
+	}
+	for (OSDictionary *d : all) dictBool(d, "ok", false);
+	const uint64_t t0 = nowNs();
+	const uint32_t refusedBefore = refusedWrites_, vramRefusedBefore = vramWriteRefused_;
+	const char *err = nullptr;
+	bool skipped = false, halted = false;
+	if (bootArgFlag("-rdna3-nocp")) {
+		err = "skipped (boot-arg -rdna3-nocp)";
+		skipped = true;
+	} else if (!regsOk_ || !regs_ || !fbBase_ || !hdpFlushDw_ || !mmio_ || !bar0_.map || !bar2_.map) {
+		err = "skipped: no IpRegTable / fb_base / HDP flush / BAR0 / BAR2";
+		skipped = true;
+	} else if (!rlcBootloadDone_) {
+		err = "skipped: RLC bootload not complete";
+		skipped = true;
+	} else {
+		err = cpBringup(cp, db, mesD, kcq, kgq);
+	}
+	if (err && !skipped && cpTouched_) {
+		// any failure after the first write: unmap / halt / clear, leaving the pre-017 state
+		cpTeardown("failure");
+		halted = true;
+	}
+	const uint32_t cpWrites = cp_.writes;
+	dictBool(cp, "skipped", skipped);
+	dictStr(cp, "error", err ? err : "none");
+	dictNum(cp, "reg_writes", cpWrites);
+	dictNum(cp, "refused_writes", refusedWrites_ - refusedBefore);
+	dictNum(cp, "vram_write_refused", vramWriteRefused_ - vramRefusedBefore);
+	dictNum(cp, "cp_vram_refused", cpVramRefused_);
+	dictBool(cp, "halted_on_failure", halted);
+	dictNum(cp, "elapsed_us", (nowNs() - t0) / 1000, 64);
+	dictNum(db, "smn_writes", smnWrites_);
+	dictNum(db, "smn_refused", smnRefused_);
+	dictNum(db, "doorbell_writes", dbWrites_);
+	dictNum(db, "doorbell_refused", dbRefused_);
+	setProperty("RDNA3CpInit", cp);
+	setProperty("RDNA3Doorbell", db);
+	setProperty("RDNA3Mes11", mesD);
+	setProperty("RDNA3ComputeRing", kcq);
+	setProperty("RDNA3GfxRing", kgq);
+	for (OSDictionary *d : all) d->release();
+	LOG("cp11 done: %s (%u CP writes, %u SMN writes, %u doorbells)", err ? err : "ok", cpWrites, smnWrites_, dbWrites_);
+}
+
+// gfx_v11_0_hw_fini / mes_v11_0_kiq_hw_fini order: unmap the legacy queues (MES REMOVE_QUEUE unmap_legacy_queue),
+// halt CP gfx + compute, halt MES, clear the KIQ selection, doorbell aperture off. Each step only if we did it.
+void RDNA3Graphics::cpTeardown(const char *why)
+{
+	if (!cpTouched_ || !mmio_ || !cpRegsOk_)
+		return;
+	using namespace gfx11cp;
+	Ctx &c = cp_;
+	const uint32_t w0 = c.writes;
+	c.budget = 0;
+	const Mem m = cpMem();
+	int rk = -1, rc = -1;
+	if (cpMesHwResOk_) {
+		mes11::Frame f{};
+		mes11::SubmitResult sr{};
+		if (cpKgqMapped_) {
+			mes11::buildRemoveLegacyQueue(f, 0, 0, nbio43db::kDbIdxKgq0, mes11::kQueueTypeGfx);
+			rk = mes11::submit(mesSched_, m, c.io, f, cplayout::kMes.wb + cplayout::kWbApiStatus,
+			                   cplayout::kMes.wb + cplayout::kWbFence, mes11::kTimeoutUs, &sr);
+			cpKgqMapped_ = false;
+		}
+		if (cpKcqMapped_) {
+			mes11::buildRemoveLegacyQueue(f, 0, 0, nbio43db::kDbIdxKcq0, mes11::kQueueTypeCompute);
+			rc = mes11::submit(mesSched_, m, c.io, f, cplayout::kMes.wb + cplayout::kWbApiStatus,
+			                   cplayout::kMes.wb + cplayout::kWbFence, mes11::kTimeoutUs, &sr);
+			cpKcqMapped_ = false;
+		}
+		cpMesHwResOk_ = false;
+	}
+	if (cpGfxOn_) {
+		uint32_t waited = 0;
+		gfxEnable(c, false, kRingTestUs, &waited);
+		cpGfxOn_ = false;
+	}
+	if (cpComputeOn_) {
+		computeEnable(c, false);
+		cpComputeOn_ = false;
+	}
+	if (cpMesOn_) {
+		mesDisable(c);
+		cpMesOn_ = false;
+	}
+	if (cpKiqSet_) {
+		kiqClear(c);
+		cpKiqSet_ = false;
+	}
+	if (cpDbAperOn_) {
+		wreg32Checked(cpDbAperDw_, rreg32(cpDbAperDw_) & ~nbio43db::kDoorbellAperEnBit);
+		cpDbAperOn_ = false;
+	}
+	LOG("%s: CP teardown (%u writes) REMOVE_QUEUE kgq %s kcq %s, ME_CNTL 0x%08x MEC 0x%08x MES 0x%08x", why,
+	    c.writes - w0, rk < 0 ? "-" : statusName(rk), rc < 0 ? "-" : statusName(rc), rreg32(c.r.cpMeCntl),
+	    rreg32(c.r.cpMecRs64Cntl), rreg32(c.r.cpMesCntl));
 }

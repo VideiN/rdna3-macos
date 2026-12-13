@@ -15,6 +15,10 @@
 // Phase 2.3: right after AUTOLOAD_RLC, the SCPM-gated SMU 13.0.0 subset of smu_smc_hw_setup (driver/tool table
 // addresses, COMBO_PPTABLE read, RunDcBtc, EnableAllSmuFeatures, feature-mask queries, DisallowGfxOff), then the RLC
 // bootload wait; RDNA3SmuSetup, RDNA3PostProbeLate (+10 s). Kill switch: -rdna3-nosmuinit. No SMU message on stop().
+// Phase 2.5 (answer 017): RS64 CP (PFP/ME/MEC) start addresses + unhalt, NBIO doorbell aperture + S2A entries, CP
+// doorbell ranges, VMID0 SH_MEM_CONFIG, clear-state buffer, MES 11 (KIQ pipe + scheduler pipe), SET_HW_RESOURCES(_1),
+// legacy KCQ / KGQ through MES ADD_QUEUE and ring tests. All CP memory in the arena [64 MiB, 80 MiB) of VRAM,
+// MC-direct through VMID0. Kill switches: -rdna3-nocp, -rdna3-nomes, -rdna3-nogfx. stop() unmaps and halts.
 #pragma once
 
 #include <IOKit/IOService.h>
@@ -25,9 +29,11 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+#include "amd/gfx11_cp.hpp"
 #include "amd/gfxhub3.hpp"
 #include "amd/hwio.hpp"
 #include "amd/ih6.hpp"
+#include "amd/mes11.hpp"
 #include "amd/psp13.hpp"
 #include "amd/reg_base.hpp"
 #include "amd/sdma6.hpp"
@@ -84,7 +90,17 @@ private:
 	void runIh6();
 	void runPspAutoload();
 	bool runSmuSetup();
-	void runSdma6();                                     // Phase 2.4 (answer 016): GFXHUB check + SDMA0 self-test                                  // Phase 2.3 (answer 014), called right after AUTOLOAD_RLC
+	void runSdma6();                                     // Phase 2.4 (answer 016): GFXHUB check + SDMA0 self-test
+	void runCp11();                                      // Phase 2.5 (answer 017): CP + doorbells + MES + KCQ/KGQ
+	const char *cpBringup(OSDictionary *cp, OSDictionary *db, OSDictionary *mes, OSDictionary *kcq, OSDictionary *kgq);
+	void cpTeardown(const char *why);
+	bool wreg32Smn(uint32_t smnByteAddr, uint32_t v);    // RSMU index/data write, nbio43db::smnWriteAllowed() only
+	bool doorbellWrite(uint32_t byteOff, uint64_t v);    // BAR2 64-bit, nbio43db::checkDoorbell() only
+	static bool ioDoorbell(void *ctx, uint32_t byteOff, uint64_t v);
+	static bool ioCpVramWrite(void *ctx, uint64_t off, const void *src, uint32_t len);   // arena only
+	static bool ioCpVramZero(void *ctx, uint64_t off, uint32_t len);                     // arena only
+	rdna3::gfx11cp::Mem cpMem();
+	uint32_t cpRlcSample(OSDictionary *d, const char *checkpoint);
 	void lateProbe(IOTimerEventSource *);                // work loop, +10 s: GC still alive? (GFXOFF disallowed)
 	void cancelLateProbe();
 	bool attachMsi();
@@ -116,7 +132,7 @@ private:
 	static void ioMdelay(void *ctx, uint32_t ms);
 	static bool ioStage(void *ctx, const uint8_t *data, uint32_t len);
 
-	static constexpr unsigned kMaxWriteAllow = 96;
+	static constexpr unsigned kMaxWriteAllow = 160;
 	uint32_t wrAllow_[kMaxWriteAllow] = {};
 	unsigned wrAllowN_ = 0;
 	uint32_t refusedWrites_ = 0;
@@ -145,6 +161,19 @@ private:
 	rdna3::sdma6::Queue sdmaQ_{};
 	volatile SInt32 sdmaTrapCount_ = 0;   // IVs client 0x0a src 0x31 (work loop, decodeIvs)
 	uint32_t sdmaTrapIv_[8] = {};         // first SDMA trap IV
+	// Phase 2.5 state
+	rdna3::gfx11cp::Ctx cp_{};
+	bool cpRegsOk_ = false;
+	bool cpTouched_ = false;            // at least one CP register written
+	bool cpDbAperOn_ = false;           // BIF_DOORBELL_APER_EN set by this driver
+	uint32_t cpDbAperDw_ = 0;
+	bool cpComputeOn_ = false, cpGfxOn_ = false, cpMesOn_ = false, cpKiqSet_ = false;
+	bool cpMesHwResOk_ = false, cpKcqMapped_ = false, cpKgqMapped_ = false;
+	rdna3::mes11::Sched mesSched_{};
+	uint32_t cpRlcSamples_ = 0;
+	uint32_t smnWrites_ = 0, smnRefused_ = 0, dbWrites_ = 0, dbRefused_ = 0, cpVramRefused_ = 0;
+	volatile SInt32 cpEopCount_ = 0;    // IVs with src_id 0xB5 (GFX_11_0_0__SRCID__CP_EOP_INTERRUPT), any client
+	uint32_t cpEopIv_[8] = {};
 	int msiIndex_ = -1;
 	int msiType_ = 0;
 	volatile SInt32 irqCount_ = 0;     // primary-interrupt (filter) count
