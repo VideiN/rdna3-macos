@@ -25,10 +25,12 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+#include "amd/gfxhub3.hpp"
 #include "amd/hwio.hpp"
 #include "amd/ih6.hpp"
 #include "amd/psp13.hpp"
 #include "amd/reg_base.hpp"
+#include "amd/sdma6.hpp"
 #include "amd/smu13_setup.hpp"
 
 class RDNA3Graphics : public IOService {
@@ -81,7 +83,8 @@ private:
 	// Phase 2.2
 	void runIh6();
 	void runPspAutoload();
-	bool runSmuSetup();                                  // Phase 2.3 (answer 014), called right after AUTOLOAD_RLC
+	bool runSmuSetup();
+	void runSdma6();                                     // Phase 2.4 (answer 016): GFXHUB check + SDMA0 self-test                                  // Phase 2.3 (answer 014), called right after AUTOLOAD_RLC
 	void lateProbe(IOTimerEventSource *);                // work loop, +10 s: GC still alive? (GFXOFF disallowed)
 	void cancelLateProbe();
 	bool attachMsi();
@@ -113,7 +116,7 @@ private:
 	static void ioMdelay(void *ctx, uint32_t ms);
 	static bool ioStage(void *ctx, const uint8_t *data, uint32_t len);
 
-	static constexpr unsigned kMaxWriteAllow = 32;
+	static constexpr unsigned kMaxWriteAllow = 96;
 	uint32_t wrAllow_[kMaxWriteAllow] = {};
 	unsigned wrAllowN_ = 0;
 	uint32_t refusedWrites_ = 0;
@@ -136,6 +139,12 @@ private:
 	rdna3::smu13::Mailbox smuMb_{};
 	bool smuMbOk_ = false;                // RDNA3Smu13 version queries succeeded on this mailbox
 	bool smuSetupOk_ = false;
+	bool rlcBootloadDone_ = false;
+
+	// Phase 2.4 state
+	rdna3::sdma6::Queue sdmaQ_{};
+	volatile SInt32 sdmaTrapCount_ = 0;   // IVs client 0x0a src 0x31 (work loop, decodeIvs)
+	uint32_t sdmaTrapIv_[8] = {};         // first SDMA trap IV
 	int msiIndex_ = -1;
 	int msiType_ = 0;
 	volatile SInt32 irqCount_ = 0;     // primary-interrupt (filter) count

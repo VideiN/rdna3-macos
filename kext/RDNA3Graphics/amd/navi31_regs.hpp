@@ -279,6 +279,89 @@ constexpr uint32_t kAutoloadPollMs = 2000;            // Director answer 013 Q2(
 constexpr uint32_t kLateProbeMs = 10000;             // RDNA3PostProbeLate (task 014: GFXOFF disallowed -> GC stays up)
 constexpr uint64_t kGoldenSmuFeatureMask = 0x0003ebb871ffffffull;   // golden amdgpu_pm_info "SMC Feature Mask" (idle)
 
+// ---- Phase 2.4: GFXHUB 3.0 + SDMA 6.0 queue 0 (gc_11_0_0_offset.h; GC base[0] 0x1260, base[1] 0xA000) ----------
+// order == gfxhub3::Regs. Written only when the aperture is not already covered (Director 016 Q1(a)):
+// AGP_BASE/BOT/TOP, SYSTEM_APERTURE_LOW/HIGH, DEFAULT_ADDR_LSB/MSB, MX_L1_TLB_CNTL, GCVM_L2_CNTL..5. Rest read only.
+constexpr RegDef kGfxhubRegDefs[] = {
+	{"GCMC_VM_FB_LOCATION_BASE", 11, 0, 0x1678, 0x028D8},
+	{"GCMC_VM_FB_LOCATION_TOP", 11, 0, 0x1679, 0x028D9},
+	{"GCMC_VM_FB_OFFSET", 11, 0, 0x15a7, 0x02807},
+	{"GCMC_VM_AGP_BASE", 11, 0, 0x167c, 0x028DC},
+	{"GCMC_VM_AGP_BOT", 11, 0, 0x167b, 0x028DB},
+	{"GCMC_VM_AGP_TOP", 11, 0, 0x167a, 0x028DA},
+	{"GCMC_VM_SYSTEM_APERTURE_LOW_ADDR", 11, 0, 0x167d, 0x028DD},
+	{"GCMC_VM_SYSTEM_APERTURE_HIGH_ADDR", 11, 0, 0x167e, 0x028DE},
+	{"GCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB", 11, 0, 0x15a8, 0x02808},
+	{"GCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB", 11, 0, 0x15a9, 0x02809},
+	{"GCMC_VM_MX_L1_TLB_CNTL", 11, 0, 0x167f, 0x028DF},
+	{"GCVM_L2_CNTL", 11, 0, 0x15bc, 0x0281C},
+	{"GCVM_L2_CNTL2", 11, 0, 0x15bd, 0x0281D},
+	{"GCVM_L2_CNTL3", 11, 0, 0x15be, 0x0281E},
+	{"GCVM_L2_CNTL4", 11, 0, 0x15d4, 0x02834},
+	{"GCVM_L2_CNTL5", 11, 0, 0x15da, 0x0283A},
+	{"GCVM_CONTEXT0_CNTL", 11, 0, 0x1688, 0x028E8},
+	{"GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32", 11, 0, 0x16f3, 0x02953},
+	{"GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32", 11, 0, 0x16f4, 0x02954},
+	{"GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32", 11, 0, 0x1713, 0x02973},
+	{"GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32", 11, 0, 0x1714, 0x02974},
+	{"GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32", 11, 0, 0x1733, 0x02993},
+	{"GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32", 11, 0, 0x1734, 0x02994},
+	{"GCVM_L2_PROTECTION_FAULT_CNTL", 11, 0, 0x15c4, 0x02824},
+	{"GCVM_L2_PROTECTION_FAULT_CNTL2", 11, 0, 0x15c5, 0x02825},
+	{"GCVM_L2_PROTECTION_FAULT_STATUS", 11, 0, 0x15c8, 0x02828},
+	{"GCVM_L2_PROTECTION_FAULT_ADDR_LO32", 11, 0, 0x15c9, 0x02829},
+	{"GCVM_L2_PROTECTION_FAULT_ADDR_HI32", 11, 0, 0x15ca, 0x0282A},
+};
+constexpr unsigned kGfxhubRegCount = sizeof(kGfxhubRegDefs) / sizeof(kGfxhubRegDefs[0]);
+constexpr unsigned kGfxhubWritable[] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+// order == sdma6::Regs. All written by sdma6::resume/submit/stop except STATUS_REG (read only).
+constexpr RegDef kSdma0RegDefs[] = {
+	{"SDMA0_QUEUE0_RB_CNTL", 11, 0, 0x0080, 0x012E0},
+	{"SDMA0_QUEUE0_RB_BASE", 11, 0, 0x0081, 0x012E1},
+	{"SDMA0_QUEUE0_RB_BASE_HI", 11, 0, 0x0082, 0x012E2},
+	{"SDMA0_QUEUE0_RB_RPTR", 11, 0, 0x0083, 0x012E3},
+	{"SDMA0_QUEUE0_RB_RPTR_HI", 11, 0, 0x0084, 0x012E4},
+	{"SDMA0_QUEUE0_RB_WPTR", 11, 0, 0x0085, 0x012E5},
+	{"SDMA0_QUEUE0_RB_WPTR_HI", 11, 0, 0x0086, 0x012E6},
+	{"SDMA0_QUEUE0_RB_RPTR_ADDR_HI", 11, 0, 0x0088, 0x012E8},
+	{"SDMA0_QUEUE0_RB_RPTR_ADDR_LO", 11, 0, 0x0089, 0x012E9},
+	{"SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_HI", 11, 0, 0x00b2, 0x01312},
+	{"SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_LO", 11, 0, 0x00b3, 0x01313},
+	{"SDMA0_QUEUE0_IB_CNTL", 11, 0, 0x008a, 0x012EA},
+	{"SDMA0_QUEUE0_DOORBELL", 11, 0, 0x0092, 0x012F2},
+	{"SDMA0_QUEUE0_DOORBELL_OFFSET", 11, 0, 0x00ab, 0x0130B},
+	{"SDMA0_QUEUE0_MINOR_PTR_UPDATE", 11, 0, 0x00b5, 0x01315},
+	{"SDMA0_SEM_WAIT_FAIL_TIMER_CNTL", 11, 0, 0x0022, 0x01282},
+	{"SDMA0_WATCHDOG_CNTL", 11, 0, 0x002e, 0x0128E},
+	{"SDMA0_UTCL1_CNTL", 11, 0, 0x003c, 0x0129C},
+	{"SDMA0_UTCL1_PAGE", 11, 0, 0x003f, 0x0129F},
+	{"SDMA0_F32_CNTL", 11, 1, 0x589a, 0x0F89A},
+	{"SDMA0_CNTL", 11, 0, 0x001c, 0x0127C},
+	{"SDMA0_STATUS_REG", 11, 0, 0x0025, 0x01285},
+};
+constexpr unsigned kSdma0RegCount = sizeof(kSdma0RegDefs) / sizeof(kSdma0RegDefs[0]);
+constexpr unsigned kSdma0ReadOnlyIdx = 21;   // SDMA0_STATUS_REG
+// VRAM layout (Director answer 016): SDMA0 region [0x700000, 0x740000)
+constexpr uint64_t kSdmaRegionVramOffset = 0x00700000ull, kSdmaRegionEnd = 0x00740000ull;
+constexpr uint64_t kSdmaRingVramOffset = 0x00700000ull;
+constexpr uint32_t kSdmaRingSize = 0x10000u;
+constexpr uint64_t kSdmaRptrWbVramOffset = 0x00710000ull;
+constexpr uint64_t kSdmaFenceVramOffset = 0x00711000ull;
+constexpr uint64_t kSdmaWptrShadowVramOffset = 0x00712000ull;
+constexpr uint64_t kSdmaScratchVramOffset = 0x00713000ull;   // GFXHUB DEFAULT_ADDR page (only if programmed)
+constexpr uint64_t kSdmaSrcVramOffset = 0x00720000ull, kSdmaDstVramOffset = 0x00730000ull;
+constexpr uint32_t kSdmaBufSize = 0x10000u;
+constexpr uint32_t kSdmaFenceNop = 0xCAFE0001u, kSdmaFenceCopy = 0xCAFE0002u;
+constexpr uint32_t kSdmaTrapCtx = 0x0EEF0002u;               // 0xBEEF0002 & 0x0FFFFFFF (Director 016 Q4(a))
+constexpr uint32_t kSdmaFenceTimeoutUs = 2000000, kSdmaTrapWaitMs = 100;
+static_assert(kSmuToolTableVramOffset + kSmuToolTableSize <= kSdmaRegionVramOffset, "SMU tool table / SDMA overlap");
+static_assert(kSdmaRegionEnd <= kNpFwBufVramOffset, "SDMA region / fw_buf overlap");
+static_assert(kSdmaRingVramOffset + kSdmaRingSize <= kSdmaRptrWbVramOffset, "SDMA ring / rptr wb overlap");
+static_assert(kSdmaScratchVramOffset + 0x1000 <= kSdmaSrcVramOffset, "SDMA scratch / src overlap");
+static_assert(kSdmaSrcVramOffset + kSdmaBufSize <= kSdmaDstVramOffset, "SDMA src / dst overlap");
+static_assert(kSdmaDstVramOffset + kSdmaBufSize <= kSdmaRegionEnd, "SDMA dst / region end");
+static_assert(kSdmaRegionVramOffset >= kVramWriteLo && kSdmaRegionEnd <= kVramWriteHi, "SDMA region / CPU window");
+
 // golden-dump/amdgpu_firmware_info.txt
 constexpr uint32_t kGoldenSdma = 0x1b, kGoldenPfp = 0xa50, kGoldenMe = 0x9a6, kGoldenMec = 0xa78, kGoldenMes = 0x86,
                    kGoldenMesKiq = 0x104, kGoldenImu = 0x0b1f4b00, kGoldenRlc = 0x80, kGoldenRlcp = 0x19,

@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.3.2
+VERSION  = 0.4.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -22,7 +22,7 @@ GFX_OBJS = $(GFX_FW:%=$(BUILD)/obj/gen/%_fw.o)
 GEN      = $(BUILD)/gen
 .DEFAULT_GOAL := all
 
-SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp \
+SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
            amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp
 SRCS_C   = iokit/kmod_info.c
 OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
@@ -93,10 +93,15 @@ SMU_SRCS = tools/test_smu.cpp amd/smu13.cpp amd/smu13_setup.cpp
 $(BUILD)/test_smu: $(SMU_SRCS) amd/smu13.hpp amd/smu13_setup.hpp amd/hwio.hpp
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(SMU_SRCS) -o $@
-test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu
+SDMA_SRCS = tools/test_sdma.cpp amd/sdma6.cpp amd/gfxhub3.cpp amd/psp_ucode.cpp
+$(BUILD)/test_sdma: $(SDMA_SRCS) amd/sdma6.hpp amd/gfxhub3.hpp amd/navi31_regs.hpp amd/psp_ucode.hpp amd/hwio.hpp
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(HOSTFLAGS) $(SDMA_SRCS) -o $@
+test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
 	./$(BUILD)/test_gfx $(FW)
 	./$(BUILD)/test_smu
+	./$(BUILD)/test_sdma
 	./$(BUILD)/test_discovery $(GOLDEN)
 	./$(BUILD)/test_discovery $(GOLDEN) --emit > $(BUILD)/emit_selftest.log
 	python3 tools/verify_discovery.py $(BUILD)/emit_selftest.log $(GOLDEN)

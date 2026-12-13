@@ -132,6 +132,7 @@ bool RDNA3Graphics::start(IOService *provider)
 		runSmu13();     // check_fw_status -> GetDriverIfVersion -> GetSmuVersion
 		runIh6();       // MSI event source + IH 6.0 ring 0 (VRAM, MC_SPACE 4) if the MMHUB aperture covers it
 		runPspAutoload();  // non-PSP FW -> AUTOLOAD_RLC -> wait for RLC bootload -> RDNA3PostProbe
+		runSdma6();        // GFXHUB VMID0 aperture check -> SDMA0 queue 0 -> NOP+FENCE, COPY+FENCE+TRAP self-test
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
@@ -144,6 +145,12 @@ bool RDNA3Graphics::start(IOService *provider)
 void RDNA3Graphics::stop(IOService *provider)
 {
 	LOG("stop");
+	if (sdmaQ_.running && mmio_) {
+		// sdma_v6_0_hw_fini(): trap / ctxempty off, RB_ENABLE 0, IB_ENABLE 0, F32 HALT 1 (before the IH goes away)
+		const uint32_t w = rdna3::sdma6::stop(sdmaQ_);
+		LOG("stop: SDMA0 halted (%u writes) F32_CNTL 0x%08x RB_CNTL 0x%08x", w, rreg32(sdmaQ_.r.f32Cntl),
+		    rreg32(sdmaQ_.r.rbCntl));
+	}
 	ihTeardown("stop");   // ih_v6_0_irq_disable() before the interrupt source goes away
 	detachMsi();
 	if (km_.created && mmio_) {
@@ -1322,6 +1329,11 @@ void RDNA3Graphics::decodeIvs()
 		}
 		ivDecoded_++;
 		const uint8_t client = (uint8_t)(dw[0] & 0xff), src = (uint8_t)((dw[0] >> 8) & 0xff);
+		if (client == rdna3::sdma6::kIvClientGfx && src == rdna3::sdma6::kIvSrcSdmaTrap) {
+			if (sdmaTrapCount_ == 0)
+				memcpy(sdmaTrapIv_, dw, sizeof(dw));
+			OSIncrementAtomic(&sdmaTrapCount_);
+		}
 		unsigned i = 0;
 		while (i < ivClassN_ && !(ivClass_[i].client == client && ivClass_[i].src == src)) i++;
 		if (i == ivClassN_) {
@@ -1756,6 +1768,7 @@ void RDNA3Graphics::runPspAutoload()
 			pollMs++;
 		}
 	}
+	rlcBootloadDone_ = bootloadDone;
 	LOG("autoload: RLC bootload %s after %u ms: CP_STAT 0x%08x RLC_RLCS_BOOTLOAD_STATUS 0x%08x",
 	    bootloadDone ? "COMPLETE" : "NOT complete", pollMs, cpStat, bootload);
 	if (!bootloadDone)
@@ -2071,6 +2084,341 @@ publish:
 	LOG("smusetup done: ok=%d skipped=%d (%s), %u messages", ok, skipped, err, sr ? sr->count : 0);
 	if (sr) IOFree(sr, sizeof(smu13::SetupResult));
 	return ok;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 2.4: GFXHUB 3.0 VMID0 aperture + SDMA 6.0 SDMA0 queue 0 self-test (Director answer 016: Q1-Q5 (a))
+//   RDNA3Gfxhub: always dumped; written only if the system aperture does not already cover the FB (subset).
+//   RDNA3Sdma6: resume -> Step A NOP + FENCE(0xCAFE0001) -> Step B COPY 64 KiB + FENCE(0xCAFE0002) + TRAP(0x0EEF0002).
+//   GCVM_L2_PROTECTION_FAULT_STATUS must be 0 before and after each submission. On a Step A failure the queue is
+//   halted (Director 016 Q3 note) and RPTR / WPTR / STATUS_REG / fault status are captured.
+void RDNA3Graphics::runSdma6()
+{
+	OSDictionary *d = OSDictionary::withCapacity(64), *g = OSDictionary::withCapacity(48);
+	if (!d || !g) {
+		if (d) d->release();
+		if (g) g->release();
+		return;
+	}
+	const char *err = "none";
+	bool skipped = false, ok = false;
+	const uint32_t refusedBefore = refusedWrites_, vramRefusedBefore = vramWriteRefused_;
+	gfxhub3::Regs hr{};
+	gfxhub3::ProgramResult hp{};
+	hp.status = gfxhub3::kErrArgs;
+	bool hubOk = false, regionCovered = false;
+	sdma6::ResumeResult rr{};
+	rr.status = sdma6::kErrArgs;
+	uint32_t faultDw = 0, faultBefore = 0, faultAfterA = 0, faultAfterB = 0;
+	bool nopOk = false, copyOk = false, trapOk = false, dstZeroOk = false, srcReadOk = false, haltedOnFail = false;
+	uint32_t nopVal = 0, nopWait = 0, copyVal = 0, copyWait = 0, crcSrc = 0, crcDst = 0, crcSrcVram = 0;
+	uint32_t mismatch = 0, firstBad = 0xFFFFFFFFu, dstNonZero = 0, trapWaitMs = 0;
+	SInt32 trapBefore = 0, trapAfter = 0;
+	uint64_t rptrBefore = 0, rptrAfterA = 0, rptrAfter = 0, wptrAfter = 0, rptrWbA = 0, rptrWbB = 0;
+	uint32_t statusAfter = 0, statusFinal = 0;
+	int stA = sdma6::kErrArgs, stB = sdma6::kErrArgs;
+	uint32_t *buf = nullptr;
+	const uint32_t bufDw = regs::kSdmaBufSize / 4;
+	const uint64_t t0 = nowNs();
+
+	if (bootArgFlag("-rdna3-nosdma")) {
+		err = "skipped (boot-arg -rdna3-nosdma)";
+		skipped = true;
+		goto publish;
+	}
+	if (!regsOk_ || !regs_ || !fbBase_ || !hdpFlushDw_ || !mmio_) {
+		err = "skipped: no IpRegTable / fb_base / HDP flush";
+		skipped = true;
+		goto publish;
+	}
+	if (!rlcBootloadDone_) {
+		err = "skipped: RLC bootload not complete";
+		skipped = true;
+		goto publish;
+	}
+	{
+		bool rok = true;
+		uint32_t *f = &hr.fbLocationBase;
+		static_assert(sizeof(gfxhub3::Regs) == regs::kGfxhubRegCount * sizeof(uint32_t), "gfxhub3::Regs layout");
+		for (unsigned i = 0; i < regs::kGfxhubRegCount; i++) {
+			const regs::RegDef &rd = regs::kGfxhubRegDefs[i];
+			rok &= resolveExact(*regs_, rd.hwId, rd.seg, rd.local, rd.expectDword, &f[i]);
+		}
+		uint32_t *q = &sdmaQ_.r.rbCntl;
+		static_assert(sizeof(sdma6::Regs) == regs::kSdma0RegCount * sizeof(uint32_t), "sdma6::Regs layout");
+		for (unsigned i = 0; i < regs::kSdma0RegCount; i++) {
+			const regs::RegDef &rd = regs::kSdma0RegDefs[i];
+			rok &= resolveExact(*regs_, rd.hwId, rd.seg, rd.local, rd.expectDword, &q[i]);
+		}
+		if (!rok) {
+			err = "GC / SDMA0 offset check failed";
+			goto publish;
+		}
+		faultDw = hr.faultStatus;
+	}
+	{
+		const RegIo io = makeIo();
+		gfxhub3::State st{};
+		gfxhub3::dump(io, hr, &st);
+		LOG("gfxhub3: FB 0x%llx..0x%llx (offset 0x%llx) sys aperture 0x%llx..0x%llx L1_TLB 0x%08x CONTEXT0 0x%08x -> %s",
+		    st.fbStart, st.fbEnd, st.fbOffset, st.sysLow, st.sysHigh, st.raw[gfxhub3::kIdxTlb],
+		    st.raw[gfxhub3::kIdxCtx0Cntl], st.covered ? "covered" : "NOT covered");
+		if (!st.fbValid || st.fbStart != fbBase_) {
+			err = "GC FB location != MMHUB fb_base";
+			hp.before = st;
+			hp.after = st;
+			goto publish;
+		}
+		if (!st.covered)
+			for (unsigned i : regs::kGfxhubWritable)
+				allowWrite(regs::kGfxhubRegDefs[i].expectDword);
+		gfxhub3::ensureAperture(io, hr, fbBase_ + regs::kSdmaScratchVramOffset, &hp);
+		hubOk = hp.status == gfxhub3::kOk || hp.status == gfxhub3::kProgrammed;
+		regionCovered = hubOk && gfxhub3::rangeCovered(hp.after, fbBase_ + regs::kSdmaRegionVramOffset,
+		                                               fbBase_ + regs::kSdmaRegionEnd);
+		LOG("gfxhub3: %s (%u writes), SDMA region %s", gfxhub3::statusName(hp.status), hp.writes,
+		    regionCovered ? "covered" : "NOT covered");
+		if (!regionCovered) {
+			err = "GFXHUB aperture does not cover the SDMA region";
+			goto publish;
+		}
+	}
+	faultBefore = rreg32(faultDw);
+	if (faultBefore) {
+		err = "GCVM_L2_PROTECTION_FAULT_STATUS != 0 before any submission";
+		goto publish;
+	}
+
+	// ---- queue bring-up ----
+	for (unsigned i = 0; i < regs::kSdma0RegCount; i++)
+		if (i != regs::kSdma0ReadOnlyIdx)
+			allowWrite(regs::kSdma0RegDefs[i].expectDword);
+	sdmaQ_.io = makeIo();
+	sdmaQ_.l.fbBase = fbBase_;
+	sdmaQ_.l.ringOff = regs::kSdmaRingVramOffset;
+	sdmaQ_.l.ringSize = regs::kSdmaRingSize;
+	sdmaQ_.l.rptrWbOff = regs::kSdmaRptrWbVramOffset;
+	sdmaQ_.l.wptrShadowOff = regs::kSdmaWptrShadowVramOffset;
+	sdmaQ_.l.winLo = regs::kSdmaRegionVramOffset;
+	sdmaQ_.l.winHi = regs::kSdmaRegionEnd;
+	sdmaQ_.l.tmrLo = regs::kTmrVramOffset;
+	sdmaQ_.l.tmrHi = regs::kTmrVramOffset + regs::kTmrMax;
+	sdmaQ_.m = sdma6::Mem{this, ioVramWrite, ioVramRead, ioVramZero};
+	if (!vramZero(regs::kSdmaFenceVramOffset, 0x1000) || !vramZero(regs::kSdmaScratchVramOffset, 0x1000)) {
+		err = "fence / scratch zero-fill failed";
+		goto publish;
+	}
+	sdma6::resume(sdmaQ_, &rr);
+	LOG("sdma6: resume %s (%u writes) F32_CNTL 0x%08x -> 0x%08x RB_CNTL 0x%08x -> 0x%08x CNTL 0x%08x STATUS 0x%08x",
+	    sdma6::statusName(rr.status), rr.writes, rr.f32Before, rr.f32After, rr.rbCntlBefore, rr.rbCntlAfter,
+	    rr.cntlAfter, rr.statusAfter);
+	if (rr.status != sdma6::kOk) {
+		err = "SDMA0 queue resume failed";
+		sdma6::stop(sdmaQ_);
+		haltedOnFail = true;
+		goto publish;
+	}
+
+	// ---- Step A: NOP + FENCE ----
+	{
+		uint32_t pk[16], n = 0;
+		int bst = sdma6::kOk;
+		pk[n++] = sdma6::nopHeader(0);
+		n += sdma6::buildFence(sdmaQ_.l, pk + n, fbBase_ + regs::kSdmaFenceVramOffset, regs::kSdmaFenceNop, &bst);
+		rptrBefore = sdma6::readRptrReg(sdmaQ_);
+		sdma6::SubmitInfo si{};
+		stA = bst != sdma6::kOk ? bst : sdma6::submit(sdmaQ_, pk, n, &si);
+		if (stA == sdma6::kOk)
+			stA = sdma6::pollDword(sdmaQ_, regs::kSdmaFenceVramOffset, regs::kSdmaFenceNop, regs::kSdmaFenceTimeoutUs,
+			                       &nopVal, &nopWait);
+		rptrAfterA = sdma6::readRptrReg(sdmaQ_);
+		sdma6::readRptrWb(sdmaQ_, &rptrWbA);
+		faultAfterA = rreg32(faultDw);
+		// sdma_v6_0_ring_get_rptr(): the u64 write-back (bytes >> 2) must reach the committed wptr
+		nopOk = stA == sdma6::kOk && nopVal == regs::kSdmaFenceNop && rptrWbA == sdmaQ_.wptr &&
+		        rptrAfterA > rptrBefore && faultAfterA == 0;
+		LOG("sdma6: step A %s fence 0x%08x after %u us, RPTR 0x%llx -> 0x%llx (wb dw %llu) WPTR 0x%llx STATUS 0x%08x "
+		    "fault 0x%08x", sdma6::statusName(stA), nopVal, nopWait, rptrBefore, rptrAfterA, rptrWbA,
+		    sdma6::readWptrReg(sdmaQ_), rreg32(sdmaQ_.r.statusReg), faultAfterA);
+		if (!nopOk) {
+			err = stA != sdma6::kOk ? "step A: NOP+FENCE not completed (MMIO WPTR not consumed?)"
+			                        : "step A: RPTR not advanced or VM fault";
+			statusAfter = rreg32(sdmaQ_.r.statusReg);
+			wptrAfter = sdma6::readWptrReg(sdmaQ_);
+			sdma6::stop(sdmaQ_);
+			haltedOnFail = true;
+			goto publish;
+		}
+	}
+
+	// ---- Step B: COPY 64 KiB + FENCE + TRAP ----
+	buf = static_cast<uint32_t *>(IOMalloc(regs::kSdmaBufSize));
+	if (!buf) {
+		err = "IOMalloc(64 KiB) failed";
+		goto publish;
+	}
+	for (uint32_t i = 0; i < bufDw; i++) buf[i] = sdma6::testPattern(i);
+	crcSrc = psp::crc32(reinterpret_cast<const uint8_t *>(buf), regs::kSdmaBufSize);
+	if (!vramWrite(regs::kSdmaSrcVramOffset, buf, regs::kSdmaBufSize) ||
+	    !vramZero(regs::kSdmaDstVramOffset, regs::kSdmaBufSize)) {
+		err = "src fill / dst zero failed";
+		goto publish;
+	}
+	// verify through MM_INDEX/MM_DATA: src == pattern, dst all zero (both after the HDP flush)
+	if (readVramIndirect(regs::kSdmaSrcVramOffset, buf, regs::kSdmaBufSize)) {
+		crcSrcVram = psp::crc32(reinterpret_cast<const uint8_t *>(buf), regs::kSdmaBufSize);
+		srcReadOk = crcSrcVram == crcSrc;
+	}
+	if (readVramIndirect(regs::kSdmaDstVramOffset, buf, regs::kSdmaBufSize)) {
+		for (uint32_t i = 0; i < bufDw; i++) dstNonZero += buf[i] != 0;
+		dstZeroOk = dstNonZero == 0;
+	}
+	if (!srcReadOk || !dstZeroOk) {
+		err = "src / dst VRAM pre-check failed";
+		goto publish;
+	}
+	{
+		uint32_t pk[16], n = 0;
+		int bst = sdma6::kOk, b2 = sdma6::kOk;
+		n += sdma6::buildCopyLinear(sdmaQ_.l, pk + n, fbBase_ + regs::kSdmaSrcVramOffset,
+		                            fbBase_ + regs::kSdmaDstVramOffset, regs::kSdmaBufSize, &bst);
+		n += sdma6::buildFence(sdmaQ_.l, pk + n, fbBase_ + regs::kSdmaFenceVramOffset, regs::kSdmaFenceCopy, &b2);
+		n += sdma6::buildTrap(pk + n, regs::kSdmaTrapCtx);
+		trapBefore = sdmaTrapCount_;
+		sdma6::SubmitInfo si{};
+		stB = bst != sdma6::kOk ? bst : b2 != sdma6::kOk ? b2 : sdma6::submit(sdmaQ_, pk, n, &si);
+		if (stB == sdma6::kOk)
+			stB = sdma6::pollDword(sdmaQ_, regs::kSdmaFenceVramOffset, regs::kSdmaFenceCopy, regs::kSdmaFenceTimeoutUs,
+			                       &copyVal, &copyWait);
+		copyOk = stB == sdma6::kOk && copyVal == regs::kSdmaFenceCopy;
+		// MSI -> work loop -> decodeIvs(): wait up to 100 ms for the trap IV
+		while (copyOk && sdmaTrapCount_ == trapBefore && trapWaitMs < regs::kSdmaTrapWaitMs) {
+			IOSleep(1);
+			trapWaitMs++;
+		}
+		trapAfter = sdmaTrapCount_;
+		trapOk = trapAfter > trapBefore;
+		faultAfterB = rreg32(faultDw);
+	}
+	if (readVramIndirect(regs::kSdmaDstVramOffset, buf, regs::kSdmaBufSize)) {
+		for (uint32_t i = 0; i < bufDw; i++) {
+			if (buf[i] != sdma6::testPattern(i)) {
+				if (!mismatch) firstBad = i;
+				mismatch++;
+			}
+		}
+		crcDst = psp::crc32(reinterpret_cast<const uint8_t *>(buf), regs::kSdmaBufSize);
+	} else {
+		mismatch = bufDw;
+	}
+	rptrAfter = sdma6::readRptrReg(sdmaQ_);
+	wptrAfter = sdma6::readWptrReg(sdmaQ_);
+	sdma6::readRptrWb(sdmaQ_, &rptrWbB);
+	statusAfter = rreg32(sdmaQ_.r.statusReg);
+	LOG("sdma6: step B %s fence 0x%08x after %u us, %u mismatched dwords (first %u), crc src 0x%08x dst 0x%08x, trap "
+	    "%d -> %d after %u ms, RPTR 0x%llx WPTR 0x%llx STATUS 0x%08x fault 0x%08x",
+	    sdma6::statusName(stB), copyVal, copyWait, mismatch, firstBad, crcSrc, crcDst, (int)trapBefore,
+	    (int)trapAfter, trapWaitMs, rptrAfter, wptrAfter, statusAfter, faultAfterB);
+	ok = nopOk && copyOk && mismatch == 0 && crcDst == crcSrc && trapOk && faultAfterB == 0 && rptrWbB == sdmaQ_.wptr;
+	if (!ok)
+		err = !copyOk ? "step B: COPY fence not seen" : mismatch ? "step B: dst != src"
+		      : !trapOk ? "step B: no SDMA trap IV within 100 ms" : faultAfterB ? "step B: VM protection fault"
+		                                                                       : "step B: rptr write-back != wptr";
+
+publish:
+	if (buf) IOFree(buf, regs::kSdmaBufSize);
+	statusFinal = sdmaQ_.r.statusReg && mmio_ ? rreg32(sdmaQ_.r.statusReg) : 0;
+	// RDNA3Gfxhub
+	dictBool(g, "ok", hubOk && regionCovered);
+	dictStr(g, "status", gfxhub3::statusName(hp.status));
+	dictBool(g, "already_covered", hp.status == gfxhub3::kOk);
+	dictBool(g, "programmed", hp.status == gfxhub3::kProgrammed);
+	dictBool(g, "sdma_region_covered", regionCovered);
+	dictNum(g, "writes", hp.writes);
+	dictNum(g, "fb_start", hp.before.fbStart, 64);
+	dictNum(g, "fb_end", hp.before.fbEnd, 64);
+	dictNum(g, "fb_offset", hp.before.fbOffset, 64);
+	dictNum(g, "sys_aperture_low", hp.before.sysLow, 64);
+	dictNum(g, "sys_aperture_high", hp.before.sysHigh, 64);
+	dictNum(g, "default_page_pa", hp.before.defaultPa, 64);
+	dictBool(g, "l1_tlb_enabled", hp.before.l1TlbEnabled);
+	dictNum(g, "system_access_mode", hp.before.systemAccessMode);
+	dictBool(g, "context0_enabled", hp.before.ctx0Enabled);
+	{
+		OSDictionary *b = OSDictionary::withCapacity(regs::kGfxhubRegCount),
+		             *a = OSDictionary::withCapacity(regs::kGfxhubRegCount);
+		for (unsigned i = 0; i < regs::kGfxhubRegCount; i++) {
+			if (b) dictHex(b, regs::kGfxhubRegDefs[i].name, hp.before.raw[i]);
+			if (a) dictHex(a, regs::kGfxhubRegDefs[i].name, hp.after.raw[i]);
+		}
+		if (b) { g->setObject("before", b); b->release(); }
+		if (a) { g->setObject("after", a); a->release(); }
+	}
+	// RDNA3Sdma6
+	dictBool(d, "ok", ok);
+	dictBool(d, "skipped", skipped);
+	dictStr(d, "error", err);
+	dictStr(d, "resume_status", sdma6::statusName(rr.status));
+	dictNum(d, "resume_writes", rr.writes);
+	dictHex(d, "f32_cntl_before", rr.f32Before);
+	dictHex(d, "f32_cntl_after", rr.f32After);
+	dictHex(d, "rb_cntl_before", rr.rbCntlBefore);
+	dictHex(d, "rb_cntl_after", rr.rbCntlAfter);
+	dictHex(d, "rb_base_after", rr.rbBaseAfter);
+	dictHex(d, "ib_cntl_after", rr.ibCntlAfter);
+	dictHex(d, "doorbell_after", rr.doorbellAfter);
+	dictHex(d, "cntl_after", rr.cntlAfter);
+	dictHex(d, "utcl1_cntl_after", rr.utcl1CntlAfter);
+	dictHex(d, "utcl1_page_after", rr.utcl1PageAfter);
+	dictHex(d, "status_before", rr.statusBefore);
+	dictHex(d, "status_after_resume", rr.statusAfter);
+	dictBool(d, "nop_fence_ok", nopOk);
+	dictStr(d, "nop_status", sdma6::statusName(stA));
+	dictHex(d, "nop_fence_val", nopVal);
+	dictNum(d, "nop_wait_us", nopWait);
+	dictNum(d, "copy_bytes", regs::kSdmaBufSize);
+	dictBool(d, "copy_fence_ok", copyOk);
+	dictStr(d, "copy_status", sdma6::statusName(stB));
+	dictHex(d, "copy_fence_val", copyVal);
+	dictNum(d, "copy_wait_us", copyWait);
+	dictHex(d, "copy_crc_src", crcSrc);
+	dictHex(d, "copy_crc_src_vram", crcSrcVram);
+	dictHex(d, "copy_crc_dst", crcDst);
+	dictNum(d, "copy_mismatch_dwords", mismatch);
+	dictNum(d, "copy_first_mismatch", firstBad);
+	dictBool(d, "dst_zero_before", dstZeroOk);
+	dictBool(d, "trap_irq_received", trapOk);
+	dictNum(d, "trap_irq_count", (uint32_t)(trapAfter - trapBefore));
+	dictNum(d, "trap_wait_ms", trapWaitMs);
+	dictHex(d, "trap_iv_client_id", sdmaTrapIv_[0] & 0xff);
+	dictHex(d, "trap_iv_src_id", (sdmaTrapIv_[0] >> 8) & 0xff);
+	dictHex(d, "trap_iv_ring_id", (sdmaTrapIv_[0] >> 16) & 0xff);
+	dictHex(d, "trap_iv_src_data0", sdmaTrapIv_[4]);
+	dictHex(d, "trap_int_ctx_sent", regs::kSdmaTrapCtx);
+	dictNum(d, "rptr_before", rptrBefore, 64);
+	dictNum(d, "rptr_after_nop", rptrAfterA, 64);
+	dictNum(d, "rptr_after", rptrAfter, 64);
+	dictNum(d, "wptr_after", wptrAfter, 64);
+	dictNum(d, "rptr_wb_dw_after_nop", rptrWbA, 64);
+	dictNum(d, "rptr_wb_dw_after", rptrWbB, 64);
+	dictNum(d, "wptr_dw", sdmaQ_.wptr, 64);
+	dictHex(d, "status_after", statusAfter);
+	dictHex(d, "status_final", statusFinal);
+	dictHex(d, "vm_fault_status_before", faultBefore);
+	dictHex(d, "vm_fault_status_after_nop", faultAfterA);
+	dictHex(d, "vm_fault_status_after_copy", faultAfterB);
+	dictBool(d, "doorbell_used", false);
+	dictBool(d, "queue_running", sdmaQ_.running);
+	dictBool(d, "halted_on_failure", haltedOnFail);
+	dictNum(d, "reg_writes", sdmaQ_.writes);
+	dictNum(d, "refused_writes", refusedWrites_ - refusedBefore);
+	dictNum(d, "vram_write_refused", vramWriteRefused_ - vramRefusedBefore);
+	dictNum(d, "elapsed_us", (nowNs() - t0) / 1000, 64);
+	setProperty("RDNA3Gfxhub", g);
+	setProperty("RDNA3Sdma6", d);
+	g->release();
+	d->release();
+	LOG("sdma6 done: ok=%d skipped=%d (%s)", ok, skipped, err);
 }
 
 void RDNA3Graphics::lateProbe(IOTimerEventSource *)
