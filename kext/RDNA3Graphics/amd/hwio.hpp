@@ -14,6 +14,8 @@ struct RegIo {
 	void (*wreg)(void *ctx, uint32_t dw, uint32_t v);
 	void (*udelay)(void *ctx, uint32_t us);             // busy wait
 	void (*mdelay)(void *ctx, uint32_t ms);             // may sleep
+	// Optional: RREG32_PCIE(smn byte address) through the NBIF RSMU index/data pair (read only). nullptr = absent.
+	bool (*rsmn)(void *ctx, uint32_t smnAddr, uint32_t *out) = nullptr;
 
 	bool valid() const { return rreg && wreg && udelay && mdelay; }
 };

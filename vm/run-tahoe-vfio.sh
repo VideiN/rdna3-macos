@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # macOS Tahoe dev VM with RX 7900 XTX VFIO passthrough (Linux KVM).
-# Usage: run-tahoe-vfio.sh [--dry-run] [--std-vga] [--cpu-haswell] [--headless] [--smp-legacy]
+# Usage: run-tahoe-vfio.sh [--dry-run] [--std-vga] [--cpu-haswell] [--headless] [--smp-legacy] [--rombar]
 #   --dry-run      run pre-flight checks and print the final QEMU command line only
 #   --std-vga      debug mode: boot with -vga std and WITHOUT VFIO devices
 #   --cpu-haswell  use Haswell-noTSX CPU model instead of Skylake-Client-noTSX-IBRS
 #   --headless     monitor on unix socket $VM_DIR/monitor.sock instead of stdio (background runs)
 #   --smp-legacy   -smp 16,sockets=1,cores=16,threads=1 (12/10 topology) instead of cores=8,threads=2
+#   --rombar       expose the GPU option ROM to OVMF (rombar=1). Default rombar=0: the VBIOS ROM is not run in
+#                  the guest, so a PSP left running by a previous boot cannot hang OVMF (task 011, C2PMSG_33 poll)
 set -euo pipefail
 
 VM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,7 +15,7 @@ QEMU="${QEMU:-qemu-system-x86_64}"
 GPU_ID="1002:744c"
 AUD_ID="1002:ab30"
 
-DRY_RUN=0; STD_VGA=0; CPU_HASWELL=0; HEADLESS=0; SMP_LEGACY=0
+DRY_RUN=0; STD_VGA=0; CPU_HASWELL=0; HEADLESS=0; SMP_LEGACY=0; ROMBAR=0
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY_RUN=1 ;;
@@ -21,7 +23,8 @@ for a in "$@"; do
     --cpu-haswell) CPU_HASWELL=1 ;;
     --headless) HEADLESS=1 ;;
     --smp-legacy) SMP_LEGACY=1 ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    --rombar) ROMBAR=1 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
@@ -122,7 +125,7 @@ if [[ $STD_VGA -eq 1 ]]; then
 else
   ARGS+=(
     -device pcie-root-port,id=pcie.1,bus=pcie.0,addr=0x1,slot=1,chassis=1,multifunction=on,pref64-reserve=64G
-    -device "vfio-pci,host=$GPU_BDF,bus=pcie.1,addr=0x0,multifunction=on,rombar=1"
+    -device "vfio-pci,host=$GPU_BDF,bus=pcie.1,addr=0x0,multifunction=on,rombar=$ROMBAR"
   )
   [[ -n "$AUD_BDF" ]] && ARGS+=( -device "vfio-pci,host=$AUD_BDF,bus=pcie.1,addr=0x0.1" )
   ARGS+=( -vga none -display none )

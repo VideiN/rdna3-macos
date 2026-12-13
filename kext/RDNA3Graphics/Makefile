@@ -1,27 +1,35 @@
-# RDNA3Graphics.kext — Phase 2.0 (BAR mapping + IP Discovery + SMU 13.0.0 queries + PSP 13.0.0 SOS load)
+# RDNA3Graphics.kext — Phase 2.1 (BAR mapping + IP Discovery + PSP 13.0.0 SOS load + KM ring / TOC / SMC / TMR
+#                                + SMU 13.0.0 version queries)
 #   make          build build/RDNA3Graphics.kext   (macOS guest, Xcode)
-#   make test     host unit tests (discovery/reg_base vs golden dump; psp_ucode/smu13/psp13 vs firmware + simulator)
-#   FW=<dir>      directory holding psp_13_0_0_sos.bin (default ../../third_party/firmware/navi31; never committed)
+#   make test     host unit tests (discovery/reg_base vs golden dump; psp_ucode/smu_ucode/smu13/psp13 vs firmware +
+#                 simulators)
+#   FW=<dir>      directory holding psp_13_0_0_sos.bin + smu_13_0_0.bin (default ../../third_party/firmware/navi31;
+#                 never committed)
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.2.0
+VERSION  = 0.2.1
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
 FW      ?= ../../third_party/firmware/navi31
 SOS_BIN  = $(FW)/psp_13_0_0_sos.bin
+SMU_BIN  = $(FW)/smu_13_0_0.bin
 GEN      = $(BUILD)/gen
 .DEFAULT_GOAL := all
 
-SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu13.cpp amd/psp13.cpp
+SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp \
+           amd/psp13.cpp
 SRCS_C   = iokit/kmod_info.c
-OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o
+OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
+           $(BUILD)/obj/gen/smu_13_0_0_fw.o
 HDRS     = $(wildcard amd/*.hpp iokit/*.hpp)
 
 # firmware embedded at build time (tools/bin2c.py); build/ is git-ignored
 $(GEN)/psp_13_0_0_sos_fw.c: $(SOS_BIN) tools/bin2c.py
 	python3 tools/bin2c.py $(SOS_BIN) $@ rdna3_psp_13_0_0_sos
+$(GEN)/smu_13_0_0_fw.c: $(SMU_BIN) tools/bin2c.py
+	python3 tools/bin2c.py $(SMU_BIN) $@ rdna3_smu_13_0_0
 
 .PHONY: all test clean
 all: $(KEXT)
@@ -42,7 +50,7 @@ $(BUILD)/obj/%.o: %.cpp $(HDRS)
 $(BUILD)/obj/%.o: %.c
 	@mkdir -p $(dir $@)
 	xcrun clang $(CFLAGS) -c $< -o $@
-$(BUILD)/obj/gen/psp_13_0_0_sos_fw.o: $(GEN)/psp_13_0_0_sos_fw.c
+$(BUILD)/obj/gen/%.o: $(GEN)/%.c
 	@mkdir -p $(dir $@)
 	xcrun clang $(CFLAGS) -c $< -o $@
 
@@ -65,13 +73,13 @@ HOSTFLAGS = -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
 $(BUILD)/test_discovery: $(HOST_SRCS) amd/discovery.hpp amd/reg_base.hpp amd/navi31_regs.hpp
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(HOST_SRCS) -o $@
-PSP_SRCS = tools/test_psp.cpp amd/psp_ucode.cpp amd/smu13.cpp amd/psp13.cpp
-$(BUILD)/test_psp: $(PSP_SRCS) amd/psp_ucode.hpp amd/smu13.hpp amd/psp13.hpp amd/hwio.hpp
+PSP_SRCS = tools/test_psp.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/psp13.cpp
+$(BUILD)/test_psp: $(PSP_SRCS) amd/psp_ucode.hpp amd/smu_ucode.hpp amd/smu13.hpp amd/psp13.hpp amd/hwio.hpp
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(PSP_SRCS) -o $@
 
 test: $(BUILD)/test_discovery $(BUILD)/test_psp
-	./$(BUILD)/test_psp $(SOS_BIN)
+	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
 	./$(BUILD)/test_discovery $(GOLDEN)
 	./$(BUILD)/test_discovery $(GOLDEN) --emit > $(BUILD)/emit_selftest.log
 	python3 tools/verify_discovery.py $(BUILD)/emit_selftest.log $(GOLDEN)

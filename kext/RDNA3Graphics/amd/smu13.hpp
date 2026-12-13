@@ -2,13 +2,19 @@
 // RDNA3Graphics — SMU 13.0.0 (MP1) message mailbox, freestanding C++17.
 // Protocol = torvalds/linux 368c8aaaef5e drivers/gpu/drm/amd/pm/swsmu/smu_cmn.c smu_msg_v1_send_msg():
 //   1. pre-poll:  wait until RESP (C2PMSG_90) != 0 (previous message finished); abort if it stays 0 (busy) or
-//                 holds an undefined code (-EREMOTEIO).  [SMU_FW_INIT skip_pre_poll is not used: PMFW already runs]
+//                 holds an undefined code (-EREMOTEIO). Skipped for the first message after PSP loaded the PMFW:
+//                 amdgpu_smu.c smu_start_smc_engine() sets smc_fw_state = SMU_FW_INIT, and smu_msg_v1_send_msg()
+//                 then sets skip_pre_poll = true once and moves to SMU_FW_RUNTIME.
 //   2. send:      RESP <- 0; ARG (C2PMSG_82) <- param; MSG (C2PMSG_66) <- index        (__smu_msg_v1_send)
 //   3. post-poll: wait until RESP != 0, decode (smu_msg_v1_decode_response); on OK read ARG as the output.
 // Poll: udelay(1) per iteration up to ctl->default_timeout = adev->usec_timeout * 20 = 2,000,000 us.
 // Message indices: pm/swsmu/inc/pmfw_if/smu_v13_0_0_ppsmc.h (MSG_MAP in smu_v13_0_0_ppt.c maps 1:1):
 //   PPSMC_MSG_TestMessage 0x1, PPSMC_MSG_GetSmuVersion 0x2, PPSMC_MSG_GetDriverIfVersion 0x3.
-// Safety: sendMsg() refuses any message outside this query-only allowlist (no DPM / clock / power / fan writes).
+// Safety: sendMsg() refuses any message outside the query-only allowlist {GetSmuVersion, GetDriverIfVersion}
+//   (task 012: TestMessage removed from the runtime set; no DPM / clock / power / fan writes).
+// Bring-up order (amdgpu_smu.c smu_start_smc_engine() -> smu_v13_0_check_fw_status() -> smu_check_fw_version()
+//   -> smu_cmn_get_smc_version()): MP1_FIRMWARE_FLAGS.INTERRUPTS_ENABLED == 1, then GetDriverIfVersion (first
+//   message, pre-poll skipped), then GetSmuVersion. Linux prints the version as (v>>16)&0xff.(v>>8)&0xff.v&0xff.
 #pragma once
 
 #include "hwio.hpp"
@@ -16,7 +22,7 @@
 namespace rdna3 {
 namespace smu13 {
 
-constexpr uint32_t kMsgTestMessage = 0x1;
+constexpr uint32_t kMsgTestMessage = 0x1;  // not allowed at runtime (kept for the refusal test)
 constexpr uint32_t kMsgGetSmuVersion = 0x2;
 constexpr uint32_t kMsgGetDriverIfVersion = 0x3;
 
@@ -57,7 +63,28 @@ struct MsgResult {
 };
 
 bool isAllowed(uint32_t msg);
-int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r);
+// skipPrePoll: only for the first message after the PSP loaded the PMFW (SMU_FW_INIT).
+int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r,
+            bool skipPrePoll = false);
+
+// smu_v13_0_check_fw_status(): RREG32_PCIE(MP1_Public | smnMP1_FIRMWARE_FLAGS) bit 0 (INTERRUPTS_ENABLED).
+// Linux reads once; this polls up to timeoutUs (the PMFW has just been loaded). Read only.
+constexpr uint32_t kFwFlagsInterruptsEnabled = 0x1;
+struct FwStatus {
+	bool ok;          // bit 0 seen set
+	bool readable;    // io.rsmn present and succeeded
+	uint32_t flags;   // last value read
+	uint32_t waitUs;
+};
+FwStatus checkFwStatus(const RegIo &io, uint32_t smnAddr, uint32_t timeoutUs);
+
+// smu_cmn_get_smc_version(): GetDriverIfVersion, then GetSmuVersion (each only if the previous succeeded).
+struct VersionResult {
+	int status;               // kOk only if both succeeded
+	MsgResult ifv, ver;
+	uint32_t driverIfVersion, smuVersion;
+};
+int queryVersions(const RegIo &io, const Mailbox &mb, bool firstSkipPrePoll, uint32_t timeoutUs, VersionResult *r);
 const char *statusName(int s);
 const char *respName(uint32_t resp);
 

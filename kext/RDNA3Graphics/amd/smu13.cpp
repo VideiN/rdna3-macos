@@ -28,10 +28,11 @@ uint32_t pollResp(const RegIo &io, uint32_t respDw, uint32_t timeoutUs, uint32_t
 
 bool isAllowed(uint32_t msg)
 {
-	return msg == kMsgTestMessage || msg == kMsgGetSmuVersion || msg == kMsgGetDriverIfVersion;
+	return msg == kMsgGetSmuVersion || msg == kMsgGetDriverIfVersion;
 }
 
-int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r)
+int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r,
+            bool skipPrePoll)
 {
 	if (!r)
 		return kErrArgs;
@@ -47,14 +48,18 @@ int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, ui
 	if (!timeoutUs)
 		timeoutUs = kDefaultTimeoutUs;
 
-	r->preResp = pollResp(io, mb.respDw, timeoutUs, nullptr);
-	if (r->preResp == kRespNone) {
-		r->status = kErrPreBusy;
-		return r->status;
-	}
-	if (!isDefinedResp(r->preResp)) {
-		r->status = kErrPreUndefined;
-		return r->status;
+	if (skipPrePoll) {
+		r->preResp = io.rreg(io.ctx, mb.respDw);  // recorded only
+	} else {
+		r->preResp = pollResp(io, mb.respDw, timeoutUs, nullptr);
+		if (r->preResp == kRespNone) {
+			r->status = kErrPreBusy;
+			return r->status;
+		}
+		if (!isDefinedResp(r->preResp)) {
+			r->status = kErrPreUndefined;
+			return r->status;
+		}
 	}
 
 	io.wreg(io.ctx, mb.respDw, 0);
@@ -73,6 +78,49 @@ int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, ui
 	}
 	r->out = io.rreg(io.ctx, mb.argDw);
 	r->status = kOk;
+	return kOk;
+}
+
+FwStatus checkFwStatus(const RegIo &io, uint32_t smnAddr, uint32_t timeoutUs)
+{
+	FwStatus f{};
+	if (!io.rsmn || !io.udelay)
+		return f;
+	if (!timeoutUs)
+		timeoutUs = kDefaultTimeoutUs;
+	uint32_t t = 0;
+	for (;;) {
+		uint32_t v = 0;
+		if (!io.rsmn(io.ctx, smnAddr, &v))
+			return f;
+		f.readable = true;
+		f.flags = v;
+		if (v != 0xFFFFFFFFu && (v & kFwFlagsInterruptsEnabled)) {
+			f.ok = true;
+			break;
+		}
+		if (t >= timeoutUs)
+			break;
+		io.udelay(io.ctx, 1000);
+		t += 1000;
+	}
+	f.waitUs = t;
+	return f;
+}
+
+int queryVersions(const RegIo &io, const Mailbox &mb, bool firstSkipPrePoll, uint32_t timeoutUs, VersionResult *r)
+{
+	if (!r)
+		return kErrArgs;
+	*r = VersionResult{};
+	r->status = sendMsg(io, mb, kMsgGetDriverIfVersion, 0, timeoutUs, &r->ifv, firstSkipPrePoll);
+	if (r->status != kOk)
+		return r->status;
+	r->driverIfVersion = r->ifv.out;
+	r->status = sendMsg(io, mb, kMsgGetSmuVersion, 0, timeoutUs, &r->ver, false);
+	if (r->status != kOk)
+		return r->status;
+	r->smuVersion = r->ver.out;
 	return kOk;
 }
 

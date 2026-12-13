@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// RDNA3Graphics — Phases 1.0-2.0. See RDNA3Graphics.hpp.
+// RDNA3Graphics — Phases 1.0-2.1. See RDNA3Graphics.hpp.
 #include "RDNA3Graphics.hpp"
 
 #include <IOKit/IOLib.h>
@@ -18,6 +18,7 @@
 #include "amd/psp13.hpp"
 #include "amd/psp_ucode.hpp"
 #include "amd/smu13.hpp"
+#include "amd/smu_ucode.hpp"
 
 // build/gen/psp_13_0_0_sos_fw.c (tools/bin2c.py, generated at build time from third_party/firmware/navi31)
 extern "C" {
@@ -25,6 +26,11 @@ extern const unsigned char rdna3_psp_13_0_0_sos[];
 extern const unsigned int rdna3_psp_13_0_0_sos_len;
 extern const unsigned int rdna3_psp_13_0_0_sos_crc32;
 extern const char rdna3_psp_13_0_0_sos_sha256[];
+// build/gen/smu_13_0_0_fw.c (same generator)
+extern const unsigned char rdna3_smu_13_0_0[];
+extern const unsigned int rdna3_smu_13_0_0_len;
+extern const unsigned int rdna3_smu_13_0_0_crc32;
+extern const char rdna3_smu_13_0_0_sha256[];
 }
 
 #define LOG(fmt, ...) IOLog("[RDNA3] " fmt "\n", ##__VA_ARGS__)
@@ -101,8 +107,9 @@ bool RDNA3Graphics::start(IOService *provider)
 	if (mmio_ && mmioIdxLock_) {
 		runDiscovery();
 		runHwProbe();   // read-only snapshot before the first GPU write
-		runSmu13();
-		runPsp13();
+		runPsp13();     // sOS (bootloader), or detect an already-alive sOS
+		runPspKm();     // KM ring -> LOAD_TOC -> LOAD_IP_FW(SMC) -> SETUP_TMR (skipped / read-only if already alive)
+		runSmu13();     // check_fw_status -> GetDriverIfVersion -> GetSmuVersion
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
@@ -115,6 +122,13 @@ bool RDNA3Graphics::start(IOService *provider)
 void RDNA3Graphics::stop(IOService *provider)
 {
 	LOG("stop");
+	if (km_.created && mmio_) {
+		// psp_v13_0_ring_destroy(): ring_stop (GFX_CTRL_CMD_ID_DESTROY_RINGS); buffers are ours, nothing to free
+		rdna3::psp13::RingOpResult r{};
+		const int st = rdna3::psp13::ringStop(km_, &r);
+		LOG("stop: PSP KM ring destroy -> %s C2PMSG_64 0x%08x -> 0x%08x", rdna3::psp13::kmStatusName(st),
+		    r.c2p64Before, r.c2p64After);
+	}
 	unmapBars();
 	if (opened_ && pci_) {
 		pci_->close(this);
@@ -575,7 +589,18 @@ void RDNA3Graphics::ioUdelay(void *, uint32_t us) { IODelay(us); }
 void RDNA3Graphics::ioMdelay(void *, uint32_t ms) { IOSleep(ms); }
 bool RDNA3Graphics::ioStage(void *ctx, const uint8_t *d, uint32_t len) { return static_cast<RDNA3Graphics *>(ctx)->stageFw(d, len); }
 
-rdna3::RegIo RDNA3Graphics::makeIo() { return rdna3::RegIo{this, ioRead, ioWrite, ioUdelay, ioMdelay}; }
+rdna3::RegIo RDNA3Graphics::makeIo() { return rdna3::RegIo{this, ioRead, ioWrite, ioUdelay, ioMdelay, ioSmn}; }
+bool RDNA3Graphics::ioSmn(void *ctx, uint32_t a, uint32_t *out) { return static_cast<RDNA3Graphics *>(ctx)->rreg32Smn(a, out); }
+bool RDNA3Graphics::ioVramWrite(void *ctx, uint64_t off, const void *src, uint32_t len)
+{
+	return static_cast<RDNA3Graphics *>(ctx)->vramWrite(off, src, len);
+}
+bool RDNA3Graphics::ioVramRead(void *ctx, uint64_t off, void *dst, uint32_t len)
+{
+	if ((off & 3) || (len & 3) || !dst)
+		return false;
+	return static_cast<RDNA3Graphics *>(ctx)->readVramIndirect(off, static_cast<uint32_t *>(dst), len);
+}
 
 // amdgpu_hdp_generic_flush(): WREG32(flush reg, 0) then nbio get_memsize() as the posting read.
 void RDNA3Graphics::hdpFlush()
@@ -658,15 +683,68 @@ bool RDNA3Graphics::stageFw(const uint8_t *data, uint32_t len)
 	return true;
 }
 
+// Phase 2.1 VRAM writes (KM ring / cmd_resp / fence / SMC payload): BAR0 (WC) dword copy, write barrier, HDP flush,
+// then read the head and tail (up to 256 B each) back through MM_INDEX/MM_DATA. Refused outside
+// [kVramWriteLo, kVramWriteHi) -- in particular the TMR is never touched by the CPU.
+bool RDNA3Graphics::vramWrite(uint64_t off, const void *src, uint32_t len)
+{
+	if (!src || !len || (off & 3) || off < regs::kVramWriteLo || off + len > regs::kVramWriteHi || !bar0_.map ||
+	    off + len > bar0_.size || !hdpFlushDw_) {
+		vramWriteRefused_++;
+		LOG("VRAM WRITE REFUSED: off 0x%llx len 0x%x", off, len);
+		return false;
+	}
+	const uint8_t *data = static_cast<const uint8_t *>(src);
+	volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(bar0_.map->getVirtualAddress() + off);
+	const uint32_t full = len / 4;
+	for (uint32_t i = 0; i < full; i++) {
+		uint32_t w;
+		memcpy(&w, data + 4 * i, 4);
+		p[i] = w;
+	}
+	if (len & 3) {
+		uint32_t w = 0;
+		memcpy(&w, data + 4 * full, len & 3);
+		p[full] = w;
+	}
+	hdpFlush();
+
+	uint32_t back[64];
+	const uint32_t padded = (len + 3) & ~3u;
+	const uint32_t win = padded < sizeof(back) ? padded : (uint32_t)sizeof(back);
+	const uint32_t starts[2] = {0, padded - win};
+	for (uint32_t s0 : starts) {
+		if (!readVramIndirect(off + s0, back, win)) {
+			vramWriteRefused_++;
+			return false;
+		}
+		for (uint32_t i = 0; i < win / 4; i++) {
+			const uint32_t o = s0 + 4 * i;
+			uint32_t want = 0;
+			memcpy(&want, data + o, o + 4 <= len ? 4 : len - o);
+			if (back[i] != want) {
+				LOG("VRAM write read-back mismatch at VRAM 0x%llx: 0x%08x != 0x%08x", off + o, back[i], want);
+				vramWriteRefused_++;
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 void RDNA3Graphics::runSmu13()
 {
-	OSDictionary *d = OSDictionary::withCapacity(20);
+	OSDictionary *d = OSDictionary::withCapacity(24);
 	if (!d)
 		return;
 	const char *err = "none";
-	bool ok = false, testOk = false, testPlus1 = false, golden = false;
-	smu13::MsgResult rt{}, rv{}, ri{};
+	const char *mode = "none";
+	bool ok = false, golden = false, skipFirst = false;
+	smu13::VersionResult vr{};
+	vr.status = smu13::kErrArgs;
+	smu13::FwStatus fs{};
 	smu13::Mailbox mb{};
+	uint32_t respBefore = 0;
 
 	if (bootArgFlag("-rdna3-nosmu")) {
 		err = "skipped (boot-arg -rdna3-nosmu)";
@@ -675,6 +753,18 @@ void RDNA3Graphics::runSmu13()
 	}
 	if (!regsOk_ || !regs_) {
 		err = "no IpRegTable";
+		goto publish;
+	}
+	// Linux talks to the SMU only after the PSP loaded the PMFW (psp_load_smu_fw). Boot #2 (sOS already alive):
+	// the PMFW loaded by boot #1 is still running -> query with the normal pre-poll (Director answer 012 Q2).
+	if (smcLoadedNow_) {
+		mode = "after LOAD_IP_FW(SMC) (SMU_FW_INIT: first message skips pre-poll)";
+		skipFirst = true;
+	} else if (pspAlreadyAlive_) {
+		mode = "sOS already alive (boot #2): PMFW from the previous load, normal pre-poll";
+	} else {
+		err = "skipped: PSP SMC load did not succeed";
+		LOG("smu13: %s", err);
 		goto publish;
 	}
 	if (!resolveExact(*regs_, hwid::kMp1, 0, regs::kMp1C2pmsg66Local, regs::kMp1C2pmsg66Expected, &mb.msgDw) ||
@@ -686,46 +776,256 @@ void RDNA3Graphics::runSmu13()
 	}
 	{
 		const rdna3::RegIo io = makeIo();
-		LOG("smu13: mailbox MSG 0x%x ARG 0x%x RESP 0x%x; RESP before = 0x%x", mb.msgDw, mb.argDw, mb.respDw,
-		    rreg32(mb.respDw));
-		smu13::sendMsg(io, mb, smu13::kMsgTestMessage, 0x12345678u, 0, &rt);
-		LOG("smu13: TestMessage(0x12345678) -> %s resp 0x%x (%s) out 0x%08x pre 0x%x poll %u us", smu13::statusName(rt.status),
-		    rt.resp, smu13::respName(rt.resp), rt.out, rt.preResp, rt.pollUs);
-		smu13::sendMsg(io, mb, smu13::kMsgGetSmuVersion, 0, 0, &rv);
-		LOG("smu13: GetSmuVersion -> %s resp 0x%x out 0x%08x (%u.%u.%u) poll %u us", smu13::statusName(rv.status), rv.resp,
-		    rv.out, (rv.out >> 16) & 0xFF, (rv.out >> 8) & 0xFF, rv.out & 0xFF, rv.pollUs);
-		smu13::sendMsg(io, mb, smu13::kMsgGetDriverIfVersion, 0, 0, &ri);
-		LOG("smu13: GetDriverIfVersion -> %s resp 0x%x out 0x%08x poll %u us", smu13::statusName(ri.status), ri.resp,
-		    ri.out, ri.pollUs);
-		testOk = rt.status == smu13::kOk;
-		testPlus1 = testOk && rt.out == 0x12345679u;
-		ok = testOk && rv.status == smu13::kOk && ri.status == smu13::kOk;
-		golden = ok && rv.out == 0x004e8300u && ri.out == 0x40u;
-		if (!ok) err = "message failed";
+		respBefore = rreg32(mb.respDw);
+		LOG("smu13: mode: %s; mailbox MSG 0x%x ARG 0x%x RESP 0x%x; RESP before = 0x%x", mode, mb.msgDw, mb.argDw,
+		    mb.respDw, respBefore);
+		// smu_v13_0_check_fw_status(): MP1_FIRMWARE_FLAGS.INTERRUPTS_ENABLED (read only, polled up to 2 s)
+		fs = smu13::checkFwStatus(io, regs::kSmnMp1FirmwareFlags, smu13::kDefaultTimeoutUs);
+		LOG("smu13: check_fw_status: SMN 0x%08x = 0x%08x -> %s (waited %u us)", regs::kSmnMp1FirmwareFlags, fs.flags,
+		    fs.ok ? "ready" : (fs.readable ? "NOT READY" : "unreadable"), fs.waitUs);
+		if (!fs.ok) {
+			err = "SMC is not ready (MP1_FIRMWARE_FLAGS bit 0 clear)";
+			goto publish;
+		}
+		smu13::queryVersions(io, mb, skipFirst, 0, &vr);
+		LOG("smu13: GetDriverIfVersion -> %s resp 0x%x (%s) out 0x%08x pre 0x%x%s poll %u us",
+		    smu13::statusName(vr.ifv.status), vr.ifv.resp, smu13::respName(vr.ifv.resp), vr.ifv.out, vr.ifv.preResp,
+		    skipFirst ? " (pre-poll skipped)" : "", vr.ifv.pollUs);
+		LOG("smu13: GetSmuVersion -> %s resp 0x%x (%s) out 0x%08x (%u.%u.%u) pre 0x%x poll %u us",
+		    smu13::statusName(vr.ver.status), vr.ver.resp, smu13::respName(vr.ver.resp), vr.ver.out,
+		    (vr.ver.out >> 16) & 0xFF, (vr.ver.out >> 8) & 0xFF, vr.ver.out & 0xFF, vr.ver.preResp, vr.ver.pollUs);
+		ok = vr.status == smu13::kOk;
+		golden = ok && vr.smuVersion == regs::kGoldenSmuVersion && vr.driverIfVersion == regs::kGoldenSmuIfVersion;
+		if (!ok) err = smu13::statusName(vr.status);
 	}
 
 publish:
-	dictBool(d, "test_ok", testOk);
-	dictNum(d, "test_param", 0x12345678u);
-	dictNum(d, "test_out", rt.out);
-	dictBool(d, "test_out_is_param_plus_1", testPlus1);
-	dictNum(d, "test_resp", rt.resp);
-	dictNum(d, "smu_version", rv.out);
+	dictStr(d, "mode", mode);
+	dictBool(d, "skip_pre_poll_first", skipFirst);
+	dictNum(d, "resp_before", respBefore);
+	dictBool(d, "fw_status_ok", fs.ok);
+	dictNum(d, "fw_flags", fs.flags);
+	dictNum(d, "fw_status_wait_us", fs.waitUs);
+	dictNum(d, "driver_if_version", vr.ifv.out);
+	dictNum(d, "driver_if_resp", vr.ifv.resp);
+	dictNum(d, "driver_if_pre_resp", vr.ifv.preResp);
+	dictNum(d, "smu_version", vr.ver.out);
 	{
 		char v[24];
-		snprintf(v, sizeof(v), "%u.%u.%u", (rv.out >> 16) & 0xFF, (rv.out >> 8) & 0xFF, rv.out & 0xFF);
+		snprintf(v, sizeof(v), "%u.%u.%u", (vr.ver.out >> 16) & 0xFF, (vr.ver.out >> 8) & 0xFF, vr.ver.out & 0xFF);
 		dictStr(d, "smu_version_str", v);
 	}
-	dictNum(d, "smu_version_resp", rv.resp);
-	dictNum(d, "driver_if_version", ri.out);
-	dictNum(d, "driver_if_resp", ri.resp);
+	dictNum(d, "smu_version_resp", vr.ver.resp);
+	dictNum(d, "smu_version_pre_resp", vr.ver.preResp);
 	dictBool(d, "ok", ok);
 	dictBool(d, "golden_match", golden);
 	dictStr(d, "error", err);
-	dictNum(d, "writes", rt.writes + rv.writes + ri.writes);
+	dictNum(d, "writes", vr.ifv.writes + vr.ver.writes);
 	setProperty("RDNA3Smu13", d);
 	d->release();
 	LOG("smu13 done: ok=%d golden_match=%d (%s)", ok, golden, err);
+}
+
+// Phase 2.1: KM ring -> LOAD_TOC -> LOAD_IP_FW(SMC) -> SETUP_TMR (psp_hw_start order for MP0 13.0.0).
+void RDNA3Graphics::runPspKm()
+{
+	OSDictionary *dRing = OSDictionary::withCapacity(16), *dTmr = OSDictionary::withCapacity(24),
+	             *dSmu = OSDictionary::withCapacity(20);
+	if (!dRing || !dTmr || !dSmu) {
+		if (dRing) dRing->release();
+		if (dTmr) dTmr->release();
+		if (dSmu) dSmu->release();
+		return;
+	}
+	using namespace rdna3::psp13;
+	const char *err = "none";
+	KmResult r{};
+	r.status = kKmErrArgs;
+	r.failedStage = kStageNone;
+	psp::SosImage *img = nullptr;
+	smuucode::SmcImage *smc = nullptr;
+	const psp::Component *toc = nullptr;
+	uint32_t smcCrc = 0, sosCrc = 0, c2p64Now = 0, c2p67Now = 0, c2p81Now = 0;
+	bool smcCrcOk = false, skipped = false;
+	uint64_t fbOffset = 0;
+	RingRegs rr{};
+	uint32_t fbOffDw = 0;
+
+	const uint8_t *sosFw = rdna3_psp_13_0_0_sos;
+	const uint32_t sosLen = rdna3_psp_13_0_0_sos_len;
+	const uint8_t *smcFw = rdna3_smu_13_0_0;
+	const uint32_t smcLen = rdna3_smu_13_0_0_len;
+
+	if (!regsOk_ || !regs_) {
+		err = "no IpRegTable";
+		goto publish;
+	}
+	if (!resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg64Local, regs::kMp0C2pmsg64Expected, &rr.c2p64) ||
+	    !resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg67Local, regs::kMp0C2pmsg67Expected, &rr.c2p67) ||
+	    !resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg69Local, regs::kMp0C2pmsg69Expected, &rr.c2p69) ||
+	    !resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg70Local, regs::kMp0C2pmsg70Expected, &rr.c2p70) ||
+	    !resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg71Local, regs::kMp0C2pmsg71Expected, &rr.c2p71) ||
+	    !resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg81Local, regs::kMp0C2pmsg81Expected, &rr.c2p81) ||
+	    !resolveExact(*regs_, hwid::kMmhub, 0, regs::kMmhubFbOffsetLocal, regs::kMmhubFbOffsetExpected, &fbOffDw)) {
+		err = "MP0 ring / MMHUB offset check failed";
+		goto publish;
+	}
+	c2p64Now = rreg32(rr.c2p64);
+	c2p67Now = rreg32(rr.c2p67);
+	c2p81Now = rreg32(rr.c2p81);
+	fbOffset = (uint64_t)rreg32(fbOffDw) << 24;
+	LOG("pspkm: before: C2PMSG_64 0x%08x C2PMSG_67 0x%08x C2PMSG_81 0x%08x MMMC_VM_FB_OFFSET<<24 0x%llx", c2p64Now,
+	    c2p67Now, c2p81Now, fbOffset);
+	if (bootArgFlag("-rdna3-nopsp")) {
+		err = "skipped (boot-arg -rdna3-nopsp)";
+		skipped = true;
+		goto publish;
+	}
+	if (pspAlreadyAlive_) {
+		err = "skipped: sOS already alive at start (read-only path, 0 PSP writes)";
+		skipped = true;
+		LOG("pspkm: %s", err);
+		goto publish;
+	}
+	if (!pspSosOk_ || !fbBase_ || !hdpFlushDw_) {
+		err = "skipped: sOS load did not succeed";
+		skipped = true;
+		goto publish;
+	}
+
+	// embedded firmware: build-time CRC, containers
+	sosCrc = psp::crc32(sosFw, sosLen);
+	smcCrc = psp::crc32(smcFw, smcLen);
+	smcCrcOk = smcCrc == rdna3_smu_13_0_0_crc32;
+	LOG("pspkm: embedded smu_13_0_0.bin %u bytes crc32 0x%08x (build 0x%08x) %s sha256 %s", smcLen, smcCrc,
+	    rdna3_smu_13_0_0_crc32, smcCrcOk ? "OK" : "MISMATCH", rdna3_smu_13_0_0_sha256);
+	if (!smcCrcOk || sosCrc != rdna3_psp_13_0_0_sos_crc32) {
+		err = "embedded firmware CRC mismatch";
+		goto publish;
+	}
+	img = static_cast<psp::SosImage *>(IOMalloc(sizeof(psp::SosImage)));
+	smc = static_cast<smuucode::SmcImage *>(IOMalloc(sizeof(smuucode::SmcImage)));
+	if (!img || !smc || psp::parseSos(sosFw, sosLen, img) != psp::kOk || !(toc = img->find(psp::kTypeToc)) ||
+	    smuucode::parseSmc(smcFw, smcLen, smc) != smuucode::kOk) {
+		err = "firmware container parse failed";
+		if (smc) LOG("pspkm: smc parse: %s", smuucode::statusName(smc->status));
+		goto publish;
+	}
+	LOG("pspkm: TOC %u B (fw 0x%x); SMC header v%u.%u ucode_version 0x%08x payload %u B @%u", toc->sizeBytes,
+	    toc->version, smc->hdrMajor, smc->hdrMinor, smc->ucodeVersion, smc->payloadSize(), smc->payloadOffset());
+
+	// write allowlist: only the upstream ring registers (dynamic offsets checked above)
+	if (!allowWrite(rr.c2p64) || !allowWrite(rr.c2p67) || !allowWrite(rr.c2p69) || !allowWrite(rr.c2p70) ||
+	    !allowWrite(rr.c2p71)) {
+		err = "write allowlist full";
+		goto publish;
+	}
+	if (regs::kTmrVramOffset + regs::kTmrMax > bar0_.size) {
+		err = "BAR0 too small for the layout";
+		goto publish;
+	}
+	km_ = KmRing{};
+	km_.io = makeIo();
+	km_.mem = VramIo{this, ioVramWrite, ioVramRead};
+	km_.regs = rr;
+	km_.lay = KmLayout{fbBase_, fbOffset, regs::kPspRingVramOffset, regs::kPspCmdVramOffset, regs::kPspFenceVramOffset,
+	                   regs::kSmcFwVramOffset, regs::kSmcFwMax, regs::kTmrVramOffset, regs::kTmrMax};
+	{
+		const psp13::FwSink tocSink{this, ioStage};  // psp_copy_fw() into fw_pri (VRAM+2 MiB)
+		runKm(km_, sosFw + toc->fileOffset, toc->sizeBytes, tocSink, fbBase_ + regs::kPspFwBufVramOffset,
+		      smcFw + smc->payloadOffset(), smc->payloadSize(), kOrderUpstream, &r);
+	}
+	smcLoadedNow_ = r.smcOk;
+	if (r.status != kKmOk) err = kmStatusName(r.status);
+	LOG("pspkm: ring %s (C2PMSG_64 0x%08x -> 0x%08x, %u us) ring MC 0x%llx", r.ringOk ? "OK" : "FAILED",
+	    r.ring.c2p64Before, r.ring.c2p64After, r.ring.waitUs, fbBase_ + regs::kPspRingVramOffset);
+	{
+		const CmdRecord *recs[3] = {&r.toc, &r.smc, &r.tmr};
+		for (const CmdRecord *c : recs)
+			if (c->sent || c->status)
+				LOG("pspkm: %-10s %s fence %u/%u resp.status 0x%08x wptr %u->%u frame %u wait %u us "
+				    "(resp fw_addr 0x%08x%08x tmr_size 0x%x)",
+				    gfxCmdName(c->cmdId), kmStatusName(c->status), c->fenceSeen, c->fenceExpected, c->respStatus,
+				    c->wptrBefore, c->wptrAfter, c->frame, c->waitUs, c->respFwAddrHi, c->respFwAddrLo,
+				    c->respTmrSize);
+	}
+	LOG("pspkm: result %s failed_stage %s tmr_size 0x%x tmr_mc 0x%llx tmr_pa 0x%llx writes %u vram_refused %u",
+	    kmStatusName(r.status), stageName(r.failedStage), r.tmrSize, r.tmrMc, r.tmrPa, km_.writes, vramWriteRefused_);
+
+publish:
+	{
+		const uint32_t c2p64End = rr.c2p64 ? rreg32(rr.c2p64) : 0, c2p67End = rr.c2p67 ? rreg32(rr.c2p67) : 0;
+		// RDNA3PspRing
+		dictBool(dRing, "ok", r.ringOk);
+		dictBool(dRing, "skipped", skipped);
+		dictBool(dRing, "already_alive", pspAlreadyAlive_);
+		dictStr(dRing, "status", skipped ? "skipped" : kmStatusName(r.ring.status));
+		dictStr(dRing, "error", err);
+		dictNum(dRing, "c2p64_initial", c2p64Now);
+		dictNum(dRing, "c2p67_initial", c2p67Now);
+		dictNum(dRing, "c2p81", c2p81Now);
+		dictNum(dRing, "c2p64_before_create", r.ring.c2p64Before);
+		dictNum(dRing, "c2p64_after_create", r.ring.c2p64After);
+		dictNum(dRing, "c2p64_final", c2p64End);
+		dictNum(dRing, "c2p67_final", c2p67End);
+		dictNum(dRing, "create_wait_us", r.ring.waitUs);
+		dictNum(dRing, "ring_mc_addr", fbBase_ + regs::kPspRingVramOffset, 64);
+		dictNum(dRing, "ring_size", kRingSize);
+		dictNum(dRing, "cmd_mc_addr", fbBase_ + regs::kPspCmdVramOffset, 64);
+		dictNum(dRing, "fence_mc_addr", fbBase_ + regs::kPspFenceVramOffset, 64);
+		dictNum(dRing, "fence_value", km_.fenceValue);
+		dictNum(dRing, "reg_writes", km_.writes);
+		dictNum(dRing, "vram_write_refused", vramWriteRefused_);
+		dictNum(dRing, "refused_writes", refusedWrites_);
+		dictStr(dRing, "failed_stage", stageName(r.failedStage));
+		// RDNA3PspTmr (LOAD_TOC + SETUP_TMR)
+		dictBool(dTmr, "ok", r.tmrOk);
+		dictBool(dTmr, "skipped", skipped);
+		dictBool(dTmr, "toc_ok", r.tocOk);
+		dictStr(dTmr, "toc_status", kmStatusName(r.toc.status));
+		dictNum(dTmr, "toc_size", r.tocSize);
+		dictNum(dTmr, "toc_mc_addr", r.tocMc, 64);
+		dictNum(dTmr, "toc_resp_status", r.toc.respStatus);
+		dictNum(dTmr, "toc_fence", r.toc.fenceSeen);
+		dictNum(dTmr, "toc_wait_us", r.toc.waitUs);
+		dictNum(dTmr, "tmr_size", r.tmrSize);
+		dictBool(dTmr, "tmr_size_golden_match", r.tmrSize == regs::kGoldenTmrSize);
+		dictNum(dTmr, "tmr_mc_addr", r.tmrMc, 64);
+		dictNum(dTmr, "tmr_system_phy_addr", r.tmrPa, 64);
+		dictNum(dTmr, "fb_offset", fbOffset, 64);
+		dictStr(dTmr, "setup_status", kmStatusName(r.tmr.status));
+		dictBool(dTmr, "setup_sent", r.tmr.sent);
+		dictNum(dTmr, "setup_resp_status", r.tmr.respStatus);
+		dictNum(dTmr, "setup_fence", r.tmr.fenceSeen);
+		dictNum(dTmr, "setup_wait_us", r.tmr.waitUs);
+		dictStr(dTmr, "order", "ring,LOAD_TOC,LOAD_IP_FW(SMC),SETUP_TMR");
+		// RDNA3PspLoadSmu (LOAD_IP_FW, GFX_FW_TYPE_SMU)
+		dictBool(dSmu, "ok", r.smcOk);
+		dictBool(dSmu, "skipped", skipped);
+		dictStr(dSmu, "status", kmStatusName(r.smc.status));
+		dictBool(dSmu, "sent", r.smc.sent);
+		dictNum(dSmu, "resp_status", r.smc.respStatus);
+		dictNum(dSmu, "fence", r.smc.fenceSeen);
+		dictNum(dSmu, "fence_expected", r.smc.fenceExpected);
+		dictNum(dSmu, "wait_us", r.smc.waitUs);
+		dictNum(dSmu, "fw_type", kGfxFwTypeSmu);
+		dictNum(dSmu, "fw_mc_addr", r.smcMc, 64);
+		dictNum(dSmu, "fw_size", r.smcSize);
+		dictNum(dSmu, "resp_fw_addr_lo", r.smc.respFwAddrLo);
+		dictNum(dSmu, "resp_fw_addr_hi", r.smc.respFwAddrHi);
+		dictNum(dSmu, "ucode_version", smc ? smc->ucodeVersion : 0);
+		dictNum(dSmu, "file_crc32", smcCrc);
+		dictBool(dSmu, "file_crc_ok", smcCrcOk);
+	}
+	setProperty("RDNA3PspRing", dRing);
+	setProperty("RDNA3PspTmr", dTmr);
+	setProperty("RDNA3PspLoadSmu", dSmu);
+	dRing->release();
+	dTmr->release();
+	dSmu->release();
+	if (img) IOFree(img, sizeof(psp::SosImage));
+	if (smc) IOFree(smc, sizeof(smuucode::SmcImage));
+	LOG("pspkm done: ring=%d toc=%d smc=%d tmr=%d (%s)", r.ringOk, r.tocOk, r.smcOk, r.tmrOk, err);
 }
 
 void RDNA3Graphics::runPsp13()
@@ -741,7 +1041,7 @@ void RDNA3Graphics::runPsp13()
 	psp::SosImage *img = nullptr;
 	psp13::LoadResult res{};
 	res.errorStep = -1;
-	bool ok = false, coherent = false, crcOk = false;
+	bool ok = false, coherent = false, crcOk = false, coherenceSkipped = false;
 	uint32_t crc = 0, coherenceBad = 0xFFFFFFFFu;
 	uint64_t fbBase = 0, fbTop = 0, mc = 0;
 	psp13::Regs pr{};
@@ -805,13 +1105,20 @@ void RDNA3Graphics::runPsp13()
 		err = "unexpected MMHUB FB location";
 		goto publish;
 	}
+	fbBase_ = fbBase;
 
-	// 4. BAR0 -> VRAM coherence (pattern through BAR0 + HDP flush, read back through MM_INDEX)
-	coherent = bar0VramCoherent(regs::kPspFwBufVramOffset, &coherenceBad);
-	LOG("psp13: BAR0/VRAM coherence at VRAM+0x%llx: %s", regs::kPspFwBufVramOffset, coherent ? "OK" : "FAILED");
-	if (!coherent) {
-		err = "BAR0/VRAM coherence check failed";
-		goto publish;
+	// 4. BAR0 -> VRAM coherence (pattern through BAR0 + HDP flush, read back through MM_INDEX).
+	//    Skipped when the sOS is already alive (boot #2 without a GPU reset): that path writes nothing at all.
+	if (rreg32(pr.c2p81) != 0) {
+		coherenceSkipped = true;
+		LOG("psp13: sOS already alive (C2PMSG_81 0x%08x): read-only path, no VRAM / HDP / PSP writes", rreg32(pr.c2p81));
+	} else {
+		coherent = bar0VramCoherent(regs::kPspFwBufVramOffset, &coherenceBad);
+		LOG("psp13: BAR0/VRAM coherence at VRAM+0x%llx: %s", regs::kPspFwBufVramOffset, coherent ? "OK" : "FAILED");
+		if (!coherent) {
+			err = "BAR0/VRAM coherence check failed";
+			goto publish;
+		}
 	}
 
 	// 5. bootloader sequence
@@ -845,6 +1152,8 @@ void RDNA3Graphics::runPsp13()
 			}
 		}
 		ok = res.status == psp13::kOk && res.sosAlive != 0;
+		pspSosOk_ = ok;
+		pspAlreadyAlive_ = res.alreadyAlive;
 		if (res.status != psp13::kOk) err = psp13::statusName(res.status);
 		else if (!res.sosAlive) err = "sOS not alive";
 		LOG("psp13: result %s error_step %d steps %u/%u already_alive %d C2PMSG_81 0x%08x C2PMSG_58 0x%08x "
@@ -873,6 +1182,7 @@ publish:
 	dictNum(d, "fb_base", fbBase, 64);
 	dictNum(d, "fw_buf_vram_offset", regs::kPspFwBufVramOffset, 64);
 	dictBool(d, "bar0_vram_coherent", coherent);
+	dictBool(d, "coherence_skipped_already_alive", coherenceSkipped);
 	dictNum(d, "fw_crc32", crc);
 	dictBool(d, "fw_crc_ok", crcOk);
 	dictNum(d, "fw_len", fwLen);

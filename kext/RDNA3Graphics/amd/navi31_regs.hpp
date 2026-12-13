@@ -147,6 +147,39 @@ constexpr uint64_t kExpectedVramStart = 0x8000000000ull;
 constexpr uint64_t kPspFwBufVramOffset = 0x00200000ull;
 constexpr uint32_t kPspFwBufSize = 0x00100000u;
 
+// ---- Phase 2.1: PSP 13.0.0 KM ring registers (psp_v13_0_ring_create/stop/get_wptr/set_wptr, bare-metal branch) --
+// mp_13_0_0_offset.h, BASE_IDX 0; MP0 base[0] = 0x16000:
+//   C2PMSG_64 0x0080 -> 0x16080 (ring cmd/response), C2PMSG_67 0x0083 -> 0x16083 (KM wptr, DWORDs),
+//   C2PMSG_69 0x0085 -> 0x16085 (ring MC lo), C2PMSG_70 0x0086 -> 0x16086 (ring MC hi), C2PMSG_71 0x0087 -> 0x16087 (size)
+constexpr uint32_t kMp0C2pmsg64Local = 0x0080, kMp0C2pmsg64Expected = 0x16080;
+constexpr uint32_t kMp0C2pmsg67Local = 0x0083, kMp0C2pmsg67Expected = 0x16083;
+constexpr uint32_t kMp0C2pmsg69Local = 0x0085, kMp0C2pmsg69Expected = 0x16085;
+constexpr uint32_t kMp0C2pmsg70Local = 0x0086, kMp0C2pmsg70Expected = 0x16086;
+constexpr uint32_t kMp0C2pmsg71Local = 0x0087, kMp0C2pmsg71Expected = 0x16087;
+// mmhub_v3_0_get_mc_fb_offset(): RREG32_SOC15(MMHUB, 0, regMMMC_VM_FB_OFFSET) << 24 = vm_manager.vram_base_offset
+// (gmc_v11_0_vram_gtt_location, bare metal). mmhub_3_0_0_offset.h regMMMC_VM_FB_OFFSET 0x08d7, BASE_IDX 0;
+// MMHUB base[0] 0x1A000 -> 0x1A8D7. Used for SETUP_TMR system_phy_addr (amdgpu_gmc_vram_mc2pa). Read only.
+constexpr uint32_t kMmhubFbOffsetLocal = 0x08d7, kMmhubFbOffsetExpected = 0x1A8D7;
+
+// VRAM layout for Phase 2.1 (all inside the 1 GiB BAR0 window; approved in Director answer 012 Q3):
+//   [2 MiB, 3 MiB)            fw_pri (PSP_1_MEG)           kPspFwBufVramOffset
+//   3 MiB / +4 KiB / +8 KiB   KM ring / cmd_resp / fence   (4 KiB each, PAGE aligned like amdgpu_bo_create_kernel)
+//   [4 MiB, 8 MiB)            SMC ucode (fw_buf, PAGE aligned)
+//   [16 MiB, 64 MiB)          TMR (PSP_TMR_ALIGNMENT; size from LOAD_TOC, golden 0x1300000) -- never CPU-written
+// CPU writes to VRAM are refused outside [kVramWriteLo, kVramWriteHi).
+constexpr uint64_t kPspRingVramOffset = 0x00300000ull;
+constexpr uint64_t kPspCmdVramOffset = 0x00301000ull;
+constexpr uint64_t kPspFenceVramOffset = 0x00302000ull;
+constexpr uint64_t kSmcFwVramOffset = 0x00400000ull;
+constexpr uint32_t kSmcFwMax = 0x00400000u;
+constexpr uint64_t kTmrVramOffset = 0x01000000ull;
+constexpr uint32_t kTmrMax = 0x03000000u;
+constexpr uint64_t kVramWriteLo = 0x00200000ull, kVramWriteHi = 0x00800000ull;
+// smu_v13_0_check_fw_status(): SMN MP1_Public | smnMP1_FIRMWARE_FLAGS (kSmnMp1FirmwareFlags above), bit 0.
+constexpr uint32_t kGoldenSmuVersion = 0x004e8300u;     // amdgpu_firmware_info.txt SMC 78.131.0
+constexpr uint32_t kGoldenSmuIfVersion = 0x00000040u;   // dmesg "smu fw if version = 0x00000040"
+constexpr uint32_t kGoldenTmrSize = 0x01300000u;        // dmesg "reserve 0x1300000 ... for PSP TMR"
+
 constexpr uint16_t kPciVendorAmd   = 0x1002;
 constexpr uint16_t kPciDeviceNavi31 = 0x744C;
 

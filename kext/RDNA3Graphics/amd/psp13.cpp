@@ -179,5 +179,318 @@ const char *cmdName(uint32_t cmd)
 	}
 }
 
+// =================================================================================================================
+// Phase 2.1: KM ring
+// =================================================================================================================
+namespace {
+static_assert(kRingSize == kFenceBufSize && kRingSize == kCmdBufSize, "one zero page serves all three buffers");
+const uint8_t kZeroPage[kRingSize] = {};
+
+// psp_wait_for(reg, val, mask): poll until (reg & mask) == val
+bool waitMasked(const RegIo &io, uint32_t dw, uint32_t want, uint32_t mask, uint32_t timeoutUs, uint32_t *last,
+                uint32_t *usedUs)
+{
+	uint32_t t = 0;
+	uint32_t v = io.rreg(io.ctx, dw);
+	while ((v & mask) != want && t < timeoutUs) {
+		io.udelay(io.ctx, kPollStepUs);
+		t += kPollStepUs;
+		v = io.rreg(io.ctx, dw);
+	}
+	if (last) *last = v;
+	if (usedUs) *usedUs = t;
+	return (v & mask) == want;
+}
+
+inline uint32_t lo32(uint64_t v) { return (uint32_t)v; }
+inline uint32_t hi32(uint64_t v) { return (uint32_t)(v >> 32); }
+inline bool aligned(uint64_t v, uint64_t a) { return (v & (a - 1)) == 0; }
+inline bool disjoint(uint64_t a, uint64_t al, uint64_t b, uint64_t bl) { return a + al <= b || b + bl <= a; }
+
+void wr(KmRing &k, uint32_t dw, uint32_t v)
+{
+	k.io.wreg(k.io.ctx, dw, v);
+	k.writes++;
+}
+
+bool layoutOk(const KmRing &k)
+{
+	const KmLayout &l = k.lay;
+	if (!k.io.valid() || !k.mem.valid() || !l.fbBase || !aligned(l.fbBase, 1ull << 24))
+		return false;
+	if (!aligned(l.ringOff, 0x1000) || !aligned(l.cmdOff, 0x1000) || !aligned(l.fenceOff, 0x1000) ||
+	    !aligned(l.smcOff, 0x1000) || !aligned(l.tmrOff, kTmrAlignment) || !l.smcMax || !l.tmrMax)
+		return false;
+	const uint64_t r[5][2] = {{l.ringOff, kRingSize}, {l.cmdOff, kCmdBufSize}, {l.fenceOff, kFenceBufSize},
+	                          {l.smcOff, l.smcMax}, {l.tmrOff, l.tmrMax}};
+	for (int i = 0; i < 5; i++)
+		for (int j = i + 1; j < 5; j++)
+			if (!disjoint(r[i][0], r[i][1], r[j][0], r[j][1]))
+				return false;
+	return true;
+}
+}  // namespace
+
+void prepLoadToc(uint32_t cmd[kCmdDw], uint64_t tocMc, uint32_t size)
+{
+	for (uint32_t i = 0; i < kCmdDw; i++) cmd[i] = 0;
+	cmd[kCmdDwCmdId] = kGfxCmdLoadToc;
+	cmd[kCmdDwCmd + 0] = lo32(tocMc);
+	cmd[kCmdDwCmd + 1] = hi32(tocMc);
+	cmd[kCmdDwCmd + 2] = size;
+}
+
+void prepLoadIpFw(uint32_t cmd[kCmdDw], uint64_t fwMc, uint32_t size, uint32_t fwType)
+{
+	for (uint32_t i = 0; i < kCmdDw; i++) cmd[i] = 0;
+	cmd[kCmdDwCmdId] = kGfxCmdLoadIpFw;
+	cmd[kCmdDwCmd + 0] = lo32(fwMc);
+	cmd[kCmdDwCmd + 1] = hi32(fwMc);
+	cmd[kCmdDwCmd + 2] = size;
+	cmd[kCmdDwCmd + 3] = fwType;
+}
+
+void prepSetupTmr(uint32_t cmd[kCmdDw], uint64_t tmrMc, uint32_t size, uint64_t tmrPa)
+{
+	for (uint32_t i = 0; i < kCmdDw; i++) cmd[i] = 0;
+	cmd[kCmdDwCmdId] = kGfxCmdSetupTmr;
+	cmd[kCmdDwCmd + 0] = lo32(tmrMc);
+	cmd[kCmdDwCmd + 1] = hi32(tmrMc);
+	cmd[kCmdDwCmd + 2] = size;
+	cmd[kCmdDwCmd + 3] = kTmrFlagVirtPhyAddr;
+	cmd[kCmdDwCmd + 4] = lo32(tmrPa);
+	cmd[kCmdDwCmd + 5] = hi32(tmrPa);
+}
+
+int ringCreate(KmRing &k, RingOpResult *r)
+{
+	RingOpResult tmp{};
+	if (!r) r = &tmp;
+	*r = RingOpResult{};
+	if (!layoutOk(k))
+		return r->status = kKmErrArgs;
+	if (k.io.rreg(k.io.ctx, k.regs.c2p81) == 0)
+		return r->status = kKmErrSosNotAlive;
+
+	// fresh ring / fence / command memory (amdgpu_bo_create_kernel + psp_load_fw memset(fence_buf, 0))
+	if (!k.mem.write(k.mem.ctx, k.lay.ringOff, kZeroPage, kRingSize) ||
+	    !k.mem.write(k.mem.ctx, k.lay.fenceOff, kZeroPage, kFenceBufSize) ||
+	    !k.mem.write(k.mem.ctx, k.lay.cmdOff, kZeroPage, kCmdBufSize))
+		return r->status = kKmErrMem;
+
+	uint32_t used = 0;
+	if (!waitMasked(k.io, k.regs.c2p64, kTosRespFlag, kTosRespMask, kRingWaitUs, &r->c2p64Before, &used))
+		return r->status = kKmErrNotReady;
+
+	const uint64_t mc = k.lay.fbBase + k.lay.ringOff;
+	wr(k, k.regs.c2p69, lo32(mc));
+	wr(k, k.regs.c2p70, hi32(mc));
+	wr(k, k.regs.c2p71, kRingSize);
+	wr(k, k.regs.c2p64, kRingTypeKm << 16);
+	k.io.mdelay(k.io.ctx, kSosHandshakeDelayMs);
+	if (!waitMasked(k.io, k.regs.c2p64, kTosRespFlag, kTosRespMask, kRingWaitUs, &r->c2p64After, &r->waitUs))
+		return r->status = kKmErrRingResp;
+	k.created = true;
+	k.fenceValue = 0;
+	return r->status = kKmOk;
+}
+
+int ringStop(KmRing &k, RingOpResult *r)
+{
+	RingOpResult tmp{};
+	if (!r) r = &tmp;
+	*r = RingOpResult{};
+	if (!k.io.valid())
+		return r->status = kKmErrArgs;
+	r->c2p64Before = k.io.rreg(k.io.ctx, k.regs.c2p64);
+	wr(k, k.regs.c2p64, kCtrlDestroyRings);
+	k.io.mdelay(k.io.ctx, kSosHandshakeDelayMs);
+	const bool ok = waitMasked(k.io, k.regs.c2p64, kTosRespFlag, kTosRespMask, kRingWaitUs, &r->c2p64After, &r->waitUs);
+	k.created = false;
+	return r->status = ok ? kKmOk : kKmErrRingResp;
+}
+
+int submitCmd(KmRing &k, const uint32_t cmd[kCmdDw], uint32_t timeoutUs, CmdRecord *rec)
+{
+	CmdRecord tmp{};
+	if (!rec) rec = &tmp;
+	*rec = CmdRecord{};
+	if (!cmd || !k.created || !layoutOk(k))
+		return rec->status = kKmErrArgs;
+	if (!timeoutUs)
+		timeoutUs = kCmdTimeoutUs;
+	rec->cmdId = cmd[kCmdDwCmdId];
+
+	// psp_cmd_submit_buf(): memset(cmd_resp_buf, 0, 4 KiB); memcpy(cmd_resp_buf, cmd, 1024)
+	if (!k.mem.write(k.mem.ctx, k.lay.cmdOff, kZeroPage, kCmdBufSize) ||
+	    !k.mem.write(k.mem.ctx, k.lay.cmdOff, cmd, kCmdRespSize))
+		return rec->status = kKmErrMem;
+
+	// psp_ring_cmd_submit()
+	const uint32_t ringDw = kRingSize / 4, frameDw = kFrameSize / 4;
+	const uint32_t wptr = k.io.rreg(k.io.ctx, k.regs.c2p67);
+	rec->wptrBefore = wptr;
+	const uint32_t frame = (wptr % ringDw == 0) ? 0 : wptr / frameDw;
+	rec->frame = frame;
+	if (frame >= kRingSize / kFrameSize)
+		return rec->status = kKmErrWptr;
+	const uint32_t index = k.fenceValue + 1;
+	const uint64_t cmdMc = k.lay.fbBase + k.lay.cmdOff, fenceMc = k.lay.fbBase + k.lay.fenceOff;
+	uint32_t fr[kFrameSize / 4] = {};
+	fr[kFrDwCmdLo] = lo32(cmdMc);
+	fr[kFrDwCmdHi] = hi32(cmdMc);
+	fr[kFrDwCmdSize] = 0;  // Linux leaves cmd_buf_size 0
+	fr[kFrDwFenceLo] = lo32(fenceMc);
+	fr[kFrDwFenceHi] = hi32(fenceMc);
+	fr[kFrDwFenceValue] = index;
+	if (!k.mem.write(k.mem.ctx, k.lay.ringOff + (uint64_t)frame * kFrameSize, fr, kFrameSize))  // + HDP flush
+		return rec->status = kKmErrMem;
+	k.fenceValue = index;
+	rec->fenceExpected = index;
+	rec->wptrAfter = (wptr + frameDw) % ringDw;
+	wr(k, k.regs.c2p67, rec->wptrAfter);
+	rec->sent = true;
+
+	// wait for the fence
+	uint32_t t = 0, fence = 0;
+	for (;;) {
+		if (!k.mem.read(k.mem.ctx, k.lay.fenceOff, &fence, 4))
+			return rec->status = kKmErrMem;
+		if (fence == index || t >= timeoutUs)
+			break;
+		k.io.udelay(k.io.ctx, kFencePollUs);
+		t += kFencePollUs;
+	}
+	rec->fenceSeen = fence;
+	rec->waitUs = t;
+
+	uint32_t resp[8] = {};
+	if (!k.mem.read(k.mem.ctx, k.lay.cmdOff + kCmdDwResp * 4, resp, sizeof(resp)))
+		return rec->status = kKmErrMem;
+	rec->respStatus = resp[kRespDwStatus];
+	rec->respFwAddrLo = resp[kRespDwFwAddrLo];
+	rec->respFwAddrHi = resp[kRespDwFwAddrHi];
+	rec->respTmrSize = resp[kRespDwTmrSize];
+	if (fence != index)
+		return rec->status = kKmErrFenceTimeout;
+	if (rec->respStatus != 0)
+		return rec->status = kKmErrRespStatus;
+	return rec->status = kKmOk;
+}
+
+int runKm(KmRing &k, const uint8_t *toc, uint32_t tocLen, const FwSink &tocSink, uint64_t tocMc, const uint8_t *smc,
+          uint32_t smcLen, Order order, KmResult *res)
+{
+	if (!res)
+		return kKmErrArgs;
+	*res = KmResult{};
+	res->failedStage = kStageNone;
+	auto fail = [&](int st, int stage) {
+		res->status = st;
+		res->failedStage = stage;
+		res->writes = k.writes;
+		return st;
+	};
+	if (!layoutOk(k) || !tocSink.stage || !tocMc || !aligned(tocMc, 0x1000))
+		return fail(kKmErrArgs, kStageNone);
+	if (!toc || !tocLen || tocLen > psp::kPsp1Meg || !smc || !smcLen || smcLen > k.lay.smcMax || (smcLen & 3))
+		return fail(kKmErrPayload, kStageNone);
+
+	res->c2p64Initial = k.io.rreg(k.io.ctx, k.regs.c2p64);
+	res->c2p67Initial = k.io.rreg(k.io.ctx, k.regs.c2p67);
+	res->c2p81 = k.io.rreg(k.io.ctx, k.regs.c2p81);
+	res->tocMc = tocMc;
+	res->tocSize = tocLen;
+	res->smcMc = k.lay.fbBase + k.lay.smcOff;
+	res->smcSize = smcLen;
+	res->tmrMc = k.lay.fbBase + k.lay.tmrOff;
+	res->tmrPa = res->tmrMc - k.lay.fbBase + k.lay.fbOffset;
+
+	// 1. ring
+	if (ringCreate(k, &res->ring) != kKmOk)
+		return fail(res->ring.status, kStageRing);
+	res->ringOk = true;
+
+	// 2. LOAD_TOC (psp_load_toc: psp_copy_fw(toc) into fw_pri, then the command)
+	uint32_t cmd[kCmdDw];
+	if (!tocSink.stage(tocSink.ctx, toc, tocLen))
+		return fail(kKmErrMem, kStageToc);
+	prepLoadToc(cmd, tocMc, tocLen);
+	if (submitCmd(k, cmd, 0, &res->toc) != kKmOk)
+		return fail(res->toc.status, kStageToc);
+	res->tmrSize = res->toc.respTmrSize;
+	if (!res->tmrSize || (res->tmrSize & 0xFFF) || res->tmrSize > k.lay.tmrMax)
+		return fail(kKmErrTmrSize, kStageToc);
+	res->tocOk = true;
+
+	auto loadSmc = [&]() -> int {
+		if (!k.mem.write(k.mem.ctx, k.lay.smcOff, smc, smcLen))
+			return fail(kKmErrMem, kStageSmc);
+		prepLoadIpFw(cmd, res->smcMc, smcLen, kGfxFwTypeSmu);
+		if (submitCmd(k, cmd, 0, &res->smc) != kKmOk)
+			return fail(res->smc.status, kStageSmc);
+		res->smcOk = true;
+		return kKmOk;
+	};
+	auto setupTmr = [&]() -> int {
+		prepSetupTmr(cmd, res->tmrMc, res->tmrSize, res->tmrPa);
+		if (submitCmd(k, cmd, 0, &res->tmr) != kKmOk)
+			return fail(res->tmr.status, kStageTmr);
+		res->tmrOk = true;
+		return kKmOk;
+	};
+	if (order == kOrderUpstream) {
+		if (loadSmc() != kKmOk) return res->status;
+		if (setupTmr() != kKmOk) return res->status;
+	} else {
+		if (setupTmr() != kKmOk) return res->status;
+		if (loadSmc() != kKmOk) return res->status;
+	}
+	res->status = kKmOk;
+	res->writes = k.writes;
+	return kKmOk;
+}
+
+const char *kmStatusName(int s)
+{
+	switch (s) {
+	case kKmOk: return "ok";
+	case kKmErrArgs: return "bad-args";
+	case kKmErrNotReady: return "tos-not-ready";
+	case kKmErrRingResp: return "ring-response";
+	case kKmErrMem: return "vram-access";
+	case kKmErrWptr: return "wptr-out-of-ring";
+	case kKmErrFenceTimeout: return "fence-timeout";
+	case kKmErrRespStatus: return "resp-status";
+	case kKmErrTmrSize: return "bad-tmr-size";
+	case kKmErrPayload: return "bad-payload";
+	case kKmErrSosNotAlive: return "sos-not-alive";
+	default: return "?";
+	}
+}
+
+const char *stageName(int s)
+{
+	switch (s) {
+	case kStageNone: return "none";
+	case kStageRing: return "ring";
+	case kStageToc: return "LOAD_TOC";
+	case kStageSmc: return "LOAD_IP_FW(SMC)";
+	case kStageTmr: return "SETUP_TMR";
+	default: return "?";
+	}
+}
+
+const char *gfxCmdName(uint32_t id)
+{
+	switch (id) {
+	case kGfxCmdSetupTmr: return "SETUP_TMR";
+	case kGfxCmdLoadIpFw: return "LOAD_IP_FW";
+	case kGfxCmdDestroyTmr: return "DESTROY_TMR";
+	case kGfxCmdLoadToc: return "LOAD_TOC";
+	default: return "?";
+	}
+}
+
 }  // namespace psp13
 }  // namespace rdna3
