@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Generate amd/dcn32_regs.inc: the DCN 3.2 registers RDNA3Graphics task 023 touches, from Linux dcn_3_2_0_offset.h.
+"""Generate amd/dcn32_regs.inc: the DCN 3.2 registers RDNA3Graphics tasks 023/024 touch, from Linux dcn_3_2_0_offset.h.
 
   gen_dcn32_regs.py <dcn_3_2_0_offset.h> > amd/dcn32_regs.inc
 
 Each line is X(name, BASE_IDX, local dword offset, flags). kS = surveyed by Stage A (a read with no side effect),
 kW = may be written in task 023 (the write allow-list is built from these). DATA registers (auto-incrementing index)
-are kW only, never surveyed. test_dcn re-reads the header and checks every line.
+are kW only, never surveyed. Task 024: kL = a DP link-training register (DPn_DP_*), allow-listed at run time for the one
+DIG instance Stage D drives only; kF = firmware-side only (DMUB REG_WAIT reads it; the host never reads or writes it).
+test_dcn re-reads the header and checks every line.
 """
 import re
 import sys
@@ -38,6 +40,19 @@ for n in range(5):
 for n in range(1, 6):
     FIXED += [(f'DC_GPIO_DDC{n}_MASK', 'SW'), (f'DC_I2C_DDC{n}_SPEED', 'SW'), (f'DC_I2C_DDC{n}_SETUP', 'SW')]
 
+# Task 024 Stage D0: read-only probe of the DIG / DP / DIO / PHY symclk state of every link instance (survey only).
+for n in range(5):
+    FIXED += [(f'DIG{n}_DIG_{r}', 'S') for r in ('BE_CNTL', 'BE_EN_CNTL', 'FE_CNTL')]
+    FIXED += [(f'DP{n}_DP_{r}', 'S' if r == 'VID_STREAM_CNTL' else 'SL') for r in ('LINK_CNTL', 'CONFIG',
+              'VID_STREAM_CNTL', 'DPHY_INTERNAL_CTRL', 'LINK_FRAMING_CNTL', 'DPHY_CNTL', 'DPHY_TRAINING_PATTERN_SEL',
+              'DPHY_PRBS_CNTL', 'DPHY_SCRAM_CNTL')]
+for x in 'ABCDE':
+    FIXED += [(f'DIO_LINK{x}_CNTL', 'S'), (f'PHY{x}SYMCLK_CLOCK_CNTL', 'S'), (f'SYMCLK{x}_CLOCK_ENABLE', 'S'),
+              (f'UNIPHY{x}_CHANNEL_XBAR_CNTL', 'S')]
+FIXED += [('DIO_CLK_CNTL', 'S'), ('DCIO_SOFT_RESET', 'S')] + [(f'DCCG_GATE_DISABLE_CNTL{i}', 'S') for i in (2, 3, 4, 5)]
+# Task 024 Stage D (answer 024 #2): PHY SRAM status, read by the firmware only (DMUB REG_WAIT bits 28 / 29).
+FIXED += [(f'DCIO_UNIPHY{n}_UNIPHY_MACRO_CNTL_RESERVED13', 'F') for n in range(5)]
+
 
 def main():
     off, seg = {}, {}
@@ -48,11 +63,12 @@ def main():
     print("// SPDX-License-Identifier: MIT")
     print("// Register offsets from Linux dcn_3_2_0_offset.h (MIT, Copyright Advanced Micro Devices, Inc.)")
     print("// generated from dcn_3_2_0_offset.h (Linux 368c8aaaef5e) by tools/gen_dcn32_regs.py; test_dcn re-checks it")
-    print("// name, BASE_IDX, local dword offset, flags (kS = surveyed: read has no side effect; kW = written in task 023)")
+    print("// name, BASE_IDX, local dword offset, flags (kS = surveyed: read has no side effect; kW = written in task 023;")
+    print("// kL = DP link training, one instance at run time (task 024); kF = firmware-side REG_WAIT only, never host I/O)")
     for name, f in FIXED:
         if name not in off or name not in seg:
             sys.exit(f"{name}: not in {sys.argv[1]}")
-        fl = ' | '.join(x for x, c in (('kS', 'S'), ('kW', 'W')) if c in f)
+        fl = ' | '.join(x for x, c in (('kS', 'S'), ('kW', 'W'), ('kL', 'L'), ('kF', 'F')) if c in f)
         print(f'X({name}, {seg[name]}, 0x{off[name]:04x}, {fl})')
 
 

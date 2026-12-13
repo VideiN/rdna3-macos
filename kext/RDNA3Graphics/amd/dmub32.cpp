@@ -319,6 +319,47 @@ int bringUp(const RegIo &io, const Regs &r, const MemIo &mem, const Layout &lay,
 	return done(kOk, "done");
 }
 
+int submit(const RegIo &io, const Regs &r, const MemIo &mem, const uint32_t cmd[kCmdDw], uint32_t timeoutUs,
+           uint32_t pollUs, Submit *out)
+{
+	Submit tmp{};
+	Submit &o = out ? *out : tmp;
+	o = Submit{};
+	if (!io.valid() || !mem.valid() || !r.ok || !cmd || !pollUs)
+		return kErrArgs;
+	W w{io, r};
+	uint32_t wptr = w.get(DMCUB_INBOX1_WPTR);
+	const uint32_t rptr0 = w.get(DMCUB_INBOX1_RPTR);
+	if (wptr >= kRbSize || wptr % kRbCmdSize || rptr0 != wptr)   // not idle, or a corrupt pointer: never queue
+		return kErrRingDead;
+	uint8_t slot[kRbCmdSize], back[kRbCmdSize];
+	for (unsigned i = 0; i < kCmdDw; i++)
+		for (unsigned b = 0; b < 4; b++)
+			slot[4 * i + b] = static_cast<uint8_t>(cmd[i] >> (8 * b));
+	if (!mem.write(mem.ctx, kCw4Off + wptr, slot, kRbCmdSize) || !mem.read(mem.ctx, kCw4Off + wptr, back, kRbCmdSize))
+		return kErrMem;
+	for (unsigned b = 0; b < kRbCmdSize; b++)
+		if (back[b] != slot[b])
+			return kErrReadback;
+	wptr = (wptr + kRbCmdSize) % kRbSize;
+	w.set(DMCUB_INBOX1_WPTR, wptr);
+	o.writes = w.n;
+	o.wptr = wptr;
+	for (uint32_t us = 0;; us += pollUs) {
+		o.rptr = w.get(DMCUB_INBOX1_RPTR);
+		o.us = us;
+		if (o.rptr >= kRbSize)
+			return kErrRingDead;
+		if (o.rptr == wptr)
+			break;
+		if (us >= timeoutUs)
+			return kErrRingTimeout;
+		io.udelay(io.ctx, pollUs);
+	}
+	o.intStatus = w.get(DMCUB_INTERRUPT_STATUS);
+	return (o.intStatus & kFaultBits) ? kErrFault : kOk;
+}
+
 const char *statusName(int s)
 {
 	switch (s) {

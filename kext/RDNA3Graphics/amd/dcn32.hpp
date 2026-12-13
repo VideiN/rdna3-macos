@@ -18,7 +18,9 @@
 namespace rdna3 {
 namespace dcn32 {
 
-enum : uint8_t { kS = 1, kW = 2 };
+// kS surveyed (read-only, no side effect); kW written by task 023 code; kL DP link-training register (task 024 Stage D,
+// allow-listed at run time for the one DIG instance it drives); kF firmware-side only (DMUB REG_WAIT), never host I/O.
+enum : uint8_t { kS = 1, kW = 2, kL = 4, kF = 8 };
 
 enum Reg : uint16_t {
 #define X(name, seg, local, flags) name,

@@ -125,6 +125,24 @@ int bringUp(const RegIo &io, const dcn32::Regs &r, const MemIo &mem, const Layou
 // dmub_dcn32_reset (also used by stop()): STOP_FW if running, SOFT_RESET, ENABLE = 0, CW2..7 off, pointers zeroed.
 void reset(const RegIo &io, const dcn32::Regs &r, uint32_t *writes, bool *halted);
 
+// ---- INBOX1 command submit (task 024 Stage D) ----------------------------------------------------------------------
+// dmub_srv_cmd_queue + dmub_srv_cmd_execute + dmub_srv_wait_for_idle for one 64-byte command (16 dwords, little
+// endian), on the ring bringUp set up (CW4 = kCw4Off). The caller allow-lists the command first; this only moves it.
+// Writes: the slot in VRAM (read back, as dmub_rb_flush_pending) and DMCUB_INBOX1_WPTR. Waits up to timeoutUs for
+// RPTR == WPTR, polling every pollUs (the measured latency is a lower bound: polls x pollUs). A wait past timeoutUs is
+// kErrRingTimeout (the caller latches dmub_dead and sends nothing more); a fault bit in DMCUB_INTERRUPT_STATUS after
+// the command is kErrFault.
+constexpr uint32_t kCmdDw = kRbCmdSize / 4;
+constexpr uint32_t kSubmitTimeoutUs = 200000;   // task 024: any ring wait > 200 ms = dmub_dead
+struct Submit {
+	uint32_t us;            // measured wait (lower bound)
+	uint32_t wptr, rptr;    // after the command
+	uint32_t intStatus;
+	uint32_t writes;        // register writes (1: WPTR)
+};
+int submit(const RegIo &io, const dcn32::Regs &r, const MemIo &mem, const uint32_t cmd[kCmdDw], uint32_t timeoutUs,
+           uint32_t pollUs, Submit *out);
+
 // Every register bringUp / reset may write (the kext allow-lists exactly these).
 extern const dcn32::Reg kWriteSet[];
 extern const unsigned kWriteSetCount;

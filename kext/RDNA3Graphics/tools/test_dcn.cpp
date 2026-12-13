@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Host unit test for task 023 (DCN 3.2): amd/dcn32_regs.inc against Linux dcn_3_2_0_offset.h, the golden DMU dwords,
+// Host unit test for tasks 023 / 024 (DCN 3.2): amd/dcn32_regs.inc against Linux dcn_3_2_0_offset.h, the golden DMU dwords,
 // the read / write flags (no auto-increment DATA register surveyed; nothing outside the task 023 blocks writable),
 // the Stage A survey + verdict on a simulated register file, the SMUIO ROM read and the VBIOS display object table.
 //
@@ -123,7 +123,13 @@ static void testTable(const char *hdr, const char *smuioHdr, const char *nbioHdr
 		CHECK(b != def.end() && b->second == d.seg, "%s BASE_IDX %u vs header", d.name, d.seg);
 		CHECK(d.seg == 1 || d.seg == 2, "%s: only DMU seg1 / seg2 are used", d.name);
 		CHECK(dcn32::goldenDw(static_cast<dcn32::Reg>(i)) == dcn32::kGoldenSeg[d.seg] + d.local, "%s golden", d.name);
-		CHECK(d.flags & (dcn32::kS | dcn32::kW), "%s has no flag", d.name);
+		CHECK(d.flags & (dcn32::kS | dcn32::kW | dcn32::kL | dcn32::kF), "%s has no flag", d.name);
+		// task 024: kL only on the DPn_DP_* training registers (never W too), kF alone and only on UNIPHY RESERVED13
+		if (d.flags & dcn32::kL)
+			CHECK(n.compare(0, 2, "DP") == 0 && n.find("_DP_") == 3 && !(d.flags & dcn32::kW), "%s: kL", d.name);
+		if (d.flags & dcn32::kF)
+			CHECK(d.flags == dcn32::kF && n.find("UNIPHY_MACRO_CNTL_RESERVED13") != std::string::npos, "%s: kF",
+			      d.name);
 		// auto-increment data ports are never read by the survey
 		if (n.size() > 5 && n.compare(n.size() - 5, 5, "_DATA") == 0)
 			CHECK(!(d.flags & dcn32::kS), "%s is a data port and must not be surveyed", d.name);
@@ -140,7 +146,8 @@ static void testTable(const char *hdr, const char *smuioHdr, const char *nbioHdr
 		}
 	}
 	// DPHY_* are AUX analog front-end controls (dcn32_dio_link_encoder.c aux init), not the PHY link
-	CHECK(writable + 1 <= 128, "writable DCN dwords %u + ROM_INDEX within the 128 sub-budget", writable);
+	// task 024 Stage D allow-lists the 8 kL registers of one DP instance at run time
+	CHECK(writable + 1 + 8 <= 128, "writable DCN dwords %u + ROM_INDEX + 8 Stage D within the 128 sub-budget", writable);
 	std::printf("table: %u writable DCN dwords (+1 SMUIO ROM_INDEX)\n", writable);
 	// strides used by the families
 	using namespace dcn32;
@@ -410,6 +417,7 @@ static void testVbios()
 }
 
 #include "tools/test_dcn_bc.inc"
+#include "tools/test_dcn_dl.inc"
 
 int main(int argc, char **argv)
 {
@@ -419,6 +427,8 @@ int main(int argc, char **argv)
 	testVbios();
 	testDmub(argc > 4 ? argv[4] : nullptr);
 	testDdc();
+	testSubmit();
+	testDplink();
 	std::printf("test_dcn: %d passed, %d failed\n", gPass, gFail);
 	return gFail ? 1 : 0;
 }

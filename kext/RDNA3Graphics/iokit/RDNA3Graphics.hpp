@@ -208,6 +208,16 @@ private:
 	void dcnStageB(OSDictionary *top, const uint8_t *vbios, uint32_t vbiosLen);
 	void dcnStageC(OSDictionary *top, const rdna3::vbios::Connector *conn, unsigned n);
 	void dcnSurveyAgain(OSDictionary *top, const char *key);
+	// task 024 Stage D: the DP sinks Stage C read (DPCD caps + EDID DTD0), indexed by AUX engine
+	struct DpSink {
+		bool ok;
+		uint8_t conn;            // index into the VBIOS connector table
+		uint8_t caps[16], ext[16];
+		bool extOk;
+		uint32_t pclkKhz;        // EDID DTD0
+	};
+	DpSink dpSink_[5] = {};
+	void dcnStageD(OSDictionary *top, const rdna3::vbios::Connector *conn, unsigned n, bool nodplink);
 	uint32_t wrAllow_[kMaxWriteAllow] = {};
 	unsigned wrAllowN_ = 0;
 	uint32_t refusedWrites_ = 0;
