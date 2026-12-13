@@ -1941,8 +1941,8 @@ bool RDNA3Graphics::runSmuSetup()
 			err = "skipped: PSP runtime DB / SCPM entry not found (no SMU setup message sent)";
 			goto publish;
 		}
-		if (db.scpmStatus != smu13::kScpmEnable) {
-			err = "skipped: scpm_status != SCPM_ENABLE (no SMU setup message sent, answer 014 Q5(a))";
+		if (!smu13::scpmGateOk(db)) {
+			err = "skipped: scpm_status not in {1, 0x40000000} (no SMU setup message sent, task 015 gate)";
 			goto publish;
 		}
 		gate = true;
@@ -1955,7 +1955,7 @@ bool RDNA3Graphics::runSmuSetup()
 		const smu13::SetupPlan plan{fbBase_ + regs::kSmuDriverTableVramOffset, fbBase_ + regs::kSmuToolTableVramOffset,
 		                            smu13::kDefaultTimeoutUs};
 		const rdna3::RegIo io = makeIo();
-		smu13::runSetup(io, smuMb_, plan, sr);
+		smu13::runGatedSetup(io, smuMb_, plan, db, sr);   // re-checks the gate; refused -> 0 writes
 		for (unsigned i = 0; i < sr->count; i++) {
 			const smu13::SetupStep &st = sr->steps[i];
 			LOG("smusetup: [%2u] %-38s msg 0x%02x param 0x%08x -> %s resp 0x%x (%s) out 0x%08x pre 0x%x poll %u us", i,

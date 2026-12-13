@@ -156,12 +156,26 @@ int runSetup(const RegIo &io, const Mailbox &mb, const SetupPlan &plan, SetupRes
 	return kSetupOk;
 }
 
+int runGatedSetup(const RegIo &io, const Mailbox &mb, const SetupPlan &plan, const RuntimeDb &db, SetupResult *res)
+{
+	if (!res)
+		return kSetupErrArgs;
+	if (!scpmGateOk(db)) {
+		*res = SetupResult{};
+		res->failedStep = -1;
+		res->status = kSetupErrGate;
+		return res->status;
+	}
+	return runSetup(io, mb, plan, res);
+}
+
 const char *setupStatusName(int s)
 {
 	switch (s) {
 	case kSetupOk: return "ok";
 	case kSetupErrArgs: return "bad-args";
 	case kSetupErrMsg: return "message-failed";
+	case kSetupErrGate: return "scpm-gate-refused";
 	default: return "?";
 	}
 }

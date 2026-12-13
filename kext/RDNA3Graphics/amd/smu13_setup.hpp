@@ -4,7 +4,8 @@
 //   amdgpu_psp.c psp_get_runtime_db_entry()/psp_get_runtime_db_header_pos(), amdgpu_psp.h runtime DB structs
 //   amdgpu_smu.c smu_hw_init() -> smu_smc_hw_setup(); smu_v13_0.c; smu_v13_0_0_ppt.c; smu_cmn.c
 // Approved by Director answer 014 (Q1(a) Q2(a) Q3(a) Q4(a) Q5(a)):
-//   gate: PSP runtime DB PPTABLE_ERR_STATUS entry says scpm_status == SCPM_ENABLE (1) -> PSP owns the signed PPTable,
+//   gate (task 015): PSP runtime DB PPTABLE_ERR_STATUS entry says scpm_status in {SCPM_ENABLE (1), 0x40000000 (retail
+//         Navi 31)} -> PSP owns the signed PPTable,
 //         the driver writes no PPTable and no allowed-feature mask (smu_init_driver_allowed_feature_mask: all allowed)
 //   1-2  GetRunningSmuFeaturesLow/High            baseline (smu_cmn_get_enabled_mask)
 //   3-4  SetDriverDramAddrHigh/Low                smu_v13_0_set_driver_table_location
@@ -65,6 +66,14 @@ struct RuntimeDb {
 int probeRuntimeDb(const VramRead &rd, uint64_t pos, RuntimeDb *out);
 // psp_sw_init(): adev->scpm_enabled = entry found && scpm_status != SCPM_DISABLE (any non-zero value).
 inline bool linuxScpmEnabled(const RuntimeDb &db) { return db.status == kDbOk && db.scpmStatus != kScpmDisable; }
+// Gate approved by Director task 015 (option (b), conservative whitelist): SCPM_ENABLE (1) or the retail Navi 31
+// encoding 0x40000000 observed on this board (task 014, 3 boots); refuses 0, 2 and every other value.
+constexpr uint32_t kScpmRetailNavi31 = 0x40000000u;
+inline bool scpmGateOk(const RuntimeDb &db)
+{
+	return db.status == kDbOk && db.cookie == kRuntimeDbCookie &&
+	       (db.scpmStatus == kScpmEnable || db.scpmStatus == kScpmRetailNavi31);
+}
 const char *dbStatusName(int s);
 const char *scpmName(uint32_t s);
 
@@ -73,6 +82,7 @@ enum SetupStatus : int {
 	kSetupOk = 0,
 	kSetupErrArgs = 100,     // bad addresses / mailbox (nothing sent)
 	kSetupErrMsg,            // a message failed (see failedStep); later steps not sent
+	kSetupErrGate,           // runtime DB / SCPM gate refused (nothing sent)
 };
 
 struct SetupPlan {
@@ -100,6 +110,8 @@ struct SetupResult {
 	bool gfxOffDisallowed;     // DisallowGfxOff answered OK
 };
 int runSetup(const RegIo &io, const Mailbox &mb, const SetupPlan &plan, SetupResult *res);
+// scpmGateOk(db) first; refused -> kSetupErrGate with zero register writes.
+int runGatedSetup(const RegIo &io, const Mailbox &mb, const SetupPlan &plan, const RuntimeDb &db, SetupResult *res);
 const char *setupStatusName(int s);
 
 }  // namespace smu13

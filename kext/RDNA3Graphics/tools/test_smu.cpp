@@ -326,12 +326,53 @@ static void test_runtime_db()
 	}
 }
 
+static void test_gate()
+{
+	struct Case { uint32_t st; bool pass; } cases[] = {
+	    {1, true}, {0x40000000u, true}, {0, false}, {2, false}, {0x12345678u, false}, {0x40000001u, false}, {0xFFFFFFFFu, false}};
+	for (const Case &c : cases) {
+		Vram v = makeDb(c.st);
+		RuntimeDb db{};
+		CHECK(probeRuntimeDb(VramRead{&v, vread}, kPos, &db) == kDbOk);
+		CHECK(scpmGateOk(db) == c.pass);
+		MbSim s;
+		s.regs[2] = kRespOk;
+		RegIo io = io_of(s);
+		SetupResult res{};
+		const int r = runGatedSetup(io, kMb, kPlan, db, &res);
+		if (c.pass) {
+			CHECK(r == kSetupOk && res.count == 12 && s.sent.size() == 12 && s.writes == 36);
+		} else {
+			CHECK(r == kSetupErrGate && res.status == kSetupErrGate && res.count == 0 && s.writes == 0 && s.sent.empty());
+			CHECK(std::strcmp(setupStatusName(r), "scpm-gate-refused") == 0);
+		}
+	}
+	// DB not ok (no cookie / no entry) -> refused even if the stale status field were 1
+	{
+		Vram v = makeDb(kScpmEnable);
+		put16(v, kPos, 0x1234);
+		RuntimeDb db{};
+		probeRuntimeDb(VramRead{&v, vread}, kPos, &db);
+		db.scpmStatus = 1;
+		MbSim s;
+		s.regs[2] = kRespOk;
+		RegIo io = io_of(s);
+		SetupResult res{};
+		CHECK(!scpmGateOk(db) && runGatedSetup(io, kMb, kPlan, db, &res) == kSetupErrGate && s.writes == 0);
+		RuntimeDb none{};
+		none.scpmStatus = 1;
+		CHECK(!scpmGateOk(none));
+		CHECK(runGatedSetup(io, kMb, kPlan, none, nullptr) == kSetupErrArgs && s.writes == 0);
+	}
+}
+
 int main()
 {
 	test_allowlist();
 	test_happy();
 	test_failures();
 	test_runtime_db();
+	test_gate();
 	std::printf("test_smu: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }
