@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.3.0
+VERSION  = 0.3.1
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -22,7 +22,7 @@ GFX_OBJS = $(GFX_FW:%=$(BUILD)/obj/gen/%_fw.o)
 GEN      = $(BUILD)/gen
 .DEFAULT_GOAL := all
 
-SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp \
+SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp \
            amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp
 SRCS_C   = iokit/kmod_info.c
 OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
@@ -89,17 +89,28 @@ $(BUILD)/test_gfx: $(GFX_SRCS) amd/gfx_ucode.hpp amd/ih6.hpp amd/psp13.hpp amd/h
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(GFX_SRCS) -o $@
 
-test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx
+SMU_SRCS = tools/test_smu.cpp amd/smu13.cpp amd/smu13_setup.cpp
+$(BUILD)/test_smu: $(SMU_SRCS) amd/smu13.hpp amd/smu13_setup.hpp amd/hwio.hpp
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(HOSTFLAGS) $(SMU_SRCS) -o $@
+test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
 	./$(BUILD)/test_gfx $(FW)
+	./$(BUILD)/test_smu
 	./$(BUILD)/test_discovery $(GOLDEN)
 	./$(BUILD)/test_discovery $(GOLDEN) --emit > $(BUILD)/emit_selftest.log
 	python3 tools/verify_discovery.py $(BUILD)/emit_selftest.log $(GOLDEN)
+	@# ioreg plist source (primary from task 014): positive + tampered negative
+	python3 tools/verify_discovery.py --to-plist $(BUILD)/emit_selftest.log $(BUILD)/emit_selftest.plist
+	python3 tools/verify_discovery.py $(BUILD)/emit_selftest.plist $(GOLDEN)
 	@# negative tests: each must FAIL (exit != 0): empty kext log, swapped arguments, empty golden, tampered value
 	@: > $(BUILD)/empty.log
 	@sed 's/ ver=4\.0\.0 / ver=4.0.1 /' $(BUILD)/emit_selftest.log > $(BUILD)/tampered.log
+	@python3 tools/verify_discovery.py --to-plist $(BUILD)/tampered.log $(BUILD)/tampered.plist
+	@: > $(BUILD)/empty.plist
 	@set -e; for c in "$(BUILD)/empty.log $(GOLDEN)" "$(GOLDEN) $(BUILD)/emit_selftest.log" \
-	         "$(BUILD)/emit_selftest.log $(BUILD)/empty.log" "$(BUILD)/tampered.log $(GOLDEN)"; do \
+	         "$(BUILD)/emit_selftest.log $(BUILD)/empty.log" "$(BUILD)/tampered.log $(GOLDEN)" \
+	         "$(BUILD)/tampered.plist $(GOLDEN)" "$(BUILD)/empty.plist $(GOLDEN)"; do \
 	    if python3 tools/verify_discovery.py $$c > $(BUILD)/neg.out 2>&1; then \
 	        echo "NEGATIVE TEST FAILED (exit 0): verify_discovery.py $$c"; cat $(BUILD)/neg.out; exit 1; \
 	    else echo "negative ok (exit != 0): verify_discovery.py $$c -> $$(grep -E 'FAIL|MISMATCH =' $(BUILD)/neg.out | tail -1)"; fi; \

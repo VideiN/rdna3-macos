@@ -31,8 +31,30 @@ bool isAllowed(uint32_t msg)
 	return msg == kMsgGetSmuVersion || msg == kMsgGetDriverIfVersion;
 }
 
-int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r,
-            bool skipPrePoll)
+bool isSetupAllowed(uint32_t msg, uint32_t param)
+{
+	switch (msg) {
+	case kMsgGetRunningSmuFeaturesLow:
+	case kMsgGetRunningSmuFeaturesHigh:
+	case kMsgRunDcBtc:
+	case kMsgEnableAllSmuFeatures:
+	case kMsgDisallowGfxOff:
+		return param == 0;
+	case kMsgSetDriverDramAddrHigh:
+	case kMsgSetDriverDramAddrLow:
+	case kMsgSetToolsDramAddrHigh:
+	case kMsgSetToolsDramAddrLow:
+		return true;
+	case kMsgTransferTableSmu2Dram:
+		return param == kTableComboPptable;   // ((argument 0) << 16) | table id
+	default:
+		return false;
+	}
+}
+
+namespace {
+int sendCore(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r,
+             bool skipPrePoll, bool allowed)
 {
 	if (!r)
 		return kErrArgs;
@@ -41,7 +63,7 @@ int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, ui
 		r->status = kErrArgs;
 		return r->status;
 	}
-	if (!isAllowed(msg)) {
+	if (!allowed) {
 		r->status = kErrNotAllowed;
 		return r->status;
 	}
@@ -79,6 +101,18 @@ int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, ui
 	r->out = io.rreg(io.ctx, mb.argDw);
 	r->status = kOk;
 	return kOk;
+}
+}  // namespace
+
+int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r,
+            bool skipPrePoll)
+{
+	return sendCore(io, mb, msg, param, timeoutUs, r, skipPrePoll, isAllowed(msg));
+}
+
+int sendSetupMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r)
+{
+	return sendCore(io, mb, msg, param, timeoutUs, r, false, isSetupAllowed(msg, param));
 }
 
 FwStatus checkFwStatus(const RegIo &io, uint32_t smnAddr, uint32_t timeoutUs)

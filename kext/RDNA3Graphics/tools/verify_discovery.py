@@ -74,12 +74,58 @@ def load_kext(path):
     return out, dups
 
 
+def load_kext_plist(path):
+    """`ioreg -l -w0 -a -r -c RDNA3Graphics` output (or a single dict): RDNA3IpEntries is the primary source from
+    task 014 on, so serial-console interleaving can never fake a mismatch."""
+    import plistlib
+    out, dups = {}, []
+    try:
+        with open(path, "rb") as f:
+            root = plistlib.load(f)
+    except Exception as e:  # not a plist / truncated
+        print(f"plist parse error: {e}")
+        return out, dups
+    objs = root if isinstance(root, list) else [root]
+    for o in objs:
+        entries = o.get("RDNA3IpEntries") if isinstance(o, dict) else None
+        if not isinstance(entries, list):
+            continue
+        count = o.get("RDNA3IpCount")
+        if count is not None and count != len(entries):
+            print(f"plist: RDNA3IpCount {count} != {len(entries)} entries")
+            dups.append((-1, -1, -1))
+        for e in entries:
+            key = (int(e["die"]), int(e["hw_id"]), int(e["inst"]))
+            bases = [int(x) for x in e.get("base", [])]
+            rec = {"major": int(e["major"]), "minor": int(e["minor"]), "revision": int(e["rev"]),
+                   "harvest": int(e["harvest"]), "nbase": len(bases), "bases": bases}
+            if key in out and out[key] != rec:
+                dups.append(key)
+            out[key] = rec
+    return out, dups
+
+
+def to_plist(log_path, out_path):
+    """Self-test helper: convert a kext log into the RDNA3IpEntries plist shape the kext publishes."""
+    import plistlib
+    kext, _ = load_kext(log_path)
+    entries = [{"die": k[0], "hw_id": k[1], "inst": k[2], "major": v["major"], "minor": v["minor"],
+                "rev": v["revision"], "harvest": v["harvest"], "base": v["bases"]} for k, v in sorted(kext.items())]
+    with open(out_path, "wb") as f:
+        plistlib.dump([{"RDNA3IpCount": len(entries), "RDNA3IpEntries": entries}], f)
+    return 0
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--to-plist":
+        return to_plist(sys.argv[2], sys.argv[3])
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
     golden = load_golden(sys.argv[2] if len(sys.argv) > 2 else DEFAULT_GOLDEN)
-    kext, dups = load_kext(sys.argv[1])
+    src = sys.argv[1]
+    kext, dups = load_kext_plist(src) if src.endswith(".plist") else load_kext(src)
+    print(f"kext source      : {'ioreg plist (RDNA3IpEntries)' if src.endswith('.plist') else 'log'}")
     if not golden or not kext:
         # An empty side would compare nothing and "match" vacuously (Report 009 review): refuse.
         print(f"golden instances : {len(golden)}")
@@ -104,7 +150,7 @@ def main():
         if g["bases"] != k["bases"]:
             mismatches.append(f"{tag}: base_addr golden={[hex(x) for x in g['bases']]} kext={[hex(x) for x in k['bases']]}")
     for key in dups:
-        mismatches.append("die=%d hw_id=%d inst=%d: conflicting duplicate lines in kext log" % key)
+        mismatches.append("die=%d hw_id=%d inst=%d: conflicting duplicate entries (or count mismatch) in kext source" % key)
 
     fields = sum(5 + len(g["bases"]) for g in golden.values())
     print(f"golden instances : {len(golden)}")

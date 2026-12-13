@@ -821,6 +821,10 @@ void RDNA3Graphics::runSmu13()
 		    (vr.ver.out >> 16) & 0xFF, (vr.ver.out >> 8) & 0xFF, vr.ver.out & 0xFF, vr.ver.preResp, vr.ver.pollUs);
 		ok = vr.status == smu13::kOk;
 		golden = ok && vr.smuVersion == regs::kGoldenSmuVersion && vr.driverIfVersion == regs::kGoldenSmuIfVersion;
+		if (ok) {
+			smuMb_ = mb;
+			smuMbOk_ = true;
+		}
 		if (!ok) err = smu13::statusName(vr.status);
 	}
 
@@ -1437,8 +1441,20 @@ bool RDNA3Graphics::attachMsi()
 	return true;
 }
 
+void RDNA3Graphics::cancelLateProbe()
+{
+	if (!lateTimer_)
+		return;
+	lateTimer_->cancelTimeout();
+	if (workLoop_)
+		workLoop_->removeEventSource(lateTimer_);
+	lateTimer_->release();
+	lateTimer_ = nullptr;
+}
+
 void RDNA3Graphics::detachMsi()
 {
+	cancelLateProbe();
 	if (irqSrc_) {
 		irqSrc_->disable();
 		if (workLoop_)
@@ -1721,6 +1737,9 @@ void RDNA3Graphics::runPspAutoload()
 		goto publish;
 	}
 
+	// Linux order: PSP hw_init (AUTOLOAD_RLC) -> SMU hw_init (smu_smc_hw_setup) -> GFX hw_init (wait for autoload).
+	smuSetupOk_ = runSmuSetup();
+
 	// gfx_v11_0_wait_for_rlc_autoload_complete(): CP_STAT == 0 && BOOTLOAD_COMPLETE (read only, Director Q2(a))
 	if (postDwOk_) {
 		const uint32_t cpDw = postDw_[regs::kPpCpStat], blDw = postDw_[regs::kPpBootloadStatus];
@@ -1740,7 +1759,8 @@ void RDNA3Graphics::runPspAutoload()
 	LOG("autoload: RLC bootload %s after %u ms: CP_STAT 0x%08x RLC_RLCS_BOOTLOAD_STATUS 0x%08x",
 	    bootloadDone ? "COMPLETE" : "NOT complete", pollMs, cpStat, bootload);
 	if (!bootloadDone)
-		err = "AUTOLOAD_RLC ok but RLC bootload not complete within 2 s (no SMU feature enable sent)";
+		err = smuSetupOk_ ? "SMU setup ok but RLC bootload not complete within 2 s"
+		                  : "RLC bootload not complete within 2 s (SMU setup not done, see RDNA3SmuSetup)";
 
 publish:
 	snapshotPostProbe(after);
@@ -1796,6 +1816,7 @@ publish:
 			dictNum(d, "autoload_rlc_fence", np->autoload.fenceSeen);
 			dictNum(d, "autoload_rlc_wait_us", np->autoload.waitUs);
 		}
+		dictBool(d, "smu_setup_ok", smuSetupOk_);
 		dictBool(d, "rlc_bootload_complete", bootloadDone);
 		dictNum(d, "rlc_bootload_poll_ms", pollMs);
 		dictHex(d, "cp_stat_final", cpStat);
@@ -1834,6 +1855,17 @@ publish:
 	setProperty("RDNA3PostProbe", pp);
 	if (workLoop_)
 		workLoop_->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &RDNA3Graphics::ihStatsAction), this);
+	// RDNA3PostProbeLate: the same registers again 10 s later (proves GC/SDMA do not power-gate back to 0)
+	if (workLoop_ && !lateTimer_ && postDwOk_ && !skipped) {
+		lateTimer_ = IOTimerEventSource::timerEventSource(
+		    this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &RDNA3Graphics::lateProbe));
+		if (lateTimer_ && workLoop_->addEventSource(lateTimer_) == kIOReturnSuccess) {
+			lateTimer_->setTimeoutMS(regs::kLateProbeMs);
+		} else if (lateTimer_) {
+			lateTimer_->release();
+			lateTimer_ = nullptr;
+		}
+	}
 	d->release();
 	pp->release();
 	list->release();
@@ -1842,4 +1874,232 @@ publish:
 	if (L) IOFree(L, sizeof(gfxucode::AutoloadList));
 	if (np) IOFree(np, sizeof(NpResult));
 	if (pieces) IOFree(pieces, sizeof(NpPiece) * kMaxNpPieces);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 2.3: SMU 13.0.0 minimal GFX bring-up (Director answer 014: Q1(a) Q2(a) Q3(a) Q4(a) Q5(a))
+// ---------------------------------------------------------------------------------------------------------------
+bool RDNA3Graphics::runSmuSetup()
+{
+	OSDictionary *d = OSDictionary::withCapacity(40);
+	OSArray *steps = OSArray::withCapacity(smu13::kMaxSetupSteps);
+	if (!d || !steps) {
+		if (d) d->release();
+		if (steps) steps->release();
+		return false;
+	}
+	const char *err = "none";
+	bool ok = false, skipped = true, comboRead = false, gate = false;
+	smu13::RuntimeDb db{}, alt{};
+	db.status = alt.status = smu13::kDbErrArgs;
+	smu13::SetupResult *sr = static_cast<smu13::SetupResult *>(IOMalloc(sizeof(smu13::SetupResult)));
+	uint32_t combo[16] = {};
+	uint64_t memMiB = 0, dbPos = 0, altPos = 0;
+	const uint32_t refusedBefore = refusedWrites_, vramRefusedBefore = vramWriteRefused_;
+	const uint64_t t0 = nowNs();
+	if (sr) {
+		*sr = smu13::SetupResult{};
+		sr->status = smu13::kSetupErrArgs;
+		sr->failedStep = -1;
+	}
+
+	if (!sr) {
+		err = "out of memory";
+		goto publish;
+	}
+	if (bootArgFlag("-rdna3-nosmuinit")) {
+		err = "skipped (boot-arg -rdna3-nosmuinit)";
+		goto publish;
+	}
+	if (!smuMbOk_ || !fbBase_) {
+		err = "skipped: SMU version queries / FB base not ok in this boot";
+		goto publish;
+	}
+	{
+		// psp_get_runtime_db_header_pos(): adev->gmc.mc_vram_size - PSP_RUNTIME_DB_OFFSET, where gmc_v11_0_mc_init()
+		// sets mc_vram_size = real_vram_size = nbio get_memsize() (RCC_CONFIG_MEMSIZE, MiB) * 1 MiB.
+		memMiB = rreg32(regs::kRccConfigMemsize);
+		dbPos = (memMiB << 20) - smu13::kRuntimeDbOffsetFromTop;
+		const smu13::VramRead rd{this, ioVramRead};
+		smu13::probeRuntimeDb(rd, dbPos, &db);
+		LOG("smusetup: PSP runtime DB @VRAM 0x%llx (MEMSIZE %llu MiB - 1 MiB): %s raw %08x %08x %08x %08x cookie 0x%04x "
+		    "ver 0x%04x entries %u scpm entry off 0x%x size %u -> scpm_status %u (%s)",
+		    dbPos, memMiB, smu13::dbStatusName(db.status), db.raw[0], db.raw[1], db.raw[2], db.raw[3], db.cookie,
+		    db.version, db.entryCount, db.entryOff, db.entrySize, db.scpmStatus, smu13::scpmName(db.scpmStatus));
+		for (unsigned i = 0; i < db.entryCount && i < smu13::kRuntimeDbMaxEntries; i++)
+			LOG("smusetup: runtime DB entry %u type %u", i, db.types[i]);
+		if (db.status == smu13::kDbOk)
+			LOG("smusetup: SCPM entry @VRAM 0x%llx: %08x %08x %08x %08x (%s); Linux psp_sw_init -> scpm_enabled = %d",
+			    dbPos + db.entryOff, db.entryRaw[0], db.entryRaw[1], db.entryRaw[2], db.entryRaw[3],
+			    db.entryRawOk ? "read" : "unread", smu13::linuxScpmEnabled(db));
+		if (db.status != smu13::kDbOk) {
+			// diagnostics only (answer 014 Q1 note): the 24 GiB - 1 MiB candidate, never used for a decision
+			altPos = (24576ull << 20) - smu13::kRuntimeDbOffsetFromTop;
+			smu13::probeRuntimeDb(rd, altPos, &alt);
+			LOG("smusetup: diag: VRAM 0x%llx raw %08x %08x %08x %08x (%s)", altPos, alt.raw[0], alt.raw[1], alt.raw[2],
+			    alt.raw[3], smu13::dbStatusName(alt.status));
+			err = "skipped: PSP runtime DB / SCPM entry not found (no SMU setup message sent)";
+			goto publish;
+		}
+		if (db.scpmStatus != smu13::kScpmEnable) {
+			err = "skipped: scpm_status != SCPM_ENABLE (no SMU setup message sent, answer 014 Q5(a))";
+			goto publish;
+		}
+		gate = true;
+		if (!vramZero(regs::kSmuDriverTableVramOffset, regs::kSmuDriverTableSize) ||
+		    !vramZero(regs::kSmuToolTableVramOffset, regs::kSmuToolTableSize)) {
+			err = "VRAM zero-fill of the SMU tables failed (no SMU setup message sent)";
+			goto publish;
+		}
+		skipped = false;
+		const smu13::SetupPlan plan{fbBase_ + regs::kSmuDriverTableVramOffset, fbBase_ + regs::kSmuToolTableVramOffset,
+		                            smu13::kDefaultTimeoutUs};
+		const rdna3::RegIo io = makeIo();
+		smu13::runSetup(io, smuMb_, plan, sr);
+		for (unsigned i = 0; i < sr->count; i++) {
+			const smu13::SetupStep &st = sr->steps[i];
+			LOG("smusetup: [%2u] %-38s msg 0x%02x param 0x%08x -> %s resp 0x%x (%s) out 0x%08x pre 0x%x poll %u us", i,
+			    st.name, st.msg, st.param, smu13::statusName(st.r.status), st.r.resp, smu13::respName(st.r.resp),
+			    st.r.out, st.r.preResp, st.r.pollUs);
+		}
+		if (sr->comboTransferred)
+			comboRead = readVramIndirect(regs::kSmuDriverTableVramOffset, combo, sizeof(combo));
+		LOG("smusetup: COMBO_PPTABLE head %s: %08x %08x %08x %08x %08x %08x %08x %08x", comboRead ? "read" : "n/a",
+		    combo[0], combo[1], combo[2], combo[3], combo[4], combo[5], combo[6], combo[7]);
+		LOG("smusetup: features before 0x%016llx after 0x%016llx (golden idle 0x%016llx)", sr->featuresBefore,
+		    sr->featuresAfter, regs::kGoldenSmuFeatureMask);
+		ok = sr->status == smu13::kSetupOk;
+		if (!ok)
+			err = sr->status == smu13::kSetupErrMsg ? "SMU message failed (fail-fast, later steps not sent)"
+			                                        : smu13::setupStatusName(sr->status);
+	}
+
+publish:
+	dictBool(d, "ok", ok);
+	dictBool(d, "skipped", skipped);
+	dictStr(d, "error", err);
+	dictNum(d, "memsize_mib", memMiB);
+	dictNum(d, "runtime_db_vram_offset", dbPos, 64);
+	dictStr(d, "runtime_db_status", smu13::dbStatusName(db.status));
+	dictHex(d, "runtime_db_cookie", db.cookie);
+	dictHex(d, "runtime_db_version", db.version);
+	dictNum(d, "runtime_db_entries", db.entryCount);
+	dictNum(d, "scpm_status", db.scpmStatus);
+	dictStr(d, "scpm", db.status == smu13::kDbOk ? smu13::scpmName(db.scpmStatus) : "unknown");
+	dictBool(d, "scpm_gate_passed", gate);
+	dictBool(d, "linux_scpm_enabled", smu13::linuxScpmEnabled(db));
+	if (db.status == smu13::kDbOk && db.entryRawOk) {
+		OSArray *er = OSArray::withCapacity(4);
+		if (er) {
+			for (int i = 0; i < 4; i++) {
+				OSNumber *n = OSNumber::withNumber(db.entryRaw[i], 32);
+				if (n) { er->setObject(n); n->release(); }
+			}
+			d->setObject("scpm_entry_raw16", er);
+			er->release();
+		}
+		dictNum(d, "scpm_entry_offset", db.entryOff);
+		dictNum(d, "scpm_entry_size", db.entrySize);
+	}
+	{
+		OSArray *raw = OSArray::withCapacity(4);
+		if (raw) {
+			for (int i = 0; i < 4; i++) {
+				OSNumber *n = OSNumber::withNumber(db.raw[i], 32);
+				if (n) { raw->setObject(n); n->release(); }
+			}
+			d->setObject("runtime_db_raw16", raw);
+			raw->release();
+		}
+	}
+	if (altPos) {
+		dictNum(d, "diag_alt_vram_offset", altPos, 64);
+		dictStr(d, "diag_alt_status", smu13::dbStatusName(alt.status));
+		dictHex(d, "diag_alt_raw0", alt.raw[0]);
+		dictHex(d, "diag_alt_raw1", alt.raw[1]);
+	}
+	if (sr) {
+		dictStr(d, "status", smu13::setupStatusName(sr->status));
+		dictNum(d, "failed_step", (uint64_t)(int64_t)sr->failedStep, 32);
+		dictNum(d, "driver_table_mc_addr", fbBase_ + regs::kSmuDriverTableVramOffset, 64);
+		dictNum(d, "tool_table_mc_addr", fbBase_ + regs::kSmuToolTableVramOffset, 64);
+		dictNum(d, "features_before", sr->featuresBefore, 64);
+		dictNum(d, "features_after", sr->featuresAfter, 64);
+		dictNum(d, "golden_feature_mask", regs::kGoldenSmuFeatureMask, 64);
+		dictBool(d, "features_after_eq_golden", sr->after && sr->featuresAfter == regs::kGoldenSmuFeatureMask);
+		dictBool(d, "combo_pptable_transferred", sr->comboTransferred);
+		dictBool(d, "features_enabled", sr->featuresEnabled);
+		dictBool(d, "gfxoff_disallowed", sr->gfxOffDisallowed);
+		for (unsigned i = 0; i < sr->count; i++) {
+			const smu13::SetupStep &st = sr->steps[i];
+			OSDictionary *e = OSDictionary::withCapacity(9);
+			if (!e) continue;
+			dictStr(e, "name", st.name);
+			dictHex(e, "msg", st.msg);
+			dictHex(e, "param", st.param);
+			dictStr(e, "status", smu13::statusName(st.r.status));
+			dictHex(e, "resp", st.r.resp);
+			dictStr(e, "resp_name", smu13::respName(st.r.resp));
+			dictHex(e, "out", st.r.out);
+			dictHex(e, "pre_resp", st.r.preResp);
+			dictNum(e, "elapsed_us", st.r.pollUs);
+			steps->setObject(e);
+			e->release();
+		}
+		uint32_t w = 0;
+		for (unsigned i = 0; i < sr->count; i++) w += sr->steps[i].r.writes;
+		dictNum(d, "mailbox_writes", w);
+	}
+	d->setObject("messages", steps);
+	if (comboRead) {
+		OSArray *h = OSArray::withCapacity(16);
+		if (h) {
+			for (int i = 0; i < 16; i++) {
+				OSNumber *n = OSNumber::withNumber(combo[i], 32);
+				if (n) { h->setObject(n); n->release(); }
+			}
+			d->setObject("combo_pptable_head64", h);
+			h->release();
+		}
+	}
+	dictNum(d, "refused_writes", refusedWrites_ - refusedBefore);
+	dictNum(d, "vram_write_refused", vramWriteRefused_ - vramRefusedBefore);
+	dictNum(d, "elapsed_us", (nowNs() - t0) / 1000, 64);
+	setProperty("RDNA3SmuSetup", d);
+	steps->release();
+	d->release();
+	LOG("smusetup done: ok=%d skipped=%d (%s), %u messages", ok, skipped, err, sr ? sr->count : 0);
+	if (sr) IOFree(sr, sizeof(smu13::SetupResult));
+	return ok;
+}
+
+void RDNA3Graphics::lateProbe(IOTimerEventSource *)
+{
+	OSDictionary *d = OSDictionary::withCapacity(24), *v = OSDictionary::withCapacity(regs::kPostProbeCount);
+	if (!d || !v) {
+		if (d) d->release();
+		if (v) v->release();
+		return;
+	}
+	uint32_t now[32] = {};
+	snapshotPostProbe(now);
+	unsigned nonzero = 0;
+	for (unsigned i = 0; i < regs::kPostProbeCount; i++) {
+		dictHex(v, regs::kPostProbeDefs[i].name, now[i]);
+		nonzero += now[i] != 0 && now[i] != 0xFFFFFFFFu;
+		LOG("postprobe+%us: %-26s 0x%08x", regs::kLateProbeMs / 1000, regs::kPostProbeDefs[i].name, now[i]);
+	}
+	const uint32_t cp = now[regs::kPpCpStat], bl = now[regs::kPpBootloadStatus];
+	d->setObject("regs", v);
+	v->release();
+	dictNum(d, "ms_after_autoload", regs::kLateProbeMs);
+	dictNum(d, "nonzero", nonzero);
+	dictBool(d, "rlc_bootload_complete", cp != 0xFFFFFFFFu && (bl & regs::kBootloadComplete));
+	dictBool(d, "cp_stat_idle", cp == 0);
+	dictBool(d, "smu_setup_ok", smuSetupOk_);
+	setProperty("RDNA3PostProbeLate", d);
+	d->release();
+	if (ihEnabled_ && ihRegsOk_ && mmio_)
+		serviceRing();
+	publishIhStats("late +10 s");
 }

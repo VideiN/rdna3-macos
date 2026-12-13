@@ -166,6 +166,8 @@ constexpr uint32_t kMmhubFbOffsetLocal = 0x08d7, kMmhubFbOffsetExpected = 0x1A8D
 //   3 MiB / +4 KiB / +8 KiB   KM ring / cmd_resp / fence   (4 KiB each, PAGE aligned like amdgpu_bo_create_kernel)
 //   [4 MiB, 5 MiB)            SMC ucode (fw_buf, PAGE aligned; payload 0x3fe00)
 //   [5 MiB, 5 MiB + 256 KiB)  IH ring 0 (IH_RING_SIZE), wptr write-back dword at 5 MiB + 256 KiB  (Phase 2.2)
+//   [6 MiB, 6 MiB + 64 KiB)   SMU driver table (SetDriverDramAddr; COMBO_PPTABLE lands here)   (Phase 2.3)
+//   [6 MiB + 128 KiB, +0x19000) SMU tool table PMSTATUSLOG (SetToolsDramAddr, SMU13_TOOL_SIZE)  (Phase 2.3)
 //   [8 MiB, 16 MiB)           non-PSP ucodes for PSP autoload, one PAGE-aligned slot each      (Phase 2.2)
 //   [16 MiB, 64 MiB)          TMR (PSP_TMR_ALIGNMENT; size from LOAD_TOC, golden 0x1300000) -- never CPU-written
 // CPU writes to VRAM are refused outside [kVramWriteLo, kVramWriteHi); kVramWriteHi is the TMR start.
@@ -177,6 +179,11 @@ constexpr uint32_t kSmcFwMax = 0x00100000u;
 constexpr uint64_t kIhRingVramOffset = 0x00500000ull;
 constexpr uint32_t kIhRingSize = 256 * 1024;
 constexpr uint64_t kIhWptrVramOffset = 0x00540000ull;
+constexpr uint64_t kSmuDriverTableVramOffset = 0x00600000ull;
+constexpr uint32_t kSmuDriverTableSize = 0x10000u;      // >= every SMU 13.0.0 table except PMSTATUSLOG (COMBO 0x4000)
+constexpr uint64_t kSmuToolTableVramOffset = 0x00620000ull;
+constexpr uint32_t kSmuToolTableSize = 0x19000u;        // SMU13_TOOL_SIZE
+constexpr uint32_t kSmuComboPptableSize = 0x4000u;      // MP0_MP1_DATA_REGION_SIZE_COMBOPPTABLE
 constexpr uint64_t kNpFwBufVramOffset = 0x00800000ull;
 constexpr uint32_t kNpFwBufMax = 0x00800000u;
 constexpr uint64_t kTmrVramOffset = 0x01000000ull;
@@ -185,6 +192,11 @@ constexpr uint64_t kVramWriteLo = 0x00200000ull, kVramWriteHi = 0x01000000ull;
 static_assert(kVramWriteHi <= kTmrVramOffset, "the CPU write window must end at or before the TMR");
 static_assert(kSmcFwVramOffset + kSmcFwMax <= kIhRingVramOffset, "SMC slot / IH ring overlap");
 static_assert(kIhRingVramOffset + kIhRingSize <= kIhWptrVramOffset, "IH ring / wptr overlap");
+static_assert(kIhWptrVramOffset + 4 <= kSmuDriverTableVramOffset, "IH wptr / SMU driver table overlap");
+static_assert(kSmuDriverTableVramOffset + kSmuDriverTableSize <= kSmuToolTableVramOffset, "SMU tables overlap");
+static_assert(kSmuToolTableVramOffset + kSmuToolTableSize <= kNpFwBufVramOffset, "SMU tool table / fw_buf overlap");
+static_assert(kSmuComboPptableSize <= kSmuDriverTableSize, "COMBO_PPTABLE must fit the driver table");
+static_assert((kSmuDriverTableVramOffset & 0xfff) == 0 && (kSmuToolTableVramOffset & 0xfff) == 0, "PAGE alignment");
 static_assert(kIhWptrVramOffset + 4 <= kNpFwBufVramOffset, "IH wptr / fw_buf overlap");
 static_assert(kNpFwBufVramOffset + kNpFwBufMax <= kTmrVramOffset, "fw_buf / TMR overlap");
 // smu_v13_0_check_fw_status(): SMN MP1_Public | smnMP1_FIRMWARE_FLAGS (kSmnMp1FirmwareFlags above), bit 0.
@@ -264,6 +276,8 @@ constexpr unsigned kPostProbeCount = sizeof(kPostProbeDefs) / sizeof(kPostProbeD
 constexpr unsigned kPpCpStat = 2, kPpBootloadStatus = 5;
 constexpr uint32_t kBootloadComplete = 0x80000000u;   // RLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK
 constexpr uint32_t kAutoloadPollMs = 2000;            // Director answer 013 Q2(a)
+constexpr uint32_t kLateProbeMs = 10000;             // RDNA3PostProbeLate (task 014: GFXOFF disallowed -> GC stays up)
+constexpr uint64_t kGoldenSmuFeatureMask = 0x0003ebb871ffffffull;   // golden amdgpu_pm_info "SMC Feature Mask" (idle)
 
 // golden-dump/amdgpu_firmware_info.txt
 constexpr uint32_t kGoldenSdma = 0x1b, kGoldenPfp = 0xa50, kGoldenMe = 0x9a6, kGoldenMec = 0xa78, kGoldenMes = 0x86,

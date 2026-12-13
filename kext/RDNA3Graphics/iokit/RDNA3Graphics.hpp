@@ -12,12 +12,16 @@
 // non-PSP IP firmware (SDMA TH0/TH1, RS64 PFP/ME/MEC + stacks, MES/MES1, IMU, RLC) via LOAD_IP_FW in AMDGPU_UCODE_ID
 // order, GFX_CMD_ID_AUTOLOAD_RLC after RLC_G, read-only wait for RLC autoload completion and a post-bringup probe.
 // Kill switches: -rdna3-noih, -rdna3-noautoload.
+// Phase 2.3: right after AUTOLOAD_RLC, the SCPM-gated SMU 13.0.0 subset of smu_smc_hw_setup (driver/tool table
+// addresses, COMBO_PPTABLE read, RunDcBtc, EnableAllSmuFeatures, feature-mask queries, DisallowGfxOff), then the RLC
+// bootload wait; RDNA3SmuSetup, RDNA3PostProbeLate (+10 s). Kill switch: -rdna3-nosmuinit. No SMU message on stop().
 #pragma once
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
@@ -25,6 +29,7 @@
 #include "amd/ih6.hpp"
 #include "amd/psp13.hpp"
 #include "amd/reg_base.hpp"
+#include "amd/smu13_setup.hpp"
 
 class RDNA3Graphics : public IOService {
 	OSDeclareDefaultStructors(RDNA3Graphics)
@@ -76,6 +81,9 @@ private:
 	// Phase 2.2
 	void runIh6();
 	void runPspAutoload();
+	bool runSmuSetup();                                  // Phase 2.3 (answer 014), called right after AUTOLOAD_RLC
+	void lateProbe(IOTimerEventSource *);                // work loop, +10 s: GC still alive? (GFXOFF disallowed)
+	void cancelLateProbe();
 	bool attachMsi();
 	void detachMsi();
 	void ihTeardown(const char *why);
@@ -124,6 +132,10 @@ private:
 	// Phase 2.2 state
 	IOWorkLoop *workLoop_ = nullptr;
 	IOFilterInterruptEventSource *irqSrc_ = nullptr;
+	IOTimerEventSource *lateTimer_ = nullptr;
+	rdna3::smu13::Mailbox smuMb_{};
+	bool smuMbOk_ = false;                // RDNA3Smu13 version queries succeeded on this mailbox
+	bool smuSetupOk_ = false;
 	int msiIndex_ = -1;
 	int msiType_ = 0;
 	volatile SInt32 irqCount_ = 0;     // primary-interrupt (filter) count

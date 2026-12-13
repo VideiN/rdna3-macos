@@ -25,6 +25,19 @@ namespace smu13 {
 constexpr uint32_t kMsgTestMessage = 0x1;  // not allowed at runtime (kept for the refusal test)
 constexpr uint32_t kMsgGetSmuVersion = 0x2;
 constexpr uint32_t kMsgGetDriverIfVersion = 0x3;
+// Phase 2.3 setup messages (smu_v13_0_0_ppsmc.h), Director answer 014 Q1(a)+Q2(a)+Q3(a): sendSetupMsg() only.
+constexpr uint32_t kMsgEnableAllSmuFeatures = 0x06;
+constexpr uint32_t kMsgGetRunningSmuFeaturesLow = 0x0C;   // MSG_MAP(GetEnabledSmuFeaturesLow, ...)
+constexpr uint32_t kMsgGetRunningSmuFeaturesHigh = 0x0D;  // MSG_MAP(GetEnabledSmuFeaturesHigh, ...)
+constexpr uint32_t kMsgSetDriverDramAddrHigh = 0x0E;
+constexpr uint32_t kMsgSetDriverDramAddrLow = 0x0F;
+constexpr uint32_t kMsgSetToolsDramAddrHigh = 0x10;
+constexpr uint32_t kMsgSetToolsDramAddrLow = 0x11;
+constexpr uint32_t kMsgTransferTableSmu2Dram = 0x12;
+constexpr uint32_t kMsgDisallowGfxOff = 0x29;
+constexpr uint32_t kMsgRunDcBtc = 0x36;
+// smu13_driver_if_v13_0_0.h
+constexpr uint32_t kTableComboPptable = 1;   // TABLE_COMBO_PPTABLE (the only table that may be transferred)
 
 // smu_cmn.c SMU_RESP_*
 constexpr uint32_t kRespNone = 0x00;
@@ -63,6 +76,12 @@ struct MsgResult {
 };
 
 bool isAllowed(uint32_t msg);
+// The approved Phase 2.3 setup set, including parameter rules: queries/GfxOff/BTC/EnableAll take param 0,
+// TransferTableSmu2Dram only TABLE_COMBO_PPTABLE (SMU -> DRAM read), the address messages any value.
+// Never: SetAllowedFeaturesMask*, TransferTableDram2Smu, OverridePcieParameters, Set*ByFreq, PPT, fan, BACO, resets,
+// DisableAllSmuFeatures, PrepareMp1ForUnload.
+bool isSetupAllowed(uint32_t msg, uint32_t param);
+int sendSetupMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r);
 // skipPrePoll: only for the first message after the PSP loaded the PMFW (SMU_FW_INIT).
 int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r,
             bool skipPrePoll = false);
