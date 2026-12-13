@@ -157,6 +157,7 @@ constexpr uint32_t kGfxCmdSetupTmr = 0x05;
 constexpr uint32_t kGfxCmdLoadIpFw = 0x06;
 constexpr uint32_t kGfxCmdDestroyTmr = 0x07;
 constexpr uint32_t kGfxCmdLoadToc = 0x20;
+constexpr uint32_t kGfxCmdAutoloadRlc = 0x21;   // GFX_CMD_ID_AUTOLOAD_RLC (psp_rlc_autoload_start, no payload)
 // enum psp_gfx_fw_type
 constexpr uint32_t kGfxFwTypeSmu = 18;
 constexpr uint32_t kTmrFlagVirtPhyAddr = 0x2;       // psp_gfx_cmd_setup_tmr.bitfield.virt_phy_addr (bit 1)
@@ -268,6 +269,45 @@ struct KmResult {
 // lay.smcOff through k.mem (amdgpu_ucode_init_single_fw memcpy into fw_buf).
 int runKm(KmRing &k, const uint8_t *toc, uint32_t tocLen, const FwSink &tocSink, uint64_t tocMc, const uint8_t *smc,
           uint32_t smcLen, Order order, KmResult *res);
+
+// ---- Phase 2.2: non-PSP IP firmware + GFX_CMD_ID_AUTOLOAD_RLC (psp_load_non_psp_fw / psp_rlc_autoload_start) -----
+// Every ucode gets its own PAGE-aligned slot in fw_buf (amdgpu_ucode_init_bo: fw_offset += ALIGN(ucode_size,
+// PAGE_SIZE)), so all of them are still in VRAM when AUTOLOAD_RLC runs. LOAD_IP_FW in list order; AUTOLOAD_RLC is sent
+// right after the piece whose ucodeId == autoloadAfterId (AMDGPU_UCODE_ID_RLC_G).
+struct NpPiece {
+	const uint8_t *data;
+	uint32_t size;
+	uint32_t fwType;
+	uint32_t ucodeId;
+	const char *name;
+};
+
+constexpr uint32_t kMaxNpPieces = 32;
+
+struct NpRecord {
+	uint32_t fwType, ucodeId, size;
+	uint64_t mc;
+	CmdRecord cmd;
+};
+
+struct NpResult {
+	int status;
+	int failedIndex;        // index of the piece that failed (-1: none / autoload)
+	uint32_t loaded;        // LOAD_IP_FW with resp.status == 0
+	uint32_t count;
+	NpRecord rec[kMaxNpPieces];
+	bool autoloadSent, autoloadOk;
+	CmdRecord autoload;
+	uint64_t fwBufMc;
+	uint32_t fwBufUsed;
+	uint32_t writes;
+};
+
+void prepAutoloadRlc(uint32_t cmd[kCmdDw]);
+
+// fwBufOff/fwBufMax: VRAM range for the ucodes (must not overlap the ring/cmd/fence/SMC/TMR of k.lay).
+int loadNonPspFw(KmRing &k, const NpPiece *pieces, uint32_t n, uint32_t autoloadAfterId, uint64_t fwBufOff,
+                 uint32_t fwBufMax, NpResult *res);
 
 const char *kmStatusName(int s);
 const char *stageName(int s);

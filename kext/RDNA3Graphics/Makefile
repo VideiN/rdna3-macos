@@ -1,28 +1,32 @@
-# RDNA3Graphics.kext — Phase 2.1 (BAR mapping + IP Discovery + PSP 13.0.0 SOS load + KM ring / TOC / SMC / TMR
-#                                + SMU 13.0.0 version queries)
+# RDNA3Graphics.kext — Phase 2.2 (BAR mapping + IP Discovery + PSP 13.0.0 SOS load + KM ring / TOC / SMC / TMR
+#                                + SMU 13.0.0 version queries + IH 6.0 MSI ring + non-PSP FW load + AUTOLOAD_RLC)
 #   make          build build/RDNA3Graphics.kext   (macOS guest, Xcode)
 #   make test     host unit tests (discovery/reg_base vs golden dump; psp_ucode/smu_ucode/smu13/psp13 vs firmware +
 #                 simulators)
-#   FW=<dir>      directory holding psp_13_0_0_sos.bin + smu_13_0_0.bin (default ../../third_party/firmware/navi31;
-#                 never committed)
+#   FW=<dir>      directory holding psp_13_0_0_sos.bin, smu_13_0_0.bin, sdma_6_0_0.bin and
+#                 gc_11_0_0_{pfp,me,mec,mes_2,mes1,imu,rlc}.bin (default ../../third_party/firmware/navi31; never committed)
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.2.1
+VERSION  = 0.3.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
 FW      ?= ../../third_party/firmware/navi31
 SOS_BIN  = $(FW)/psp_13_0_0_sos.bin
 SMU_BIN  = $(FW)/smu_13_0_0.bin
+# Phase 2.2 autoload set (gfx_ucode.hpp FileId order): file name -> C symbol rdna3_fw_<name with . and - as _>
+GFX_FW   = sdma_6_0_0 gc_11_0_0_pfp gc_11_0_0_me gc_11_0_0_mec gc_11_0_0_mes_2 gc_11_0_0_mes1 gc_11_0_0_imu \
+           gc_11_0_0_rlc
+GFX_OBJS = $(GFX_FW:%=$(BUILD)/obj/gen/%_fw.o)
 GEN      = $(BUILD)/gen
 .DEFAULT_GOAL := all
 
 SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp \
-           amd/psp13.cpp
+           amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp
 SRCS_C   = iokit/kmod_info.c
 OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
-           $(BUILD)/obj/gen/smu_13_0_0_fw.o
+           $(BUILD)/obj/gen/smu_13_0_0_fw.o $(GFX_OBJS)
 HDRS     = $(wildcard amd/*.hpp iokit/*.hpp)
 
 # firmware embedded at build time (tools/bin2c.py); build/ is git-ignored
@@ -30,6 +34,8 @@ $(GEN)/psp_13_0_0_sos_fw.c: $(SOS_BIN) tools/bin2c.py
 	python3 tools/bin2c.py $(SOS_BIN) $@ rdna3_psp_13_0_0_sos
 $(GEN)/smu_13_0_0_fw.c: $(SMU_BIN) tools/bin2c.py
 	python3 tools/bin2c.py $(SMU_BIN) $@ rdna3_smu_13_0_0
+$(GEN)/%_fw.c: $(FW)/%.bin tools/bin2c.py
+	python3 tools/bin2c.py $< $@ rdna3_fw_$*
 
 .PHONY: all test clean
 all: $(KEXT)
@@ -78,8 +84,14 @@ $(BUILD)/test_psp: $(PSP_SRCS) amd/psp_ucode.hpp amd/smu_ucode.hpp amd/smu13.hpp
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(PSP_SRCS) -o $@
 
-test: $(BUILD)/test_discovery $(BUILD)/test_psp
+GFX_SRCS = tools/test_gfx.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/psp13.cpp amd/psp_ucode.cpp
+$(BUILD)/test_gfx: $(GFX_SRCS) amd/gfx_ucode.hpp amd/ih6.hpp amd/psp13.hpp amd/hwio.hpp
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(HOSTFLAGS) $(GFX_SRCS) -o $@
+
+test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
+	./$(BUILD)/test_gfx $(FW)
 	./$(BUILD)/test_discovery $(GOLDEN)
 	./$(BUILD)/test_discovery $(GOLDEN) --emit > $(BUILD)/emit_selftest.log
 	python3 tools/verify_discovery.py $(BUILD)/emit_selftest.log $(GOLDEN)

@@ -8,14 +8,21 @@
 // Phase 2.1: PSP KM ring (C2PMSG_64/67/69/70/71) -> LOAD_TOC -> LOAD_IP_FW(SMC) -> SETUP_TMR (upstream order), then
 // SMU check_fw_status -> GetDriverIfVersion -> GetSmuVersion. If the sOS was already alive at start (boot #2 without
 // a GPU reset) the PSP path is read-only and only the SMU queries run (Director answer 012 Q2).
+// Phase 2.2: 64-bit MSI (IOFilterInterruptEventSource on a dedicated IOWorkLoop, storm guard) + IH 6.0 ring 0 in VRAM;
+// non-PSP IP firmware (SDMA TH0/TH1, RS64 PFP/ME/MEC + stacks, MES/MES1, IMU, RLC) via LOAD_IP_FW in AMDGPU_UCODE_ID
+// order, GFX_CMD_ID_AUTOLOAD_RLC after RLC_G, read-only wait for RLC autoload completion and a post-bringup probe.
+// Kill switches: -rdna3-noih, -rdna3-noautoload.
 #pragma once
 
 #include <IOKit/IOService.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
 #include "amd/hwio.hpp"
+#include "amd/ih6.hpp"
 #include "amd/psp13.hpp"
 #include "amd/reg_base.hpp"
 
@@ -66,6 +73,21 @@ private:
 	void runSmu13();
 	void runPsp13();
 	void runPspKm();
+	// Phase 2.2
+	void runIh6();
+	void runPspAutoload();
+	bool attachMsi();
+	void detachMsi();
+	void ihTeardown(const char *why);
+	bool vramZero(uint64_t off, uint32_t len);
+	static bool ioVramZero(void *ctx, uint64_t off, uint32_t len);
+	bool irqFilter(IOFilterInterruptEventSource *src);
+	void irqAction(IOInterruptEventSource *src, int count);
+	void snapshotPostProbe(uint32_t *out);
+	void serviceRing();
+	void decodeIvs();          // work loop: classify the IVs between rptr and wptr (amdgpu_ih_decode_iv_helper)
+	void publishIhStats(const char *when);
+	IOReturn ihStatsAction(void *, void *, void *, void *);   // IOWorkLoop::runAction target (serialised with IRQs)
 	bool allowWrite(uint32_t dw);                 // add to the allowlist
 	bool writeAllowed(uint32_t dw) const;
 	void wreg32Checked(uint32_t dw, uint32_t v);  // BAR5-direct, allowlisted dwords only; anything else is refused
@@ -83,7 +105,7 @@ private:
 	static void ioMdelay(void *ctx, uint32_t ms);
 	static bool ioStage(void *ctx, const uint8_t *data, uint32_t len);
 
-	static constexpr unsigned kMaxWriteAllow = 16;
+	static constexpr unsigned kMaxWriteAllow = 32;
 	uint32_t wrAllow_[kMaxWriteAllow] = {};
 	unsigned wrAllowN_ = 0;
 	uint32_t refusedWrites_ = 0;
@@ -96,7 +118,37 @@ private:
 	bool pspSosOk_ = false;           // sOS running (loaded now or already alive)
 	bool pspAlreadyAlive_ = false;    // C2PMSG_81 != 0 before this driver wrote anything
 	bool smcLoadedNow_ = false;       // LOAD_IP_FW(SMC) succeeded in this boot -> first SMU message skips pre-poll
+	bool kmTmrOk_ = false;             // ring + TOC + SMC + TMR all succeeded in this boot
 	rdna3::psp13::KmRing km_ = {};
+
+	// Phase 2.2 state
+	IOWorkLoop *workLoop_ = nullptr;
+	IOFilterInterruptEventSource *irqSrc_ = nullptr;
+	int msiIndex_ = -1;
+	int msiType_ = 0;
+	volatile SInt32 irqCount_ = 0;     // primary-interrupt (filter) count
+	volatile SInt32 irqActions_ = 0;   // work-loop action count
+	volatile SInt32 ivConsumed_ = 0;   // IH entries acknowledged
+	rdna3::ih6::StormGuard storm_ = {0, 0, 1000, 0, false};
+	volatile bool stormHandled_ = false;
+	rdna3::ih6::Regs ihRegs_ = {};
+	bool ihRegsOk_ = false;
+	bool ihEnabled_ = false;
+	uint32_t ihTeardownWrites_ = 0;
+	// IV telemetry (work loop only): distinct (client_id, src_id) with counts and the first raw entry of each
+	struct IvClass {
+		uint8_t client, src;
+		uint32_t count;
+		uint32_t first[8];
+	};
+	static constexpr unsigned kMaxIvClasses = 16;
+	IvClass ivClass_[kMaxIvClasses] = {};
+	unsigned ivClassN_ = 0;
+	uint32_t ivOther_ = 0, ivDecoded_ = 0, ivReadFail_ = 0;
+	uint64_t ihEnableNs_ = 0;
+	uint32_t postBefore_[32] = {};
+	uint32_t postDw_[32] = {};
+	bool postDwOk_ = false;
 	rdna3::IpRegTable *regs_ = nullptr;   // IOMalloc'd; valid when regsOk_
 	bool regsOk_ = false;
 	uint32_t rsmuIndexDw_ = 0, rsmuDataDw_ = 0;

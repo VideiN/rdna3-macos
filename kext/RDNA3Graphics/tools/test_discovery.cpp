@@ -177,6 +177,22 @@ void regTable(const std::vector<Golden> &g)
 		uint32_t d = 0;
 		CHECK(t.regOffset(p.hwId, p.instance, p.seg, p.local, &d) && d == p.expectDword, "probe %s.%s -> 0x%x (exp 0x%x)", p.ip, p.name, d, p.expectDword);
 	}
+	// Phase 2.2 tables: IH 6.0 (written), MMHUB aperture / NBIO interrupt / post-probe (read only)
+	{
+		auto chk = [&](const regs::RegDef &p, const char *tbl) {
+			uint32_t d = 0;
+			CHECK(t.regOffset(p.hwId, 0, p.seg, p.local, &d) && d == p.expectDword, "%s %s -> 0x%x (exp 0x%x)", tbl, p.name, d, p.expectDword);
+		};
+		for (const auto &p : regs::kIhRegDefs) chk(p, "ih6");
+		for (const auto &p : regs::kMmhubApertureDefs) chk(p, "mmhub");
+		for (const auto &p : regs::kPostProbeDefs) chk(p, "postprobe");
+		chk(regs::kIhChicken, "ih6");
+		chk(regs::kNbioInterruptCntl, "nbio");
+		chk(regs::kNbioInterruptCntl2, "nbio");
+		CHECK(regs::kIhRegCount == 14 && regs::kMmhubApertureCount == 12 && regs::kPostProbeCount == 19, "phase 2.2 table sizes");
+		CHECK(std::strcmp(regs::kPostProbeDefs[regs::kPpCpStat].name, "CP_STAT") == 0 &&
+		      std::strcmp(regs::kPostProbeDefs[regs::kPpBootloadStatus].name, "RLC_RLCS_BOOTLOAD_STATUS") == 0, "post-probe indices");
+	}
 	// SDMA0/SDMA1 discovery entries carry the GC bases (sdma_v6_0 addresses through GC_HWIP)
 	for (uint8_t sgm = 0; sgm < 4; sgm++) {
 		uint32_t gc = 0, s0 = 1, s1 = 2;

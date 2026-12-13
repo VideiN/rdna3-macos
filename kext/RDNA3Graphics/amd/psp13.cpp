@@ -451,6 +451,79 @@ int runKm(KmRing &k, const uint8_t *toc, uint32_t tocLen, const FwSink &tocSink,
 	return kKmOk;
 }
 
+void prepAutoloadRlc(uint32_t cmd[kCmdDw])
+{
+	for (uint32_t i = 0; i < kCmdDw; i++) cmd[i] = 0;
+	cmd[kCmdDwCmdId] = kGfxCmdAutoloadRlc;
+}
+
+int loadNonPspFw(KmRing &k, const NpPiece *pieces, uint32_t n, uint32_t autoloadAfterId, uint64_t fwBufOff,
+                 uint32_t fwBufMax, NpResult *res)
+{
+	if (!res)
+		return kKmErrArgs;
+	*res = NpResult{};
+	res->failedIndex = -1;
+	auto fail = [&](int st, int idx) {
+		res->status = st;
+		res->failedIndex = idx;
+		res->writes = k.writes;
+		return st;
+	};
+	if (!k.created || !layoutOk(k) || !pieces || !n || n > kMaxNpPieces || !aligned(fwBufOff, 0x1000) || !fwBufMax)
+		return fail(kKmErrArgs, -1);
+	const KmLayout &l = k.lay;
+	const uint64_t used[5][2] = {{l.ringOff, kRingSize}, {l.cmdOff, kCmdBufSize}, {l.fenceOff, kFenceBufSize},
+	                             {l.smcOff, l.smcMax}, {l.tmrOff, l.tmrMax}};
+	for (const auto &u : used)
+		if (!disjoint(fwBufOff, fwBufMax, u[0], u[1]))
+			return fail(kKmErrArgs, -1);
+	// the autoload trigger must be in the list, and be its last element (nothing may follow it)
+	if (pieces[n - 1].ucodeId != autoloadAfterId)
+		return fail(kKmErrArgs, -1);
+	// layout pass: every piece fits (PAGE aligned slots)
+	uint64_t off = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		if (!pieces[i].data || !pieces[i].size || (pieces[i].size & 3))
+			return fail(kKmErrPayload, (int)i);
+		off += (pieces[i].size + 0xFFFull) & ~0xFFFull;
+		if (off > fwBufMax)
+			return fail(kKmErrPayload, (int)i);
+	}
+	res->fwBufMc = l.fbBase + fwBufOff;
+	res->fwBufUsed = (uint32_t)off;
+
+	uint32_t cmd[kCmdDw];
+	off = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		const NpPiece &p = pieces[i];
+		NpRecord &r = res->rec[i];
+		res->count = i + 1;
+		r.fwType = p.fwType;
+		r.ucodeId = p.ucodeId;
+		r.size = p.size;
+		r.mc = l.fbBase + fwBufOff + off;
+		if (!k.mem.write(k.mem.ctx, fwBufOff + off, p.data, p.size))
+			return fail(kKmErrMem, (int)i);
+		prepLoadIpFw(cmd, r.mc, p.size, p.fwType);
+		if (submitCmd(k, cmd, 0, &r.cmd) != kKmOk)
+			return fail(r.cmd.status, (int)i);
+		res->loaded++;
+		off += (p.size + 0xFFFull) & ~0xFFFull;
+		if (p.ucodeId == autoloadAfterId) {
+			// "Start rlc autoload after psp received all the gfx firmware"
+			prepAutoloadRlc(cmd);
+			res->autoloadSent = true;
+			if (submitCmd(k, cmd, 0, &res->autoload) != kKmOk)
+				return fail(res->autoload.status, -1);
+			res->autoloadOk = true;
+		}
+	}
+	res->status = kKmOk;
+	res->writes = k.writes;
+	return kKmOk;
+}
+
 const char *kmStatusName(int s)
 {
 	switch (s) {
@@ -488,6 +561,7 @@ const char *gfxCmdName(uint32_t id)
 	case kGfxCmdLoadIpFw: return "LOAD_IP_FW";
 	case kGfxCmdDestroyTmr: return "DESTROY_TMR";
 	case kGfxCmdLoadToc: return "LOAD_TOC";
+	case kGfxCmdAutoloadRlc: return "AUTOLOAD_RLC";
 	default: return "?";
 	}
 }

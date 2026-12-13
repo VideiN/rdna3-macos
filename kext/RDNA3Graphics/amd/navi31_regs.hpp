@@ -161,24 +161,114 @@ constexpr uint32_t kMp0C2pmsg71Local = 0x0087, kMp0C2pmsg71Expected = 0x16087;
 // MMHUB base[0] 0x1A000 -> 0x1A8D7. Used for SETUP_TMR system_phy_addr (amdgpu_gmc_vram_mc2pa). Read only.
 constexpr uint32_t kMmhubFbOffsetLocal = 0x08d7, kMmhubFbOffsetExpected = 0x1A8D7;
 
-// VRAM layout for Phase 2.1 (all inside the 1 GiB BAR0 window; approved in Director answer 012 Q3):
+// VRAM layout (all inside the 1 GiB BAR0 window; Director answers 012 Q3 and 013 Q1/Q3):
 //   [2 MiB, 3 MiB)            fw_pri (PSP_1_MEG)           kPspFwBufVramOffset
 //   3 MiB / +4 KiB / +8 KiB   KM ring / cmd_resp / fence   (4 KiB each, PAGE aligned like amdgpu_bo_create_kernel)
-//   [4 MiB, 8 MiB)            SMC ucode (fw_buf, PAGE aligned)
+//   [4 MiB, 5 MiB)            SMC ucode (fw_buf, PAGE aligned; payload 0x3fe00)
+//   [5 MiB, 5 MiB + 256 KiB)  IH ring 0 (IH_RING_SIZE), wptr write-back dword at 5 MiB + 256 KiB  (Phase 2.2)
+//   [8 MiB, 16 MiB)           non-PSP ucodes for PSP autoload, one PAGE-aligned slot each      (Phase 2.2)
 //   [16 MiB, 64 MiB)          TMR (PSP_TMR_ALIGNMENT; size from LOAD_TOC, golden 0x1300000) -- never CPU-written
-// CPU writes to VRAM are refused outside [kVramWriteLo, kVramWriteHi).
+// CPU writes to VRAM are refused outside [kVramWriteLo, kVramWriteHi); kVramWriteHi is the TMR start.
 constexpr uint64_t kPspRingVramOffset = 0x00300000ull;
 constexpr uint64_t kPspCmdVramOffset = 0x00301000ull;
 constexpr uint64_t kPspFenceVramOffset = 0x00302000ull;
 constexpr uint64_t kSmcFwVramOffset = 0x00400000ull;
-constexpr uint32_t kSmcFwMax = 0x00400000u;
+constexpr uint32_t kSmcFwMax = 0x00100000u;
+constexpr uint64_t kIhRingVramOffset = 0x00500000ull;
+constexpr uint32_t kIhRingSize = 256 * 1024;
+constexpr uint64_t kIhWptrVramOffset = 0x00540000ull;
+constexpr uint64_t kNpFwBufVramOffset = 0x00800000ull;
+constexpr uint32_t kNpFwBufMax = 0x00800000u;
 constexpr uint64_t kTmrVramOffset = 0x01000000ull;
 constexpr uint32_t kTmrMax = 0x03000000u;
-constexpr uint64_t kVramWriteLo = 0x00200000ull, kVramWriteHi = 0x00800000ull;
+constexpr uint64_t kVramWriteLo = 0x00200000ull, kVramWriteHi = 0x01000000ull;
+static_assert(kVramWriteHi <= kTmrVramOffset, "the CPU write window must end at or before the TMR");
+static_assert(kSmcFwVramOffset + kSmcFwMax <= kIhRingVramOffset, "SMC slot / IH ring overlap");
+static_assert(kIhRingVramOffset + kIhRingSize <= kIhWptrVramOffset, "IH ring / wptr overlap");
+static_assert(kIhWptrVramOffset + 4 <= kNpFwBufVramOffset, "IH wptr / fw_buf overlap");
+static_assert(kNpFwBufVramOffset + kNpFwBufMax <= kTmrVramOffset, "fw_buf / TMR overlap");
 // smu_v13_0_check_fw_status(): SMN MP1_Public | smnMP1_FIRMWARE_FLAGS (kSmnMp1FirmwareFlags above), bit 0.
 constexpr uint32_t kGoldenSmuVersion = 0x004e8300u;     // amdgpu_firmware_info.txt SMC 78.131.0
 constexpr uint32_t kGoldenSmuIfVersion = 0x00000040u;   // dmesg "smu fw if version = 0x00000040"
 constexpr uint32_t kGoldenTmrSize = 0x01300000u;        // dmesg "reserve 0x1300000 ... for PSP TMR"
+
+// ---- Phase 2.2: OSSSYS IH 6.0 (osssys_6_0_0_offset.h, BASE_IDX 0; golden OSSSYS base[0] = 0x10A0) ------------
+struct RegDef {
+	const char *name;
+	uint16_t hwId;
+	uint8_t seg;
+	uint32_t local;
+	uint32_t expectDword;
+};
+// order == ih6::Regs field order
+constexpr RegDef kIhRegDefs[] = {
+	{"IH_RB_CNTL", 40, 0, 0x0080, 0x1120},          {"IH_RB_BASE", 40, 0, 0x0081, 0x1121},
+	{"IH_RB_BASE_HI", 40, 0, 0x0082, 0x1122},       {"IH_RB_RPTR", 40, 0, 0x0083, 0x1123},
+	{"IH_RB_WPTR", 40, 0, 0x0084, 0x1124},          {"IH_RB_WPTR_ADDR_HI", 40, 0, 0x0085, 0x1125},
+	{"IH_RB_WPTR_ADDR_LO", 40, 0, 0x0086, 0x1126},  {"IH_DOORBELL_RPTR", 40, 0, 0x0087, 0x1127},
+	{"IH_CNTL", 40, 0, 0x00c0, 0x1160},             {"IH_CNTL2", 40, 0, 0x00c1, 0x1161},
+	{"IH_RB_CNTL_RING1", 40, 0, 0x008c, 0x112C},    {"IH_STORM_CLIENT_LIST_CNTL", 40, 0, 0x00da, 0x117A},
+	{"IH_INT_FLOOD_CNTL", 40, 0, 0x00d5, 0x1175},   {"IH_MSI_STORM_CTRL", 40, 0, 0x00f1, 0x1191},
+};
+constexpr unsigned kIhRegCount = sizeof(kIhRegDefs) / sizeof(kIhRegDefs[0]);
+// IH_CNTL (0x00c0) is never written (ih_v6_0 does not touch it); everything else above is written by ih6::init/disable.
+// Read only:
+constexpr RegDef kIhChicken = {"IH_CHICKEN", 40, 0, 0x018d, 0x122D};
+// nbio_4_3_0_offset.h regBIF_BX0_INTERRUPT_CNTL/CNTL2 0x00f1/0x00f2 BASE_IDX 2 (NBIF base[2] 0xD20). Linux
+// nbio_v4_3_ih_control() writes them (dummy page, IH_DUMMY_RD_OVERRIDE 0 = "dummy read disabled with msi"); out of
+// scope for 013 (Director answer Q4), published read-only.
+constexpr RegDef kNbioInterruptCntl = {"BIF_BX0_INTERRUPT_CNTL", 108, 2, 0x00f1, 0x0E11};
+constexpr RegDef kNbioInterruptCntl2 = {"BIF_BX0_INTERRUPT_CNTL2", 108, 2, 0x00f2, 0x0E12};
+// mmhub_3_0_0_offset.h (BASE_IDX 0, MMHUB base[0] 0x1A000), order == ih6::ApertureRegs; read only
+constexpr RegDef kMmhubApertureDefs[] = {
+	{"MMMC_VM_FB_LOCATION_BASE", 34, 0, 0x08ec, 0x1A8EC},
+	{"MMMC_VM_FB_LOCATION_TOP", 34, 0, 0x08ed, 0x1A8ED},
+	{"MMMC_VM_AGP_BASE", 34, 0, 0x08f0, 0x1A8F0},
+	{"MMMC_VM_AGP_BOT", 34, 0, 0x08ef, 0x1A8EF},
+	{"MMMC_VM_AGP_TOP", 34, 0, 0x08ee, 0x1A8EE},
+	{"MMMC_VM_SYSTEM_APERTURE_LOW_ADDR", 34, 0, 0x08f1, 0x1A8F1},
+	{"MMMC_VM_SYSTEM_APERTURE_HIGH_ADDR", 34, 0, 0x08f2, 0x1A8F2},
+	{"MMMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB", 34, 0, 0x08d8, 0x1A8D8},
+	{"MMMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB", 34, 0, 0x08d9, 0x1A8D9},
+	{"MMMC_VM_MX_L1_TLB_CNTL", 34, 0, 0x08f3, 0x1A8F3},
+	{"MMVM_CONTEXT0_CNTL", 34, 0, 0x0740, 0x1A740},
+	{"MMVM_L2_CNTL", 34, 0, 0x0700, 0x1A700},
+};
+constexpr unsigned kMmhubApertureCount = sizeof(kMmhubApertureDefs) / sizeof(kMmhubApertureDefs[0]);
+
+// ---- Phase 2.2: post-bringup read-only probe (gc_11_0_0_offset.h; GC base[0] 0x1260, base[1] 0xA000) ------------
+// gfx_v11_0_wait_for_rlc_autoload_complete(): done when CP_STAT == 0 and RLC_RLCS_BOOTLOAD_STATUS.BOOTLOAD_COMPLETE
+// (bit 31) == 1 (GC 11.0.0 uses regRLC_RLCS_BOOTLOAD_STATUS, not the _gc_11_0_1 variant).
+constexpr RegDef kPostProbeDefs[] = {
+	{"GRBM_STATUS", 11, 0, 0x0da4, 0x2004},
+	{"GRBM_STATUS2", 11, 0, 0x0da2, 0x2002},
+	{"CP_STAT", 11, 0, 0x0f40, 0x21A0},
+	{"RLC_CNTL", 11, 1, 0x4c00, 0xEC00},
+	{"RLC_STAT", 11, 1, 0x4c04, 0xEC04},
+	{"RLC_RLCS_BOOTLOAD_STATUS", 11, 1, 0x4e82, 0xEE82},
+	{"GFX_IMU_SCRATCH_0", 11, 1, 0x4068, 0xE068},
+	{"GCMC_VM_FB_LOCATION_BASE", 11, 0, 0x1678, 0x28D8},
+	{"GCMC_VM_FB_LOCATION_TOP", 11, 0, 0x1679, 0x28D9},
+	{"SDMA0_F32_CNTL", 11, 1, 0x589a, 0xF89A},
+	{"SDMA0_QUEUE0_RB_CNTL", 11, 0, 0x0080, 0x12E0},
+	{"SDMA0_STATUS_REG", 11, 0, 0x0025, 0x1285},
+	{"SDMA1_F32_CNTL", 11, 1, 0x58ba, 0xF8BA},
+	{"SDMA1_QUEUE0_RB_CNTL", 11, 0, 0x0680, 0x18E0},
+	{"SDMA1_STATUS_REG", 11, 0, 0x0625, 0x1885},
+	{"IH_RB_CNTL", 40, 0, 0x0080, 0x1120},
+	{"IH_RB_RPTR", 40, 0, 0x0083, 0x1123},
+	{"IH_RB_WPTR", 40, 0, 0x0084, 0x1124},
+	{"IH_CNTL", 40, 0, 0x00c0, 0x1160},
+};
+constexpr unsigned kPostProbeCount = sizeof(kPostProbeDefs) / sizeof(kPostProbeDefs[0]);
+constexpr unsigned kPpCpStat = 2, kPpBootloadStatus = 5;
+constexpr uint32_t kBootloadComplete = 0x80000000u;   // RLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK
+constexpr uint32_t kAutoloadPollMs = 2000;            // Director answer 013 Q2(a)
+
+// golden-dump/amdgpu_firmware_info.txt
+constexpr uint32_t kGoldenSdma = 0x1b, kGoldenPfp = 0xa50, kGoldenMe = 0x9a6, kGoldenMec = 0xa78, kGoldenMes = 0x86,
+                   kGoldenMesKiq = 0x104, kGoldenImu = 0x0b1f4b00, kGoldenRlc = 0x80, kGoldenRlcp = 0x19,
+                   kGoldenRlcv = 0x22;
 
 constexpr uint16_t kPciVendorAmd   = 0x1002;
 constexpr uint16_t kPciDeviceNavi31 = 0x744C;

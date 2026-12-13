@@ -10,10 +10,14 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
 #include "amd/discovery.hpp"
+#include "amd/gfx_ucode.hpp"
+#include "amd/ih6.hpp"
 #include "amd/navi31_regs.hpp"
 #include "amd/psp13.hpp"
 #include "amd/psp_ucode.hpp"
@@ -31,6 +35,22 @@ extern const unsigned char rdna3_smu_13_0_0[];
 extern const unsigned int rdna3_smu_13_0_0_len;
 extern const unsigned int rdna3_smu_13_0_0_crc32;
 extern const char rdna3_smu_13_0_0_sha256[];
+
+// Phase 2.2 autoload set (Makefile GFX_FW, tools/bin2c.py), gfx_ucode::FileId order
+#define RDNA3_FW_DECL(n)                                \
+	extern const unsigned char rdna3_fw_##n[];          \
+	extern const unsigned int rdna3_fw_##n##_len;       \
+	extern const unsigned int rdna3_fw_##n##_crc32;     \
+	extern const char rdna3_fw_##n##_sha256[];
+RDNA3_FW_DECL(sdma_6_0_0)
+RDNA3_FW_DECL(gc_11_0_0_pfp)
+RDNA3_FW_DECL(gc_11_0_0_me)
+RDNA3_FW_DECL(gc_11_0_0_mec)
+RDNA3_FW_DECL(gc_11_0_0_mes_2)
+RDNA3_FW_DECL(gc_11_0_0_mes1)
+RDNA3_FW_DECL(gc_11_0_0_imu)
+RDNA3_FW_DECL(gc_11_0_0_rlc)
+#undef RDNA3_FW_DECL
 }
 
 #define LOG(fmt, ...) IOLog("[RDNA3] " fmt "\n", ##__VA_ARGS__)
@@ -110,6 +130,8 @@ bool RDNA3Graphics::start(IOService *provider)
 		runPsp13();     // sOS (bootloader), or detect an already-alive sOS
 		runPspKm();     // KM ring -> LOAD_TOC -> LOAD_IP_FW(SMC) -> SETUP_TMR (skipped / read-only if already alive)
 		runSmu13();     // check_fw_status -> GetDriverIfVersion -> GetSmuVersion
+		runIh6();       // MSI event source + IH 6.0 ring 0 (VRAM, MC_SPACE 4) if the MMHUB aperture covers it
+		runPspAutoload();  // non-PSP FW -> AUTOLOAD_RLC -> wait for RLC bootload -> RDNA3PostProbe
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
@@ -122,6 +144,8 @@ bool RDNA3Graphics::start(IOService *provider)
 void RDNA3Graphics::stop(IOService *provider)
 {
 	LOG("stop");
+	ihTeardown("stop");   // ih_v6_0_irq_disable() before the interrupt source goes away
+	detachMsi();
 	if (km_.created && mmio_) {
 		// psp_v13_0_ring_destroy(): ring_stop (GFX_CTRL_CMD_ID_DESTROY_RINGS); buffers are ours, nothing to free
 		rdna3::psp13::RingOpResult r{};
@@ -139,6 +163,7 @@ void RDNA3Graphics::stop(IOService *provider)
 
 void RDNA3Graphics::free()
 {
+	detachMsi();
 	unmapBars();
 	if (regs_) {
 		IOFree(regs_, sizeof(*regs_));
@@ -936,6 +961,7 @@ void RDNA3Graphics::runPspKm()
 		      smcFw + smc->payloadOffset(), smc->payloadSize(), kOrderUpstream, &r);
 	}
 	smcLoadedNow_ = r.smcOk;
+	kmTmrOk_ = r.ringOk && r.tocOk && r.smcOk && r.tmrOk;
 	if (r.status != kKmOk) err = kmStatusName(r.status);
 	LOG("pspkm: ring %s (C2PMSG_64 0x%08x -> 0x%08x, %u us) ring MC 0x%llx", r.ringOk ? "OK" : "FAILED",
 	    r.ring.c2p64Before, r.ring.c2p64After, r.ring.waitUs, fbBase_ + regs::kPspRingVramOffset);
@@ -1195,4 +1221,625 @@ publish:
 	steps->release();
 	if (img) IOFree(img, sizeof(psp::SosImage));
 	LOG("psp13 done: ok=%d (%s)", ok, err);
+}
+
+// =================================================================================================================
+// Phase 2.2: 64-bit MSI + IH 6.0, non-PSP firmware + AUTOLOAD_RLC, post-bringup probe
+// =================================================================================================================
+
+namespace {
+const uint8_t kZero4k[4096] = {};
+
+struct EmbeddedFw {
+	const unsigned char *data;
+	unsigned int len, crc;
+	const char *sha;
+};
+
+void dictHex(OSDictionary *d, const char *k, uint32_t v) { dictNum(d, k, v, 32); }
+
+uint64_t nowNs()
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+}  // namespace
+
+bool RDNA3Graphics::vramZero(uint64_t off, uint32_t len)
+{
+	while (len) {
+		const uint32_t n = len < sizeof(kZero4k) ? len : (uint32_t)sizeof(kZero4k);
+		if (!vramWrite(off, kZero4k, n))
+			return false;
+		off += n;
+		len -= n;
+	}
+	return true;
+}
+
+bool RDNA3Graphics::ioVramZero(void *ctx, uint64_t off, uint32_t len)
+{
+	return static_cast<RDNA3Graphics *>(ctx)->vramZero(off, len);
+}
+
+// Primary interrupt context: count, storm guard, then let the work loop run the action.
+bool RDNA3Graphics::irqFilter(IOFilterInterruptEventSource *)
+{
+	OSIncrementAtomic(&irqCount_);
+	if (storm_.tripped)
+		return !stormHandled_;
+	storm_.onIrq(nowNs());
+	return true;
+}
+
+// Work loop: on a storm mask everything (IH off + event source disabled); otherwise acknowledge the ring
+// (amdgpu_ih_process: rptr <- wptr). No interrupt source is enabled by this driver in Phase 2.2.
+void RDNA3Graphics::irqAction(IOInterruptEventSource *, int)
+{
+	OSIncrementAtomic(&irqActions_);
+	if (storm_.tripped) {
+		if (!stormHandled_) {
+			stormHandled_ = true;
+			LOG("ih6: INTERRUPT STORM (> %u/s, %d total) -> IH disabled, MSI source disabled", storm_.limit, irqCount_);
+			ihTeardown("storm");
+			if (irqSrc_) irqSrc_->disable();
+		}
+		return;
+	}
+	if (ihEnabled_ && ihRegsOk_ && mmio_) {
+		serviceRing();
+		if ((irqActions_ & 1023) == 0)
+			publishIhStats("periodic");
+	}
+}
+
+// work loop only: classify, then acknowledge everything up to wptr
+void RDNA3Graphics::serviceRing()
+{
+	decodeIvs();
+	const RegIo io = makeIo();
+	const uint32_t n = ih6::ackAll(io, ihRegs_, regs::kIhRingSize, nullptr);
+	OSAddAtomic((SInt32)n, &ivConsumed_);
+}
+
+// amdgpu_ih_decode_iv_helper(): dw0 client_id[7:0] src_id[15:8] ring_id[23:16] vmid[27:24] vmid_src[31];
+// dw1/dw2 timestamp; dw3 pasid[15:0] node_id[23:16]; dw4..7 src_data. Read through MM_INDEX/MM_DATA (VRAM).
+void RDNA3Graphics::decodeIvs()
+{
+	const uint32_t mask = regs::kIhRingSize - 1;
+	const uint32_t w = rreg32(ihRegs_.rbWptr) & ih6::kRbOffsetMask & mask;
+	uint32_t r = rreg32(ihRegs_.rbRptr) & ih6::kRbOffsetMask & mask;
+	for (unsigned n = 0; r != w && n < 256; n++, r = (r + ih6::kIvEntrySize) & mask) {
+		uint32_t dw[8];
+		if (!readVramIndirect(regs::kIhRingVramOffset + r, dw, sizeof(dw))) {
+			ivReadFail_++;
+			return;
+		}
+		ivDecoded_++;
+		const uint8_t client = (uint8_t)(dw[0] & 0xff), src = (uint8_t)((dw[0] >> 8) & 0xff);
+		unsigned i = 0;
+		while (i < ivClassN_ && !(ivClass_[i].client == client && ivClass_[i].src == src)) i++;
+		if (i == ivClassN_) {
+			if (ivClassN_ >= kMaxIvClasses) {
+				ivOther_++;
+				continue;
+			}
+			ivClass_[i].client = client;
+			ivClass_[i].src = src;
+			memcpy(ivClass_[i].first, dw, sizeof(dw));
+			ivClassN_++;
+			LOG("ih6: new IV class client_id 0x%02x src_id 0x%02x: %08x %08x %08x %08x %08x %08x %08x %08x", client,
+			    src, dw[0], dw[1], dw[2], dw[3], dw[4], dw[5], dw[6], dw[7]);
+		}
+		ivClass_[i].count++;
+	}
+}
+
+IOReturn RDNA3Graphics::ihStatsAction(void *, void *, void *, void *)
+{
+	if (ihEnabled_ && ihRegsOk_ && mmio_)
+		serviceRing();   // whatever arrived since the last interrupt action
+	publishIhStats("after autoload");
+	return kIOReturnSuccess;
+}
+
+void RDNA3Graphics::publishIhStats(const char *when)
+{
+	OSDictionary *d = OSDictionary::withCapacity(16);
+	OSArray *a = OSArray::withCapacity(kMaxIvClasses);
+	if (!d || !a) {
+		if (d) d->release();
+		if (a) a->release();
+		return;
+	}
+	const uint64_t ns = nowNs(), dt = ihEnableNs_ && ns > ihEnableNs_ ? ns - ihEnableNs_ : 0;
+	dictStr(d, "when", when);
+	dictNum(d, "ms_since_ih_enable", dt / 1000000ull, 64);
+	dictNum(d, "irq_count", (uint32_t)irqCount_);
+	dictNum(d, "irq_actions", (uint32_t)irqActions_);
+	dictNum(d, "iv_consumed", (uint32_t)ivConsumed_);
+	dictNum(d, "iv_decoded", ivDecoded_);
+	dictNum(d, "iv_other_classes", ivOther_);
+	dictNum(d, "iv_read_fail", ivReadFail_);
+	dictNum(d, "irq_per_sec_avg", dt ? (uint64_t)(uint32_t)irqCount_ * 1000000000ull / dt : 0, 64);
+	dictBool(d, "storm_tripped", storm_.tripped);
+	dictNum(d, "storm_max_per_sec", storm_.maxPerWindow);
+	dictBool(d, "ih_enabled", ihEnabled_);
+	if (mmio_ && ihRegsOk_) {
+		dictNum(d, "ih_rb_rptr", rreg32(ihRegs_.rbRptr));
+		dictNum(d, "ih_rb_wptr", rreg32(ihRegs_.rbWptr));
+		uint32_t wb = 0;
+		if (readVramIndirect(regs::kIhWptrVramOffset, &wb, 4))
+			dictNum(d, "wptr_writeback", wb);
+	}
+	for (unsigned i = 0; i < ivClassN_; i++) {
+		OSDictionary *e = OSDictionary::withCapacity(4);
+		if (!e) continue;
+		dictNum(e, "client_id", ivClass_[i].client);
+		dictNum(e, "src_id", ivClass_[i].src);
+		dictNum(e, "count", ivClass_[i].count);
+		OSArray *raw = OSArray::withCapacity(8);
+		if (raw) {
+			for (int k = 0; k < 8; k++) {
+				OSNumber *n = OSNumber::withNumber(ivClass_[i].first[k], 32);
+				if (n) { raw->setObject(n); n->release(); }
+			}
+			e->setObject("first_iv", raw);
+			raw->release();
+		}
+		a->setObject(e);
+		e->release();
+	}
+	d->setObject("classes", a);
+	a->release();
+	setProperty("RDNA3IhIv", d);
+	d->release();
+}
+
+bool RDNA3Graphics::attachMsi()
+{
+	if (irqSrc_)
+		return true;
+	// IOPCIDevice exposes INTx at index 0 and MSI at the following indices when the function is MSI capable
+	for (int i = 0; i < 8; i++) {
+		int type = 0;
+		if (pci_->getInterruptType(i, &type) != kIOReturnSuccess)
+			break;
+		LOG("ih6: interrupt index %d type 0x%x%s", i, type, (type & kIOInterruptTypePCIMessaged) ? " (MSI)" : "");
+		if ((type & kIOInterruptTypePCIMessaged) && msiIndex_ < 0) {
+			msiIndex_ = i;
+			msiType_ = type;
+		}
+	}
+	if (msiIndex_ < 0) {
+		LOG("ih6: no kIOInterruptTypePCIMessaged source");
+		return false;
+	}
+	workLoop_ = IOWorkLoop::workLoop();
+	if (!workLoop_)
+		return false;
+	irqSrc_ = IOFilterInterruptEventSource::filterInterruptEventSource(
+	    this, OSMemberFunctionCast(IOInterruptEventAction, this, &RDNA3Graphics::irqAction),
+	    OSMemberFunctionCast(IOFilterInterruptAction, this, &RDNA3Graphics::irqFilter), pci_, msiIndex_);
+	if (!irqSrc_ || workLoop_->addEventSource(irqSrc_) != kIOReturnSuccess) {
+		LOG("ih6: MSI event source creation/attach failed");
+		if (irqSrc_) {
+			irqSrc_->release();
+			irqSrc_ = nullptr;
+		}
+		workLoop_->release();
+		workLoop_ = nullptr;
+		return false;
+	}
+	irqSrc_->enable();
+	LOG("ih6: MSI attached (index %d, type 0x%x)", msiIndex_, msiType_);
+	return true;
+}
+
+void RDNA3Graphics::detachMsi()
+{
+	if (irqSrc_) {
+		irqSrc_->disable();
+		if (workLoop_)
+			workLoop_->removeEventSource(irqSrc_);
+		irqSrc_->release();
+		irqSrc_ = nullptr;
+	}
+	if (workLoop_) {
+		workLoop_->release();
+		workLoop_ = nullptr;
+	}
+}
+
+void RDNA3Graphics::ihTeardown(const char *why)
+{
+	if (!ihEnabled_ || !ihRegsOk_ || !mmio_)
+		return;
+	ihEnabled_ = false;
+	const RegIo io = makeIo();
+	ihTeardownWrites_ += ih6::disable(io, ihRegs_);
+	LOG("ih6: disabled (%s): IH_RB_CNTL 0x%08x, %u writes", why, rreg32(ihRegs_.rbCntl), ihTeardownWrites_);
+}
+
+void RDNA3Graphics::snapshotPostProbe(uint32_t *out)
+{
+	if (!postDwOk_ && regsOk_ && regs_) {
+		bool ok = true;
+		for (unsigned i = 0; i < regs::kPostProbeCount; i++) {
+			const regs::RegDef &d = regs::kPostProbeDefs[i];
+			ok &= resolveExact(*regs_, d.hwId, d.seg, d.local, d.expectDword, &postDw_[i]);
+		}
+		postDwOk_ = ok;
+	}
+	for (unsigned i = 0; i < regs::kPostProbeCount; i++)
+		out[i] = postDwOk_ ? rreg32(postDw_[i]) : 0xFFFFFFFFu;
+}
+
+void RDNA3Graphics::runIh6()
+{
+	OSDictionary *d = OSDictionary::withCapacity(64);
+	if (!d)
+		return;
+	const char *err = "none";
+	bool skipped = false, msi = false;
+	ih6::ApertureRegs ar{};
+	ih6::Aperture ap{};
+	ih6::InitResult res{};
+	res.status = ih6::kErrArgs;
+	uint32_t chickenDw = 0, nbio1 = 0, nbio2 = 0, chicken = 0, nbioCntl = 0, nbioCntl2 = 0;
+	const uint64_t ringMc = fbBase_ + regs::kIhRingVramOffset, wptrMc = fbBase_ + regs::kIhWptrVramOffset;
+	const uint32_t refusedBefore = refusedWrites_;
+
+	snapshotPostProbe(postBefore_);   // before any Phase 2.2 write
+	if (bootArgFlag("-rdna3-noih")) {
+		err = "skipped (boot-arg -rdna3-noih)";
+		skipped = true;
+		goto publish;
+	}
+	if (!regsOk_ || !regs_ || !fbBase_ || !hdpFlushDw_) {
+		err = "skipped: no IpRegTable / fb_base / HDP flush";
+		skipped = true;
+		goto publish;
+	}
+	{
+		uint32_t *f = &ihRegs_.rbCntl;   // ih6::Regs is 14 consecutive uint32_t in kIhRegDefs order
+		static_assert(sizeof(ih6::Regs) == regs::kIhRegCount * sizeof(uint32_t), "ih6::Regs layout");
+		bool ok = true;
+		for (unsigned i = 0; i < regs::kIhRegCount; i++) {
+			const regs::RegDef &rd = regs::kIhRegDefs[i];
+			ok &= resolveExact(*regs_, rd.hwId, rd.seg, rd.local, rd.expectDword, &f[i]);
+		}
+		uint32_t *a = &ar.fbLocationBase;
+		static_assert(sizeof(ih6::ApertureRegs) == regs::kMmhubApertureCount * sizeof(uint32_t), "ApertureRegs layout");
+		for (unsigned i = 0; i < regs::kMmhubApertureCount; i++) {
+			const regs::RegDef &rd = regs::kMmhubApertureDefs[i];
+			ok &= resolveExact(*regs_, rd.hwId, rd.seg, rd.local, rd.expectDword, &a[i]);
+		}
+		ok &= resolveExact(*regs_, regs::kIhChicken.hwId, regs::kIhChicken.seg, regs::kIhChicken.local,
+		                   regs::kIhChicken.expectDword, &chickenDw);
+		ok &= resolveExact(*regs_, regs::kNbioInterruptCntl.hwId, regs::kNbioInterruptCntl.seg,
+		                   regs::kNbioInterruptCntl.local, regs::kNbioInterruptCntl.expectDword, &nbio1);
+		ok &= resolveExact(*regs_, regs::kNbioInterruptCntl2.hwId, regs::kNbioInterruptCntl2.seg,
+		                   regs::kNbioInterruptCntl2.local, regs::kNbioInterruptCntl2.expectDword, &nbio2);
+		if (!ok) {
+			err = "OSSSYS / MMHUB / NBIO offset check failed";
+			goto publish;
+		}
+		ihRegsOk_ = true;
+	}
+	chicken = rreg32(chickenDw);
+	nbioCntl = rreg32(nbio1);
+	nbioCntl2 = rreg32(nbio2);
+
+	// amdgpu_irq_init() (request_irq) precedes ih hw_init: attach + enable the MSI source first
+	msi = attachMsi();
+
+	{
+		const RegIo io = makeIo();
+		ih6::readAperture(io, ar, ringMc, wptrMc + 4, &ap);
+		LOG("ih6: MMHUB FB 0x%llx..0x%llx system aperture 0x%llx..0x%llx -> ring 0x%llx..0x%llx %s", ap.fbStart,
+		    ap.fbEnd, ap.sysLow, ap.sysHigh, ringMc, wptrMc + 3, ap.covered ? "covered" : "NOT covered");
+		if (!ap.covered) {
+			err = "skipped: aperture_not_programmed";
+			skipped = true;
+			res.status = ih6::kErrAperture;
+			goto publish;
+		}
+		bool ok = true;
+		const uint32_t *f = &ihRegs_.rbCntl;
+		for (unsigned i = 0; i < regs::kIhRegCount; i++)
+			if (f[i] != ihRegs_.ihCntl)   // IH_CNTL is read only
+				ok &= allowWrite(f[i]);
+		if (!ok) {
+			err = "write allowlist full";
+			goto publish;
+		}
+		const ih6::Layout lay{fbBase_, regs::kIhRingVramOffset, regs::kIhRingSize, regs::kIhWptrVramOffset};
+		const ih6::MemZero mz{this, ioVramZero};
+		ih6::init(io, ihRegs_, lay, ap, mz, msi, &res);
+		ihEnabled_ = res.status == ih6::kOk || res.status == ih6::kErrReadback;   // registers were written
+		ihEnableNs_ = nowNs();
+		if (res.status != ih6::kOk) {
+			err = ih6::statusName(res.status);
+			if (res.status == ih6::kErrReadback)
+				ihTeardown("readback mismatch");
+		}
+		LOG("ih6: init %s: IH_RB_CNTL 0x%08x -> 0x%08x (wrote 0x%08x) RB_BASE 0x%08x/0x%x WPTR_ADDR 0x%x:%08x "
+		    "DOORBELL_RPTR 0x%x IH_CNTL 0x%08x IH_CNTL2 0x%08x, %u writes, MSI %d",
+		    ih6::statusName(res.status), res.rbCntlBefore, res.rbCntlAfter, res.rbCntlWritten, res.rbBaseAfter,
+		    res.rbBaseHiAfter, res.wptrAddrHiAfter, res.wptrAddrLoAfter, res.doorbellRptrAfter, res.ihCntlAfter,
+		    res.ihCntl2After, res.writes, msi);
+	}
+
+publish:
+	dictBool(d, "ok", res.status == ih6::kOk && msi);
+	dictBool(d, "skipped", skipped);
+	dictStr(d, "status", ih6::statusName(res.status));
+	dictStr(d, "error", err);
+	dictBool(d, "msi_attached", msi);
+	dictNum(d, "msi_index", (uint64_t)(int64_t)msiIndex_, 32);
+	dictHex(d, "interrupt_type", (uint32_t)msiType_);
+	dictBool(d, "interrupt_type_pci_messaged", (msiType_ & kIOInterruptTypePCIMessaged) != 0);
+	dictBool(d, "ih_enabled", ihEnabled_);
+	dictNum(d, "ring_mc_addr", ringMc, 64);
+	dictNum(d, "ring_size", regs::kIhRingSize);
+	dictNum(d, "wptr_mc_addr", wptrMc, 64);
+	dictNum(d, "mc_space", ih6::kMcSpaceVmid0);
+	dictBool(d, "aperture_covered", ap.covered);
+	dictNum(d, "aperture_fb_start", ap.fbStart, 64);
+	dictNum(d, "aperture_fb_end", ap.fbEnd, 64);
+	dictNum(d, "aperture_sys_low", ap.sysLow, 64);
+	dictNum(d, "aperture_sys_high", ap.sysHigh, 64);
+	for (unsigned i = 0; i < regs::kMmhubApertureCount; i++)
+		dictHex(d, regs::kMmhubApertureDefs[i].name, ap.raw[i]);
+	dictHex(d, "IH_CHICKEN", chicken);
+	dictHex(d, "BIF_BX0_INTERRUPT_CNTL", nbioCntl);
+	dictHex(d, "BIF_BX0_INTERRUPT_CNTL2", nbioCntl2);
+	dictHex(d, "ih_rb_cntl_before", res.rbCntlBefore);
+	dictHex(d, "ih_rb_cntl_written", res.rbCntlWritten);
+	dictHex(d, "ih_rb_cntl", res.rbCntlAfter);
+	dictBool(d, "rb_enable", (res.rbCntlAfter & ih6::kRbCntlRbEnable) != 0);
+	dictBool(d, "enable_intr", (res.rbCntlAfter & ih6::kRbCntlEnableIntr) != 0);
+	dictBool(d, "rptr_rearm", (res.rbCntlAfter & ih6::kRbCntlRptrRearm) != 0);
+	dictHex(d, "ih_rb_base", res.rbBaseAfter);
+	dictHex(d, "ih_rb_base_hi", res.rbBaseHiAfter);
+	dictHex(d, "ih_rb_wptr_addr_lo", res.wptrAddrLoAfter);
+	dictHex(d, "ih_rb_wptr_addr_hi", res.wptrAddrHiAfter);
+	dictHex(d, "ih_doorbell_rptr", res.doorbellRptrAfter);
+	dictHex(d, "ih_rb_rptr", res.rptrAfter);
+	dictHex(d, "ih_rb_wptr", res.wptrAfter);
+	dictHex(d, "ih_cntl", res.ihCntlAfter);
+	dictHex(d, "ih_cntl2", res.ihCntl2After);
+	dictHex(d, "ih_storm_client_list_cntl", res.stormAfter);
+	dictHex(d, "ih_int_flood_cntl", res.floodAfter);
+	dictHex(d, "ih_msi_storm_ctrl", res.msiStormAfter);
+	dictNum(d, "reg_writes", res.writes);
+	dictNum(d, "refused_writes", refusedWrites_ - refusedBefore);
+	dictNum(d, "irq_count", (uint32_t)irqCount_);
+	dictBool(d, "storm_tripped", storm_.tripped);
+	dictNum(d, "storm_limit_per_sec", storm_.limit);
+	dictStr(d, "doorbell", "disabled (IH_DOORBELL_RPTR.ENABLE 0; NBIO doorbell untouched, answer 013 Q4)");
+	setProperty("RDNA3Ih6", d);
+	d->release();
+	LOG("ih6 done: %s (MSI %d, enabled %d, writes %u, refused %u)", err, msi, ihEnabled_, res.writes,
+	    refusedWrites_ - refusedBefore);
+}
+
+void RDNA3Graphics::runPspAutoload()
+{
+	OSDictionary *d = OSDictionary::withCapacity(48), *pp = OSDictionary::withCapacity(16);
+	OSArray *list = OSArray::withCapacity(gfxucode::kMaxPieces);
+	if (!d || !pp || !list) {
+		if (d) d->release();
+		if (pp) pp->release();
+		if (list) list->release();
+		return;
+	}
+	using namespace rdna3::psp13;
+	const char *err = "none";
+	bool skipped = false, crcOk = true, verMatch = false, bootloadDone = false;
+	uint32_t pollMs = 0, cpStat = 0xFFFFFFFFu, bootload = 0xFFFFFFFFu;
+	uint32_t after[32] = {};
+	const uint32_t refusedBefore = refusedWrites_, vramRefusedBefore = vramWriteRefused_;
+	gfxucode::AutoloadList *L = static_cast<gfxucode::AutoloadList *>(IOMalloc(sizeof(gfxucode::AutoloadList)));
+	NpResult *np = static_cast<NpResult *>(IOMalloc(sizeof(NpResult)));
+	NpPiece *pieces = static_cast<NpPiece *>(IOMalloc(sizeof(NpPiece) * kMaxNpPieces));
+	if (L) *L = gfxucode::AutoloadList{};
+	if (np) {
+		*np = NpResult{};
+		np->status = kKmErrArgs;
+		np->failedIndex = -1;
+	}
+	const EmbeddedFw fw[gfxucode::kFileCount] = {
+		{rdna3_fw_sdma_6_0_0, rdna3_fw_sdma_6_0_0_len, rdna3_fw_sdma_6_0_0_crc32, rdna3_fw_sdma_6_0_0_sha256},
+		{rdna3_fw_gc_11_0_0_pfp, rdna3_fw_gc_11_0_0_pfp_len, rdna3_fw_gc_11_0_0_pfp_crc32, rdna3_fw_gc_11_0_0_pfp_sha256},
+		{rdna3_fw_gc_11_0_0_me, rdna3_fw_gc_11_0_0_me_len, rdna3_fw_gc_11_0_0_me_crc32, rdna3_fw_gc_11_0_0_me_sha256},
+		{rdna3_fw_gc_11_0_0_mec, rdna3_fw_gc_11_0_0_mec_len, rdna3_fw_gc_11_0_0_mec_crc32, rdna3_fw_gc_11_0_0_mec_sha256},
+		{rdna3_fw_gc_11_0_0_mes_2, rdna3_fw_gc_11_0_0_mes_2_len, rdna3_fw_gc_11_0_0_mes_2_crc32, rdna3_fw_gc_11_0_0_mes_2_sha256},
+		{rdna3_fw_gc_11_0_0_mes1, rdna3_fw_gc_11_0_0_mes1_len, rdna3_fw_gc_11_0_0_mes1_crc32, rdna3_fw_gc_11_0_0_mes1_sha256},
+		{rdna3_fw_gc_11_0_0_imu, rdna3_fw_gc_11_0_0_imu_len, rdna3_fw_gc_11_0_0_imu_crc32, rdna3_fw_gc_11_0_0_imu_sha256},
+		{rdna3_fw_gc_11_0_0_rlc, rdna3_fw_gc_11_0_0_rlc_len, rdna3_fw_gc_11_0_0_rlc_crc32, rdna3_fw_gc_11_0_0_rlc_sha256},
+	};
+	gfxucode::FileBlob blobs[gfxucode::kFileCount];
+
+	if (!L || !np || !pieces) {
+		err = "out of memory";
+		goto publish;
+	}
+	if (bootArgFlag("-rdna3-noautoload")) {
+		err = "skipped (boot-arg -rdna3-noautoload)";
+		skipped = true;
+		goto publish;
+	}
+	if (!kmTmrOk_ || !km_.created) {
+		err = "skipped: PSP KM ring / TMR not set up in this boot";
+		skipped = true;
+		goto publish;
+	}
+	for (int i = 0; i < gfxucode::kFileCount; i++) {
+		const uint32_t c = psp::crc32(fw[i].data, fw[i].len);
+		const bool ok = c == fw[i].crc;
+		crcOk &= ok;
+		LOG("autoload: embedded %-20s %6u B crc32 0x%08x (build 0x%08x) %s sha256 %.16s...", gfxucode::fileName(i),
+		    fw[i].len, c, fw[i].crc, ok ? "OK" : "MISMATCH", fw[i].sha);
+		blobs[i] = gfxucode::FileBlob{fw[i].data, fw[i].len};
+	}
+	if (!crcOk) {
+		err = "embedded firmware CRC mismatch";
+		goto publish;
+	}
+	if (gfxucode::buildAutoloadList(blobs, L) != gfxucode::kOk) {
+		err = "firmware parse failed";
+		LOG("autoload: parse %s (%s)", gfxucode::statusName(L->status), gfxucode::fileName(L->badFile));
+		goto publish;
+	}
+	verMatch = L->ver.sdma == regs::kGoldenSdma && L->ver.pfp == regs::kGoldenPfp && L->ver.me == regs::kGoldenMe &&
+	           L->ver.mec == regs::kGoldenMec && L->ver.mes == regs::kGoldenMes && L->ver.mesKiq == regs::kGoldenMesKiq &&
+	           L->ver.imu == regs::kGoldenImu && L->ver.rlc == regs::kGoldenRlc && L->ver.rlcp == regs::kGoldenRlcp &&
+	           L->ver.rlcv == regs::kGoldenRlcv;
+	LOG("autoload: %u pieces %u B; SDMA 0x%x PFP 0x%x ME 0x%x MEC 0x%x MES 0x%x KIQ 0x%x IMU 0x%08x RLC 0x%x P 0x%x V 0x%x "
+	    "(golden %s)", L->count, L->totalBytes, L->ver.sdma, L->ver.pfp, L->ver.me, L->ver.mec, L->ver.mes,
+	    L->ver.mesKiq, L->ver.imu, L->ver.rlc, L->ver.rlcp, L->ver.rlcv, verMatch ? "match" : "MISMATCH");
+	for (uint32_t i = 0; i < L->count; i++) {
+		const gfxucode::Piece &p = L->pieces[i];
+		pieces[i] = NpPiece{fw[p.file].data + p.offset, p.size, p.fwType, p.ucodeId, p.name};
+	}
+
+	loadNonPspFw(km_, pieces, L->count, gfxucode::kIdRlcG, regs::kNpFwBufVramOffset, regs::kNpFwBufMax, np);
+	for (uint32_t i = 0; i < np->count; i++) {
+		const NpRecord &r = np->rec[i];
+		LOG("autoload: LOAD_IP_FW %-26s type %2u %6u B @0x%llx %s resp.status 0x%08x fence %u/%u wait %u us",
+		    L->pieces[i].name, r.fwType, r.size, r.mc, kmStatusName(r.cmd.status), r.cmd.respStatus,
+		    r.cmd.fenceSeen, r.cmd.fenceExpected, r.cmd.waitUs);
+	}
+	if (np->autoloadSent)
+		LOG("autoload: AUTOLOAD_RLC %s resp.status 0x%08x fence %u/%u wait %u us", kmStatusName(np->autoload.status),
+		    np->autoload.respStatus, np->autoload.fenceSeen, np->autoload.fenceExpected, np->autoload.waitUs);
+	if (np->status != kKmOk) {
+		err = kmStatusName(np->status);
+		goto publish;
+	}
+
+	// gfx_v11_0_wait_for_rlc_autoload_complete(): CP_STAT == 0 && BOOTLOAD_COMPLETE (read only, Director Q2(a))
+	if (postDwOk_) {
+		const uint32_t cpDw = postDw_[regs::kPpCpStat], blDw = postDw_[regs::kPpBootloadStatus];
+		for (;;) {
+			cpStat = rreg32(cpDw);
+			bootload = rreg32(blDw);
+			if (cpStat == 0 && (bootload & regs::kBootloadComplete)) {
+				bootloadDone = true;
+				break;
+			}
+			if (pollMs >= regs::kAutoloadPollMs)
+				break;
+			IOSleep(1);
+			pollMs++;
+		}
+	}
+	LOG("autoload: RLC bootload %s after %u ms: CP_STAT 0x%08x RLC_RLCS_BOOTLOAD_STATUS 0x%08x",
+	    bootloadDone ? "COMPLETE" : "NOT complete", pollMs, cpStat, bootload);
+	if (!bootloadDone)
+		err = "AUTOLOAD_RLC ok but RLC bootload not complete within 2 s (no SMU feature enable sent)";
+
+publish:
+	snapshotPostProbe(after);
+	{
+		dictBool(d, "ok", np && np->status == kKmOk && np->autoloadOk);
+		dictBool(d, "skipped", skipped);
+		dictStr(d, "status", np ? kmStatusName(np->status) : "?");
+		dictStr(d, "error", err);
+		dictBool(d, "file_crc_ok", crcOk);
+		dictBool(d, "versions_golden_match", verMatch);
+		if (L) {
+			dictNum(d, "piece_count", L->count);
+			dictNum(d, "payload_bytes", L->totalBytes);
+			dictHex(d, "ver_sdma", L->ver.sdma);
+			dictHex(d, "ver_pfp", L->ver.pfp);
+			dictHex(d, "ver_me", L->ver.me);
+			dictHex(d, "ver_mec", L->ver.mec);
+			dictHex(d, "ver_mes", L->ver.mes);
+			dictHex(d, "ver_mes_kiq", L->ver.mesKiq);
+			dictHex(d, "ver_imu", L->ver.imu);
+			dictHex(d, "ver_rlc", L->ver.rlc);
+			dictHex(d, "ver_rlcp", L->ver.rlcp);
+			dictHex(d, "ver_rlcv", L->ver.rlcv);
+		}
+		if (np && L) {
+			dictNum(d, "loaded", np->loaded);
+			dictNum(d, "failed_index", (uint64_t)(int64_t)np->failedIndex, 32);
+			dictStr(d, "failed_piece", np->failedIndex >= 0 && (uint32_t)np->failedIndex < L->count
+			                               ? L->pieces[np->failedIndex].name : "none");
+			dictNum(d, "fw_buf_mc_addr", np->fwBufMc, 64);
+			dictNum(d, "fw_buf_used", np->fwBufUsed);
+			for (uint32_t i = 0; i < np->count; i++) {
+				const NpRecord &r = np->rec[i];
+				OSDictionary *e = OSDictionary::withCapacity(10);
+				if (!e) continue;
+				dictStr(e, "name", L->pieces[i].name);
+				dictNum(e, "ucode_id", r.ucodeId);
+				dictNum(e, "fw_type", r.fwType);
+				dictNum(e, "size", r.size);
+				dictNum(e, "mc_addr", r.mc, 64);
+				dictStr(e, "status", kmStatusName(r.cmd.status));
+				dictHex(e, "resp_status", r.cmd.respStatus);
+				dictNum(e, "fence", r.cmd.fenceSeen);
+				dictNum(e, "wait_us", r.cmd.waitUs);
+				list->setObject(e);
+				e->release();
+			}
+			d->setObject("load_ip_fw", list);
+			dictBool(d, "autoload_rlc_sent", np->autoloadSent);
+			dictBool(d, "autoload_rlc_ok", np->autoloadOk);
+			dictStr(d, "autoload_rlc_status", kmStatusName(np->autoload.status));
+			dictHex(d, "autoload_rlc_resp_status", np->autoload.respStatus);
+			dictNum(d, "autoload_rlc_fence", np->autoload.fenceSeen);
+			dictNum(d, "autoload_rlc_wait_us", np->autoload.waitUs);
+		}
+		dictBool(d, "rlc_bootload_complete", bootloadDone);
+		dictNum(d, "rlc_bootload_poll_ms", pollMs);
+		dictHex(d, "cp_stat_final", cpStat);
+		dictHex(d, "rlc_bootload_status_final", bootload);
+		dictNum(d, "reg_writes", km_.writes);
+		dictNum(d, "refused_writes", refusedWrites_ - refusedBefore);
+		dictNum(d, "vram_write_refused", vramWriteRefused_ - vramRefusedBefore);
+
+		// RDNA3PostProbe: before (start of runIh6, after Phase 2.1) vs after (end of autoload)
+		OSDictionary *b = OSDictionary::withCapacity(regs::kPostProbeCount),
+		             *a = OSDictionary::withCapacity(regs::kPostProbeCount);
+		unsigned changed = 0, nonzeroAfter = 0;
+		for (unsigned i = 0; i < regs::kPostProbeCount; i++) {
+			if (b) dictHex(b, regs::kPostProbeDefs[i].name, postBefore_[i]);
+			if (a) dictHex(a, regs::kPostProbeDefs[i].name, after[i]);
+			changed += postBefore_[i] != after[i];
+			nonzeroAfter += after[i] != 0 && after[i] != 0xFFFFFFFFu;
+			LOG("postprobe: %-26s 0x%05x before 0x%08x after 0x%08x%s", regs::kPostProbeDefs[i].name,
+			    postDwOk_ ? postDw_[i] : 0, postBefore_[i], after[i], postBefore_[i] != after[i] ? "  *" : "");
+		}
+		if (b) { pp->setObject("before", b); b->release(); }
+		if (a) { pp->setObject("after", a); a->release(); }
+		dictBool(pp, "offsets_ok", postDwOk_);
+		dictNum(pp, "changed", changed);
+		dictNum(pp, "nonzero_after", nonzeroAfter);
+		dictBool(pp, "rlc_bootload_complete", bootloadDone);
+		dictBool(pp, "cp_stat_idle", cpStat == 0);
+		dictNum(pp, "irq_count", (uint32_t)irqCount_);
+		dictNum(pp, "irq_actions", (uint32_t)irqActions_);
+		dictNum(pp, "iv_consumed", (uint32_t)ivConsumed_);
+		dictBool(pp, "storm_tripped", storm_.tripped);
+		dictNum(pp, "storm_max_per_sec", storm_.maxPerWindow);
+		dictBool(pp, "ih_enabled", ihEnabled_);
+	}
+	setProperty("RDNA3PspAutoload", d);
+	setProperty("RDNA3PostProbe", pp);
+	if (workLoop_)
+		workLoop_->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &RDNA3Graphics::ihStatsAction), this);
+	d->release();
+	pp->release();
+	list->release();
+	LOG("autoload done: %s (loaded %u, AUTOLOAD_RLC %d, bootload %d, irq %d)", err, np ? np->loaded : 0,
+	    np ? np->autoloadOk : 0, bootloadDone, irqCount_);
+	if (L) IOFree(L, sizeof(gfxucode::AutoloadList));
+	if (np) IOFree(np, sizeof(NpResult));
+	if (pieces) IOFree(pieces, sizeof(NpPiece) * kMaxNpPieces);
 }
