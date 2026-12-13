@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT
+// RDNA3Graphics — SMU 13.0.0 message mailbox. See smu13.hpp.
+#include "smu13.hpp"
+
+namespace rdna3 {
+namespace smu13 {
+
+namespace {
+bool isDefinedResp(uint32_t r)
+{
+	return r == kRespOk || r == kRespCmdFail || r == kRespCmdUnknown || r == kRespCmdBadPrereq || r == kRespBusyOther;
+}
+
+// __smu_msg_v1_poll_stat(): wait for RESP != 0. Returns the last value read; *usedUs = time spent.
+uint32_t pollResp(const RegIo &io, uint32_t respDw, uint32_t timeoutUs, uint32_t *usedUs)
+{
+	uint32_t v = io.rreg(io.ctx, respDw);
+	uint32_t t = 0;
+	while (v == kRespNone && t < timeoutUs) {
+		io.udelay(io.ctx, kPollStepUs);
+		t += kPollStepUs;
+		v = io.rreg(io.ctx, respDw);
+	}
+	if (usedUs) *usedUs = t;
+	return v;
+}
+}  // namespace
+
+bool isAllowed(uint32_t msg)
+{
+	return msg == kMsgTestMessage || msg == kMsgGetSmuVersion || msg == kMsgGetDriverIfVersion;
+}
+
+int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r)
+{
+	if (!r)
+		return kErrArgs;
+	*r = MsgResult{};
+	if (!io.valid() || !mb.msgDw || !mb.argDw || !mb.respDw) {
+		r->status = kErrArgs;
+		return r->status;
+	}
+	if (!isAllowed(msg)) {
+		r->status = kErrNotAllowed;
+		return r->status;
+	}
+	if (!timeoutUs)
+		timeoutUs = kDefaultTimeoutUs;
+
+	r->preResp = pollResp(io, mb.respDw, timeoutUs, nullptr);
+	if (r->preResp == kRespNone) {
+		r->status = kErrPreBusy;
+		return r->status;
+	}
+	if (!isDefinedResp(r->preResp)) {
+		r->status = kErrPreUndefined;
+		return r->status;
+	}
+
+	io.wreg(io.ctx, mb.respDw, 0);
+	io.wreg(io.ctx, mb.argDw, param);
+	io.wreg(io.ctx, mb.msgDw, msg);
+	r->writes = 3;
+
+	r->resp = pollResp(io, mb.respDw, timeoutUs, &r->pollUs);
+	if (r->resp == kRespNone) {
+		r->status = kErrTimeout;
+		return r->status;
+	}
+	if (r->resp != kRespOk) {
+		r->status = kErrResponse;
+		return r->status;
+	}
+	r->out = io.rreg(io.ctx, mb.argDw);
+	r->status = kOk;
+	return kOk;
+}
+
+const char *statusName(int s)
+{
+	switch (s) {
+	case kOk: return "ok";
+	case kErrArgs: return "bad-args";
+	case kErrNotAllowed: return "not-allowed";
+	case kErrPreBusy: return "pre-poll-busy";
+	case kErrPreUndefined: return "pre-poll-undefined";
+	case kErrTimeout: return "timeout";
+	case kErrResponse: return "response";
+	default: return "?";
+	}
+}
+
+const char *respName(uint32_t r)
+{
+	switch (r) {
+	case kRespNone: return "NONE";
+	case kRespOk: return "OK";
+	case kRespCmdFail: return "CMD_FAIL";
+	case kRespCmdUnknown: return "CMD_UNKNOWN";
+	case kRespCmdBadPrereq: return "CMD_BAD_PREREQ";
+	case kRespBusyOther: return "BUSY_OTHER";
+	default: return "UNDEFINED";
+	}
+}
+
+}  // namespace smu13
+}  // namespace rdna3

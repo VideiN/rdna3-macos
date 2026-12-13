@@ -115,6 +115,38 @@ constexpr ProbeReg kProbeRegs[] = {
 };
 constexpr unsigned kProbeRegCount = sizeof(kProbeRegs) / sizeof(kProbeRegs[0]);
 
+// ---- Phase 2.0: register WRITES (SMU 13.0.0 mailbox, PSP 13.0.0 bootloader mailbox, HDP flush) ---------------
+// Every dword below is resolved at runtime through IpRegTable and must equal the expected value computed by hand
+// from the golden-dump bases, otherwise the write path stays disabled (the kext keeps a write allowlist).
+// smu_v13_0.c smu_v13_0_set_smu_mailbox_registers() / smu_cmn.c __smu_msg_v1_send():
+//   msg_reg = MP1 C2PMSG_66 (0x0282), arg_regs[0] = C2PMSG_82 (0x0292), resp_reg = C2PMSG_90 (0x029a), BASE_IDX 0
+//   MP1 base[0] = 0x16000 -> 0x16282 / 0x16292 / 0x1629A (BAR5-direct)
+constexpr uint32_t kMp1C2pmsg66Local = 0x0282, kMp1C2pmsg66Expected = 0x16282;
+constexpr uint32_t kMp1C2pmsg82Local = 0x0292, kMp1C2pmsg82Expected = 0x16292;
+constexpr uint32_t kMp1C2pmsg90Local = 0x029a, kMp1C2pmsg90Expected = 0x1629A;
+// mp_13_0_0_offset.h (BASE_IDX 0), MP0 base[0] = 0x16000
+constexpr uint32_t kMp0C2pmsg33Local = 0x0061, kMp0C2pmsg33Expected = 0x16061;
+constexpr uint32_t kMp0C2pmsg35Local = 0x0063, kMp0C2pmsg35Expected = 0x16063;
+constexpr uint32_t kMp0C2pmsg36Local = 0x0064, kMp0C2pmsg36Expected = 0x16064;
+constexpr uint32_t kMp0C2pmsg58Local = 0x007a, kMp0C2pmsg58Expected = 0x1607A;
+constexpr uint32_t kMp0C2pmsg81Local = 0x0091, kMp0C2pmsg81Expected = 0x16091;
+// HDP flush: amdgpu_hdp.c amdgpu_hdp_generic_flush() writes 0 to (rmmio_remap.reg_offset + KFD_MMIO_REMAP_HDP_MEM_FLUSH_CNTL)
+// and then reads nbio get_memsize() as the posting read. nbio_v4_3_set_reg_remap(): without the remapped MMIO hole the
+// target is SOC15_REG_OFFSET(NBIO, 0, regBIF_BX_DEV0_EPF0_VF0_HDP_MEM_COHERENCY_FLUSH_CNTL) = the same 0x00f7/BASE_IDX 2
+// as regBIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL (nbio_4_3_0_offset.h). NBIF base[2] 0xD20 + 0xF7 = 0xE17.
+// Using the register itself avoids reprogramming BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL (nbio_v4_3_remap_hdp_registers).
+constexpr uint8_t  kNbifHdpSeg = 2;
+constexpr uint32_t kHdpMemCoherencyFlushCntlLocal = 0x00f7, kHdpMemCoherencyFlushCntlExpected = 0x0E17;
+// mmhub_v3_0_get_fb_location(): (RREG32(regMMMC_VM_FB_LOCATION_BASE) & 0x00FFFFFF) << 24 = gmc.vram_start (MC address
+// of VRAM offset 0). Golden (Linux dmesg / Phase 1.1 probe): 0x8000 -> 0x80_0000_0000.
+constexpr uint32_t kMmhubFbLocationBaseDw = 0x1A8EC, kMmhubFbLocationTopDw = 0x1A8ED;
+constexpr uint32_t kFbLocationMask = 0x00FFFFFFu;
+constexpr uint64_t kExpectedVramStart = 0x8000000000ull;
+// PSP firmware staging buffer (Linux: psp->fw_pri_bo, PSP_1_MEG size and alignment; VRAM domain when
+// debug_use_vram_fw_buf / SR-IOV). We place it at VRAM offset 2 MiB (1 MiB and 2 MiB aligned) through BAR0.
+constexpr uint64_t kPspFwBufVramOffset = 0x00200000ull;
+constexpr uint32_t kPspFwBufSize = 0x00100000u;
+
 constexpr uint16_t kPciVendorAmd   = 0x1002;
 constexpr uint16_t kPciDeviceNavi31 = 0x744C;
 

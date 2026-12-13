@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
-// RDNA3Graphics — Phase 1.0: attach to Navi 31 (1002:744c) beside the existing drivers (own IOMatchCategory),
-// map BAR0/2/5, read VRAM size and the IP Discovery table. Read-only towards the GPU apart from the
-// MM_INDEX/MM_INDEX_HI window registers used for indirect VRAM reads.
+// RDNA3Graphics — attach to Navi 31 (1002:744c) beside the existing drivers (own IOMatchCategory).
+// Phase 1.0/1.1: map BAR0/2/5, VRAM size, IP Discovery, IpRegTable, read-only probe (index registers only).
+// Phase 2.0: first GPU writes, each through a dword allowlist filled only after the dynamic offset equals the
+// hand-computed golden value: SMU 13.0.0 mailbox (query messages only), PSP 13.0.0 bootloader mailbox
+// (C2PMSG_35/36), HDP flush, and the 1 MiB PSP firmware buffer in VRAM (BAR0). Kill switches (boot-args):
+// -rdna3-nosmu, -rdna3-nopsp.
 #pragma once
 
 #include <IOKit/IOService.h>
@@ -9,6 +12,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+#include "amd/hwio.hpp"
 #include "amd/reg_base.hpp"
 
 class RDNA3Graphics : public IOService {
@@ -53,6 +57,29 @@ private:
 
 	void runDiscovery();
 	void runHwProbe();
+
+	// Phase 2.0
+	void runSmu13();
+	void runPsp13();
+	bool allowWrite(uint32_t dw);                 // add to the allowlist
+	bool writeAllowed(uint32_t dw) const;
+	void wreg32Checked(uint32_t dw, uint32_t v);  // BAR5-direct, allowlisted dwords only; anything else is refused
+	void hdpFlush();
+	bool bar0VramCoherent(uint64_t vramOff, uint32_t *firstBad);
+	bool stageFw(const uint8_t *data, uint32_t len);
+	rdna3::RegIo makeIo();
+	static uint32_t ioRead(void *ctx, uint32_t dw);
+	static void ioWrite(void *ctx, uint32_t dw, uint32_t v);
+	static void ioUdelay(void *ctx, uint32_t us);
+	static void ioMdelay(void *ctx, uint32_t ms);
+	static bool ioStage(void *ctx, const uint8_t *data, uint32_t len);
+
+	static constexpr unsigned kMaxWriteAllow = 16;
+	uint32_t wrAllow_[kMaxWriteAllow] = {};
+	unsigned wrAllowN_ = 0;
+	uint32_t refusedWrites_ = 0;
+	uint32_t hdpFlushDw_ = 0;
+	uint32_t stageFailures_ = 0;
 
 	rdna3::IpRegTable *regs_ = nullptr;   // IOMalloc'd; valid when regsOk_
 	bool regsOk_ = false;

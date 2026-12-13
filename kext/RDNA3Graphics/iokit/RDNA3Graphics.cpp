@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// RDNA3Graphics — Phase 1.0. See RDNA3Graphics.hpp.
+// RDNA3Graphics — Phases 1.0-2.0. See RDNA3Graphics.hpp.
 #include "RDNA3Graphics.hpp"
 
 #include <IOKit/IOLib.h>
@@ -10,9 +10,22 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
 
 #include "amd/discovery.hpp"
 #include "amd/navi31_regs.hpp"
+#include "amd/psp13.hpp"
+#include "amd/psp_ucode.hpp"
+#include "amd/smu13.hpp"
+
+// build/gen/psp_13_0_0_sos_fw.c (tools/bin2c.py, generated at build time from third_party/firmware/navi31)
+extern "C" {
+extern const unsigned char rdna3_psp_13_0_0_sos[];
+extern const unsigned int rdna3_psp_13_0_0_sos_len;
+extern const unsigned int rdna3_psp_13_0_0_sos_crc32;
+extern const char rdna3_psp_13_0_0_sos_sha256[];
+}
 
 #define LOG(fmt, ...) IOLog("[RDNA3] " fmt "\n", ##__VA_ARGS__)
 
@@ -87,7 +100,9 @@ bool RDNA3Graphics::start(IOService *provider)
 
 	if (mmio_ && mmioIdxLock_) {
 		runDiscovery();
-		runHwProbe();
+		runHwProbe();   // read-only snapshot before the first GPU write
+		runSmu13();
+		runPsp13();
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
@@ -497,4 +512,377 @@ void RDNA3Graphics::runHwProbe()
 	LOG("hwprobe done: %u registers, %u offset failures, %u self-check failures", n, nFail, selfFail);
 	probe->release();
 	self->release();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Phase 2.0: write path (allowlist), SMU 13.0.0 queries, PSP 13.0.0 SOS load
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+bool bootArgFlag(const char *name)
+{
+	uint32_t v = 0;
+	return PE_parse_boot_argn(name, &v, sizeof(v));
+}
+
+// Resolve (hw_id, inst, seg, local) and require the hand-computed golden dword.
+bool resolveExact(const IpRegTable &t, uint16_t hw, uint8_t seg, uint32_t local, uint32_t expect, uint32_t *out)
+{
+	uint32_t dw = 0;
+	if (!t.regOffset(hw, 0, seg, local, &dw) || dw != expect) {
+		LOG("offset check FAILED: hw_id %u seg %u local 0x%x -> 0x%x (expected 0x%x)", hw, seg, local, dw, expect);
+		return false;
+	}
+	*out = dw;
+	return true;
+}
+
+void dictBool(OSDictionary *d, const char *k, bool v) { d->setObject(k, v ? kOSBooleanTrue : kOSBooleanFalse); }
+
+inline void wcFence() { __asm__ volatile("sfence; mfence" ::: "memory"); }
+}  // namespace
+
+bool RDNA3Graphics::allowWrite(uint32_t dw)
+{
+	if (!regInRange(dw) || wrAllowN_ >= kMaxWriteAllow)
+		return false;
+	if (!writeAllowed(dw))
+		wrAllow_[wrAllowN_++] = dw;
+	return true;
+}
+
+bool RDNA3Graphics::writeAllowed(uint32_t dw) const
+{
+	for (unsigned i = 0; i < wrAllowN_; i++)
+		if (wrAllow_[i] == dw)
+			return true;
+	return false;
+}
+
+void RDNA3Graphics::wreg32Checked(uint32_t dw, uint32_t v)
+{
+	if (!writeAllowed(dw) || !regInRange(dw)) {
+		refusedWrites_++;
+		LOG("WRITE REFUSED: dword 0x%x <- 0x%08x (not in allowlist)", dw, v);
+		return;
+	}
+	wreg32(dw, v);
+}
+
+uint32_t RDNA3Graphics::ioRead(void *ctx, uint32_t dw) { return static_cast<RDNA3Graphics *>(ctx)->rreg32Any(dw, nullptr); }
+void RDNA3Graphics::ioWrite(void *ctx, uint32_t dw, uint32_t v) { static_cast<RDNA3Graphics *>(ctx)->wreg32Checked(dw, v); }
+void RDNA3Graphics::ioUdelay(void *, uint32_t us) { IODelay(us); }
+void RDNA3Graphics::ioMdelay(void *, uint32_t ms) { IOSleep(ms); }
+bool RDNA3Graphics::ioStage(void *ctx, const uint8_t *d, uint32_t len) { return static_cast<RDNA3Graphics *>(ctx)->stageFw(d, len); }
+
+rdna3::RegIo RDNA3Graphics::makeIo() { return rdna3::RegIo{this, ioRead, ioWrite, ioUdelay, ioMdelay}; }
+
+// amdgpu_hdp_generic_flush(): WREG32(flush reg, 0) then nbio get_memsize() as the posting read.
+void RDNA3Graphics::hdpFlush()
+{
+	wcFence();
+	wreg32Checked(hdpFlushDw_, 0);
+	(void)rreg32(regs::kRccConfigMemsize);
+}
+
+// Write a pattern through BAR0 (WC) at vramOff, flush HDP, read it back through MM_INDEX/MM_DATA (VRAM offset).
+// Proves that BAR0 offset X is VRAM offset X before the PSP is pointed at fb_base + X.
+bool RDNA3Graphics::bar0VramCoherent(uint64_t vramOff, uint32_t *firstBad)
+{
+	constexpr uint32_t kDw = 64;
+	volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(bar0_.map->getVirtualAddress() + vramOff);
+	for (uint32_t i = 0; i < kDw; i++)
+		p[i] = 0x5A000000u ^ (i * 0x01010101u) ^ (uint32_t)vramOff;
+	hdpFlush();
+	uint32_t back[kDw];
+	if (!readVramIndirect(vramOff, back, sizeof(back)))
+		return false;
+	for (uint32_t i = 0; i < kDw; i++) {
+		if (back[i] != (0x5A000000u ^ (i * 0x01010101u) ^ (uint32_t)vramOff)) {
+			if (firstBad) *firstBad = i;
+			LOG("psp13: BAR0/VRAM coherence mismatch at dword %u: wrote 0x%08x read 0x%08x", i,
+			    0x5A000000u ^ (i * 0x01010101u) ^ (uint32_t)vramOff, back[i]);
+			return false;
+		}
+	}
+	return true;
+}
+
+// psp_copy_fw(): memset(fw_pri_buf, 0, PSP_1_MEG); memcpy(fw_pri_buf, bin, size) -- through BAR0, then fence + HDP
+// flush, then read the head and tail back through MM_INDEX/MM_DATA.
+bool RDNA3Graphics::stageFw(const uint8_t *data, uint32_t len)
+{
+	if (!data || !len || len > regs::kPspFwBufSize || !bar0_.map ||
+	    regs::kPspFwBufVramOffset + regs::kPspFwBufSize > bar0_.size) {
+		stageFailures_++;
+		return false;
+	}
+	volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(bar0_.map->getVirtualAddress() + regs::kPspFwBufVramOffset);
+	for (uint32_t i = 0; i < regs::kPspFwBufSize / 4; i++)
+		p[i] = 0;
+	const uint32_t full = len / 4;
+	for (uint32_t i = 0; i < full; i++) {
+		uint32_t w;
+		memcpy(&w, data + 4 * i, 4);
+		p[i] = w;
+	}
+	if (len & 3) {
+		uint32_t w = 0;
+		memcpy(&w, data + 4 * full, len & 3);
+		p[full] = w;
+	}
+	hdpFlush();
+
+	// read-back check: first and last (up to) 256 bytes of the zero-padded image
+	uint32_t back[64];
+	const uint32_t padded = (len + 3) & ~3u;
+	const uint32_t win = (uint32_t)sizeof(back);
+	const uint32_t spans[2][2] = {{0, padded < win ? padded : win},
+	                              {padded > win ? padded - win : 0, padded < win ? padded : win}};
+	for (const auto &sp : spans) {
+		if (!readVramIndirect(regs::kPspFwBufVramOffset + sp[0], back, sp[1])) {
+			stageFailures_++;
+			return false;
+		}
+		for (uint32_t i = 0; i < sp[1] / 4; i++) {
+			const uint32_t off = sp[0] + 4 * i;
+			uint32_t want = 0;
+			memcpy(&want, data + off, off + 4 <= len ? 4 : len - off);
+			if (back[i] != want) {
+				LOG("psp13: staged firmware read-back mismatch at byte 0x%x: 0x%08x != 0x%08x", off, back[i], want);
+				stageFailures_++;
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+void RDNA3Graphics::runSmu13()
+{
+	OSDictionary *d = OSDictionary::withCapacity(20);
+	if (!d)
+		return;
+	const char *err = "none";
+	bool ok = false, testOk = false, testPlus1 = false, golden = false;
+	smu13::MsgResult rt{}, rv{}, ri{};
+	smu13::Mailbox mb{};
+
+	if (bootArgFlag("-rdna3-nosmu")) {
+		err = "skipped (boot-arg -rdna3-nosmu)";
+		LOG("smu13: %s", err);
+		goto publish;
+	}
+	if (!regsOk_ || !regs_) {
+		err = "no IpRegTable";
+		goto publish;
+	}
+	if (!resolveExact(*regs_, hwid::kMp1, 0, regs::kMp1C2pmsg66Local, regs::kMp1C2pmsg66Expected, &mb.msgDw) ||
+	    !resolveExact(*regs_, hwid::kMp1, 0, regs::kMp1C2pmsg82Local, regs::kMp1C2pmsg82Expected, &mb.argDw) ||
+	    !resolveExact(*regs_, hwid::kMp1, 0, regs::kMp1C2pmsg90Local, regs::kMp1C2pmsg90Expected, &mb.respDw) ||
+	    !allowWrite(mb.msgDw) || !allowWrite(mb.argDw) || !allowWrite(mb.respDw)) {
+		err = "mailbox offset check failed";
+		goto publish;
+	}
+	{
+		const rdna3::RegIo io = makeIo();
+		LOG("smu13: mailbox MSG 0x%x ARG 0x%x RESP 0x%x; RESP before = 0x%x", mb.msgDw, mb.argDw, mb.respDw,
+		    rreg32(mb.respDw));
+		smu13::sendMsg(io, mb, smu13::kMsgTestMessage, 0x12345678u, 0, &rt);
+		LOG("smu13: TestMessage(0x12345678) -> %s resp 0x%x (%s) out 0x%08x pre 0x%x poll %u us", smu13::statusName(rt.status),
+		    rt.resp, smu13::respName(rt.resp), rt.out, rt.preResp, rt.pollUs);
+		smu13::sendMsg(io, mb, smu13::kMsgGetSmuVersion, 0, 0, &rv);
+		LOG("smu13: GetSmuVersion -> %s resp 0x%x out 0x%08x (%u.%u.%u) poll %u us", smu13::statusName(rv.status), rv.resp,
+		    rv.out, (rv.out >> 16) & 0xFF, (rv.out >> 8) & 0xFF, rv.out & 0xFF, rv.pollUs);
+		smu13::sendMsg(io, mb, smu13::kMsgGetDriverIfVersion, 0, 0, &ri);
+		LOG("smu13: GetDriverIfVersion -> %s resp 0x%x out 0x%08x poll %u us", smu13::statusName(ri.status), ri.resp,
+		    ri.out, ri.pollUs);
+		testOk = rt.status == smu13::kOk;
+		testPlus1 = testOk && rt.out == 0x12345679u;
+		ok = testOk && rv.status == smu13::kOk && ri.status == smu13::kOk;
+		golden = ok && rv.out == 0x004e8300u && ri.out == 0x40u;
+		if (!ok) err = "message failed";
+	}
+
+publish:
+	dictBool(d, "test_ok", testOk);
+	dictNum(d, "test_param", 0x12345678u);
+	dictNum(d, "test_out", rt.out);
+	dictBool(d, "test_out_is_param_plus_1", testPlus1);
+	dictNum(d, "test_resp", rt.resp);
+	dictNum(d, "smu_version", rv.out);
+	{
+		char v[24];
+		snprintf(v, sizeof(v), "%u.%u.%u", (rv.out >> 16) & 0xFF, (rv.out >> 8) & 0xFF, rv.out & 0xFF);
+		dictStr(d, "smu_version_str", v);
+	}
+	dictNum(d, "smu_version_resp", rv.resp);
+	dictNum(d, "driver_if_version", ri.out);
+	dictNum(d, "driver_if_resp", ri.resp);
+	dictBool(d, "ok", ok);
+	dictBool(d, "golden_match", golden);
+	dictStr(d, "error", err);
+	dictNum(d, "writes", rt.writes + rv.writes + ri.writes);
+	setProperty("RDNA3Smu13", d);
+	d->release();
+	LOG("smu13 done: ok=%d golden_match=%d (%s)", ok, golden, err);
+}
+
+void RDNA3Graphics::runPsp13()
+{
+	OSDictionary *d = OSDictionary::withCapacity(32);
+	OSArray *steps = OSArray::withCapacity(psp13::kMaxSteps);
+	if (!d || !steps) {
+		if (d) d->release();
+		if (steps) steps->release();
+		return;
+	}
+	const char *err = "none";
+	psp::SosImage *img = nullptr;
+	psp13::LoadResult res{};
+	res.errorStep = -1;
+	bool ok = false, coherent = false, crcOk = false;
+	uint32_t crc = 0, coherenceBad = 0xFFFFFFFFu;
+	uint64_t fbBase = 0, fbTop = 0, mc = 0;
+	psp13::Regs pr{};
+
+	const uint8_t *fw = rdna3_psp_13_0_0_sos;
+	const uint32_t fwLen = rdna3_psp_13_0_0_sos_len;
+
+	if (bootArgFlag("-rdna3-nopsp")) {
+		err = "skipped (boot-arg -rdna3-nopsp)";
+		LOG("psp13: %s", err);
+		goto publish;
+	}
+	if (!regsOk_ || !regs_ || !bar0_.map) {
+		err = "no IpRegTable / BAR0";
+		goto publish;
+	}
+	if (regs::kPspFwBufVramOffset + regs::kPspFwBufSize > bar0_.size) {
+		err = "BAR0 too small for the firmware buffer";
+		goto publish;
+	}
+
+	// 1. embedded firmware: build-time CRC, container parse
+	crc = psp::crc32(fw, fwLen);
+	crcOk = crc == rdna3_psp_13_0_0_sos_crc32;
+	LOG("psp13: embedded psp_13_0_0_sos.bin %u bytes crc32 0x%08x (build 0x%08x) %s sha256 %s", fwLen, crc,
+	    rdna3_psp_13_0_0_sos_crc32, crcOk ? "OK" : "MISMATCH", rdna3_psp_13_0_0_sos_sha256);
+	if (!crcOk) {
+		err = "embedded firmware CRC mismatch";
+		goto publish;
+	}
+	img = static_cast<psp::SosImage *>(IOMalloc(sizeof(psp::SosImage)));
+	if (!img || psp::parseSos(fw, fwLen, img) != psp::kOk) {
+		err = "firmware container parse failed";
+		if (img) LOG("psp13: parse: %s", psp::statusName(img->status));
+		goto publish;
+	}
+	for (uint32_t i = 0; i < img->used; i++)
+		LOG("psp13: fw component [%u] %-8s ver 0x%08x size %u file@%u", i, psp::typeName(img->comp[i].type),
+		    img->comp[i].version, img->comp[i].sizeBytes, img->comp[i].fileOffset);
+
+	// 2. registers (dynamic offsets == golden) and the write allowlist
+	if (!resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg33Local, regs::kMp0C2pmsg33Expected, &pr.c2p33) ||
+	    !resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg35Local, regs::kMp0C2pmsg35Expected, &pr.c2p35) ||
+	    !resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg36Local, regs::kMp0C2pmsg36Expected, &pr.c2p36) ||
+	    !resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg58Local, regs::kMp0C2pmsg58Expected, &pr.c2p58) ||
+	    !resolveExact(*regs_, hwid::kMp0, 0, regs::kMp0C2pmsg81Local, regs::kMp0C2pmsg81Expected, &pr.c2p81) ||
+	    !resolveExact(*regs_, hwid::kNbif, regs::kNbifHdpSeg, regs::kHdpMemCoherencyFlushCntlLocal,
+	                  regs::kHdpMemCoherencyFlushCntlExpected, &hdpFlushDw_) ||
+	    !allowWrite(pr.c2p35) || !allowWrite(pr.c2p36) || !allowWrite(hdpFlushDw_)) {
+		err = "MP0/HDP offset check failed";
+		goto publish;
+	}
+
+	// 3. MC address of the buffer: mmhub_v3_0_get_fb_location() -> gmc.vram_start
+	fbBase = (uint64_t)(rreg32(regs::kMmhubFbLocationBaseDw) & regs::kFbLocationMask) << 24;
+	fbTop = ((uint64_t)(rreg32(regs::kMmhubFbLocationTopDw) & regs::kFbLocationMask) << 24) | 0xFFFFFFull;
+	mc = fbBase + regs::kPspFwBufVramOffset;
+	LOG("psp13: MMHUB FB 0x%llx-0x%llx, fw buffer VRAM+0x%llx -> MC 0x%llx (C2PMSG_36 = 0x%llx)", fbBase, fbTop,
+	    regs::kPspFwBufVramOffset, mc, mc >> 20);
+	if (fbBase != regs::kExpectedVramStart || mc + regs::kPspFwBufSize - 1 > fbTop) {
+		err = "unexpected MMHUB FB location";
+		goto publish;
+	}
+
+	// 4. BAR0 -> VRAM coherence (pattern through BAR0 + HDP flush, read back through MM_INDEX)
+	coherent = bar0VramCoherent(regs::kPspFwBufVramOffset, &coherenceBad);
+	LOG("psp13: BAR0/VRAM coherence at VRAM+0x%llx: %s", regs::kPspFwBufVramOffset, coherent ? "OK" : "FAILED");
+	if (!coherent) {
+		err = "BAR0/VRAM coherence check failed";
+		goto publish;
+	}
+
+	// 5. bootloader sequence
+	{
+		const rdna3::RegIo io = makeIo();
+		const psp13::FwSink sink{this, ioStage};
+		LOG("psp13: before: C2PMSG_33 0x%08x C2PMSG_35 0x%08x C2PMSG_58 0x%08x C2PMSG_81 0x%08x", rreg32(pr.c2p33),
+		    rreg32(pr.c2p35), rreg32(pr.c2p58), rreg32(pr.c2p81));
+		psp13::load(io, pr, *img, fw, fwLen, sink, mc, psp13::kDefaultTimeoutUs, &res);
+		psp13::Step plan[psp13::kMaxSteps];
+		const uint32_t n = psp13::buildPlan(*img, plan, psp13::kMaxSteps);
+		for (uint32_t i = 0; i < n && i < psp13::kMaxSteps; i++) {
+			const psp13::StepRecord &s = res.steps[i];
+			const bool ran = (int)i < (int)res.stepsDone || (int)i == res.errorStep;
+			LOG("psp13: step %u %-14s %-27s blob %-8s %s c2p35 before 0x%08x after 0x%08x wait %u us", i, plan[i].name,
+			    psp13::cmdName(plan[i].cmd), psp::typeName(plan[i].blobType),
+			    (int)i < (int)res.stepsDone ? "DONE" : ((int)i == res.errorStep ? "FAILED" : "not-run"),
+			    s.c2p35Before, s.c2p35After, s.waitUs);
+			OSDictionary *e = OSDictionary::withCapacity(8);
+			if (e) {
+				dictStr(e, "name", plan[i].name);
+				dictNum(e, "cmd", plan[i].cmd);
+				dictStr(e, "blob", psp::typeName(plan[i].blobType));
+				dictNum(e, "size", img->find(plan[i].blobType) ? img->find(plan[i].blobType)->sizeBytes : 0);
+				dictStr(e, "state", (int)i < (int)res.stepsDone ? "done" : (ran ? "failed" : "not-run"));
+				dictNum(e, "c2p35_before", s.c2p35Before);
+				dictNum(e, "c2p35_after", s.c2p35After);
+				dictNum(e, "wait_us", s.waitUs);
+				steps->setObject(e);
+				e->release();
+			}
+		}
+		ok = res.status == psp13::kOk && res.sosAlive != 0;
+		if (res.status != psp13::kOk) err = psp13::statusName(res.status);
+		else if (!res.sosAlive) err = "sOS not alive";
+		LOG("psp13: result %s error_step %d steps %u/%u already_alive %d C2PMSG_81 0x%08x C2PMSG_58 0x%08x "
+		    "C2PMSG_35 0x%08x refused_writes %u",
+		    psp13::statusName(res.status), res.errorStep, res.stepsDone, res.planSteps, res.alreadyAlive,
+		    res.sosAlive, res.sosFwVersion, res.c2p35Last, refusedWrites_);
+	}
+
+publish:
+	dictNum(d, "components_loaded", res.stepsDone);
+	dictNum(d, "plan_steps", res.planSteps);
+	dictNum(d, "c2p35_last", res.c2p35Last);
+	dictNum(d, "c2p35_initial", res.c2p35Initial);
+	dictNum(d, "c2p33", res.c2p33);
+	dictNum(d, "c2p81_initial", res.c2p81Initial);
+	dictNum(d, "c2p36_written", res.c2p36Written);
+	dictNum(d, "sos_fw_version", res.sosFwVersion);
+	dictNum(d, "sos_alive", res.sosAlive);
+	dictBool(d, "already_alive", res.alreadyAlive);
+	dictBool(d, "ok", ok);
+	dictBool(d, "golden_match", ok && res.sosFwVersion == 0x00310035u);
+	dictNum(d, "error_step", (uint32_t)res.errorStep);  // 0xFFFFFFFF (-1) = none
+	dictStr(d, "error", err);
+	dictStr(d, "status", psp13::statusName(res.status));
+	dictNum(d, "fw_mc_addr", mc, 64);
+	dictNum(d, "fb_base", fbBase, 64);
+	dictNum(d, "fw_buf_vram_offset", regs::kPspFwBufVramOffset, 64);
+	dictBool(d, "bar0_vram_coherent", coherent);
+	dictNum(d, "fw_crc32", crc);
+	dictBool(d, "fw_crc_ok", crcOk);
+	dictNum(d, "fw_len", fwLen);
+	dictNum(d, "stage_failures", stageFailures_);
+	dictNum(d, "refused_writes", refusedWrites_);
+	dictNum(d, "mailbox_writes", res.writes);
+	d->setObject("steps", steps);
+	setProperty("RDNA3Psp13", d);
+	d->release();
+	steps->release();
+	if (img) IOFree(img, sizeof(psp::SosImage));
+	LOG("psp13 done: ok=%d (%s)", ok, err);
 }
