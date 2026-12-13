@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Vermilion contributors (IOAccelPhxNativeClient, adapted)
 // RDNA3Graphics — Phase 2.6 (task 018): the RADV-compatible "N48N" IOUserClient (UC type 0x4E34384E, ABI 1.12,
-// selectors 0..8 of amd/n48n_abi.h). Adapted from Vermilion src/vermilion-boot/phx_client.cpp, phx_wait.cpp and
-// phx_classes.cpp (MIT; THIRD_PARTY_NOTICES.md). Changes: no scanout / host-import / surface-mark / debug selectors (the
+// selectors 0..8 and, since task 021, 21 BO_IMPORT_HOST of amd/n48n_abi.h). Adapted from Vermilion src/vermilion-boot/phx_client.cpp, phx_wait.cpp and
+// phx_classes.cpp (MIT; THIRD_PARTY_NOTICES.md). Changes: no scanout / surface-mark / debug selectors (the
 // PolyForm-NC vermilion-accel code is not used), real visible-VRAM BOs next to the GTT ones, IOBufferMemoryDescriptor
 // prepare() / complete(), READREGS limited to a read-only allowlist, the hardware VMID taken from the kext (1..7).
 #pragma once
@@ -34,6 +34,7 @@ private:
 		uint64_t vramOff;         // VRAM only
 		uint64_t freeSeq;         // deferred BOFREE: released once this seqno retired
 		bool vram;
+		bool host;                // selector 21: caller pages pinned with withAddressRange + prepare()
 	};
 	struct Map {
 		bool used;
@@ -58,7 +59,8 @@ private:
 	uint64_t reapedAt_ = ~0ull;
 	uint32_t pendFenceHandle_ = 0, pendFenceOffset_ = 0;
 	uint64_t pendFenceSeq_ = 0;
-	uint64_t gttUsed_ = 0, vramUsed_ = 0;
+	uint64_t gttUsed_ = 0, vramUsed_ = 0, hostUsed_ = 0;
+	task_t task_ = nullptr;         // owning task (host imports); valid while the client lives
 
 	bool ensureCtx();
 	Bo *findBo(uint32_t h);
@@ -81,4 +83,5 @@ private:
 	IOReturn doCtx(IOExternalMethodArguments *a);
 	IOReturn doSubmit(IOExternalMethodArguments *a);
 	IOReturn doWaitSeq(IOExternalMethodArguments *a);
+	IOReturn doBoImportHost(IOExternalMethodArguments *a);
 };

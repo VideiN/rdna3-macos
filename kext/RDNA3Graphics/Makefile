@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.6.1
+VERSION  = 0.7.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -151,9 +151,18 @@ $(BUILD)/rdna3_msl_test: tools/rdna3_msl_test.m tools/rdna3_vk_test.c $(MSL_AIRS
 $(BUILD)/rdna3_mtl_probe: tools/rdna3_mtl_probe.m
 	@mkdir -p $(BUILD)
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_mtl_probe.m -framework Foundation -framework Metal -o $@
+# task 021: real Metal.framework tests on NMXAccel + NVMTLDriver. The binary names are the allow-list entries
+# in /Library/GPUBundles/nvmtl-allow.txt, so they must stay metaltest and rdna3_metal3d_test.
+$(BUILD)/metaltest: tools/metaltest.m
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/metaltest.m -framework Foundation -framework Metal -o $@
+$(BUILD)/rdna3_metal3d_test: tools/rdna3_metal3d_test.m
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_metal3d_test.m -framework Foundation -framework Metal -o $@
 msl_test: $(BUILD)/rdna3_msl_test
 mtl_probe: $(BUILD)/rdna3_mtl_probe
-.PHONY: msl_test mtl_probe
+metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test
+.PHONY: msl_test mtl_probe metal_tests
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)

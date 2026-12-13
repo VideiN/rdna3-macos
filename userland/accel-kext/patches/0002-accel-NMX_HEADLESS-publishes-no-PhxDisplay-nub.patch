@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 17:44:14 +0900
+Subject: [PATCH 2/5] accel: NMX_HEADLESS publishes no PhxDisplay nub
+
+rdna3-macos task 021 (P1): with NMX_HEADLESS the accelerator does not publish
+the PhxDisplay provider nub, so PhxAMDFB (IOFramebuffer) cannot start and
+WindowServer keeps the display it has.
+---
+ accel/nvrm-accel.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index 75f4cac..6d1c00f 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -814,10 +814,14 @@ public:
+             registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
+             // Publish a private PhxDisplay nub so PhxAMDFB matches it (not the IOPCIDevice) -> no IOFramebuffer
+             // contest with IONDRVFramebuffer; the fb starts after us. (nullmoth NVRM.cpp nvrm_display_publish.)
++#ifndef NMX_HEADLESS
+             if (PhxDisplay *disp = OSTypeAlloc(PhxDisplay)) {
+                 if (disp->init() && disp->attach(provider)) { disp->registerService(); ALOG("PhxDisplay nub published -> PhxAMDFB can match it"); }
+                 else { ALOG("PhxDisplay nub publish FAILED"); disp->release(); }
+             }
++#else
++            ALOG("NMX_HEADLESS: no PhxDisplay nub -- PhxAMDFB never starts, the display stays with macOS");
++#endif
+             gAccel = this; gEnableAccel = &NVAccel::enableFromHook;
+             for (unsigned i = 0; i < NV_CARRIERS; i++) {
+                 IOAccelNVRMCarrier *c = OSTypeAlloc(IOAccelNVRMCarrier);

@@ -36,6 +36,37 @@ constexpr uint32_t kPtTables = (uint32_t)((kPtPoolHi - kPtPoolLo) / 4096);
 constexpr uint32_t kPtChunks = (uint32_t)((kPtPoolHi - kPtPoolLo) / kPtChunkBytes);
 constexpr uint32_t kBoGranule = 64u << 10;
 constexpr uint64_t kGttCap = 1024ull << 20, kGttMaxBo = 256ull << 20;   // GTT BO budget (all clients) / largest BO
+// Selector 21 host imports (answer 021 D2): pinned caller pages, counted apart from the GTT budget.
+constexpr uint64_t kHostPinCap = 1024ull << 20;              // per client and for all clients together
+constexpr uint64_t kUserVaTop = 0x00007FFFFFFFF000ull;       // highest user VA (x86_64, 4 KiB pages)
+enum HostImportResult : uint32_t { kHostOk = 0, kHostBadArgument = 1, kHostNoResources = 2 };
+// Pure checks of a BO_IMPORT_HOST request (shape is checked by the caller): alignment, zero, overflow, the user-VA top,
+// map-at-import refused, the per-BO / per-client / global caps.
+constexpr HostImportResult hostImportCheck(uint64_t va, uint64_t size, uint64_t flags, uint64_t gpuVa,
+                                           uint64_t clientUsed, uint64_t globalUsed)
+{
+	if (flags || gpuVa || !va || !size || ((va | size) & 4095))
+		return kHostBadArgument;
+	if (va + size < va || va + size > kUserVaTop)
+		return kHostBadArgument;
+	if (size > kGttMaxBo)
+		return kHostNoResources;
+	if (clientUsed + size > kHostPinCap || clientUsed + size < clientUsed)
+		return kHostNoResources;
+	if (globalUsed + size > kHostPinCap || globalUsed + size < globalUsed)
+		return kHostNoResources;
+	return kHostOk;
+}
+// Deferred BOFREE (all BOs; host imports stay pinned until then): defer while the client's last submission has not
+// retired, release once the recorded seqno retired.
+constexpr bool freeMustDefer(bool hasCtx, uint64_t retired, uint64_t lastSeq) { return hasCtx && retired < lastSeq; }
+constexpr bool deferredReady(uint64_t freeSeq, uint64_t retired) { return freeSeq && freeSeq <= retired; }
+// The NMXAccel hand-off (nmxgpu-claimed) needs a working user VM and none of the kill switches. -rdna3-nocp leaves
+// uvmOk false.
+constexpr bool accelClaimAllowed(bool uvmOk, bool novm, bool nouc, bool noaccel)
+{
+	return uvmOk && !novm && !nouc && !noaccel;
+}
 constexpr uint32_t kBoGranules = (uint32_t)((kBoPoolHi - kBoPoolLo) / kBoGranule);
 static_assert(kPtTables == 16384 && kPtTables < 0xFFFF, "pool table numbers fit vmt::kNil links");
 static_assert(kBoGranules == 14080, "880 MiB / 64 KiB");

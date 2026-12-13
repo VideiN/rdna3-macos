@@ -37,3 +37,4 @@ target/
 *.air
 *.metallib
 *.bundle
+__pycache__/

@@ -17,8 +17,10 @@ Source: the Vermilion project, `src/vermilion-boot` and `tools/phxctl` (MIT part
 | `kext/RDNA3Graphics/tools/fd3_shader.h` | `tools/phxctl/fd3_shader.h` | verbatim with a header note |
 | `kext/RDNA3Graphics/tools/rdna3_submit_test.c` | `tools/phxctl/submit_test.c` | adapted test flow |
 
-Not used, by design: the PolyForm-Noncommercial parts (`src/vermilion-accel`, `src/metal-plugin`,
-`nvrm_surfshare_abi.h`) and the LGPL `src/translator`.
+Not used in the kext, by design: the PolyForm-Noncommercial parts (`src/vermilion-accel`, `src/metal-plugin`,
+`nvrm_surfshare_abi.h`) and the LGPL `src/translator`. They are referenced from `userland/` below, not copied.
+Selector 21 (`BO_IMPORT_HOST`) in `RDNA3UserClient.cpp` follows the N48N ABI of `n48n_abi.h` and Mesa's RADV Darwin
+winsys; its code is ours (MIT).
 
 ```
 MIT License
@@ -146,5 +148,29 @@ viewport) from reading it; it copies no plugin code.
 `kext/RDNA3Graphics/tools/rdna3_msl_test.m` also calls Apple's `libLLVM.dylib` (GPUCompiler.framework, in the macOS
 dyld shared cache) through its public LLVM-C API at run time, and its `.metal` shaders are compiled by Apple's `metal`
 (Xcode Metal Toolchain); neither is redistributed.
+
+## Accelerator kext `VermilionAccel.kext` / `NMXAccel` (PolyForm-Noncommercial-1.0.0) — referenced, patched, not copied
+
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+
+`userland/accel-kext/` points at Vermilion `src/vermilion-accel` (same commit `9f138ed265c7c6e2bee3f239e72534fa3d1e7482`):
+NullMoth Systems' `IOGraphicsAccelerator2` subclass with Vermilion's AMD changes, PolyForm-Noncommercial-1.0.0
+(`LICENSES/PolyForm-Noncommercial-1.0.0.txt`, `userland/accel-kext/LICENSE.PolyForm-NC`). Noncommercial use only. It
+also includes four MIT headers of Vermilion `src/vermilion-boot` (`PhxDdc.h`, `PhxEdid.h`, `PhxGamma.h`,
+`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0005` are rdna3-macos changes to that source:
+- the headless `Info.plist`;
+- no `PhxDisplay` nub;
+- `NMXHeadlessVram`, a VRAM / GPU-VA provider without a framebuffer (new `accel/nmx_headless.h`);
+- `debug.nmxaccel_headless = 1`;
+- the `'N48N'` proxy refused.
+
+They are distributed under the same PolyForm Noncommercial license with the Required Notice. Built against
+MacKernelSDK (acidanthera, `3f750085caa17ec3a7880f11c11bf4f48cd6a164`, BSD-3-Clause / APSL headers, not copied). The
+built kext is not committed.
+
+`kext/RDNA3Graphics/tools/kc_extract.py` (MIT, ours) reads Apple's kernel collections and the kext's own source to
+check vtable layouts; it copies nothing. `kext/RDNA3Graphics/tools/metaltest.m` and `rdna3_metal3d_test.m` (MIT, ours)
+use only Apple's public `<Metal/Metal.h>`. The Metal plugin's AIR reader spawns Apple's `air-opt` from the user's own
+Xcode Metal Toolchain, installed in `/Library/GPUBundles/nvmtl/`; it is never redistributed.
 
 Full license texts: [`LICENSES/`](LICENSES/) (summary in [`LICENSE`](LICENSE)).

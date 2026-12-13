@@ -1,0 +1,81 @@
+# Headless IOAccelerator (`VermilionAccel.kext`, `NMXAccel`): pointer + patch series, not a copy
+
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+
+`NMXAccel` is an `IOGraphicsAccelerator2` subclass (IOAcceleratorFamily2). It gives Metal the IOAccelerator port that
+[`../metal-plugin`](../metal-plugin)'s `NVMTLDevice` is made on, so `MTLCopyAllDevices()` lists the RX 7900 XTX. Task
+021 builds it **headless**:
+- no framebuffer, no `PhxDisplay` nub, so `PhxAMDFB` never starts and the display stays with macOS;
+- the Metal device is for allow-listed apps only and WindowServer is refused (`debug.nmxaccel_headless = 1`);
+- GPU work still goes through RDNA3Graphics' N48N user client, via RADV inside the plugin.
+
+**License: PolyForm-Noncommercial-1.0.0** ([`LICENSE.PolyForm-NC`](LICENSE.PolyForm-NC), also
+[`../../LICENSES/PolyForm-Noncommercial-1.0.0.txt`](../../LICENSES/PolyForm-Noncommercial-1.0.0.txt)), NullMoth Systems,
+with Vermilion's changes under the same terms. **Noncommercial use only.** The patches in [`patches/`](patches) are
+changes to that source and are distributed under the same PolyForm Noncommercial license, with the Required Notice
+above. The rest of this directory (`build.sh`, `SOURCE.sha256`, this README) is MIT. The built kext is never committed.
+`kext/RDNA3Graphics` neither contains nor links any of it.
+
+## Where the source is
+
+| | |
+|---|---|
+| Repository | Vermilion, https://github.com/leolivm/vermilion.git |
+| Commit | `9f138ed265c7c6e2bee3f239e72534fa3d1e7482` |
+| Directories | `src/vermilion-accel` (48 files, PolyForm-NC) + 4 headers it includes from `src/vermilion-boot` (`PhxDdc.h`, `PhxEdid.h`, `PhxGamma.h`, `PhxSwitchABI.h`, MIT) |
+| Manifest | [`SOURCE.sha256`](SOURCE.sha256) (52 files), paths relative to Vermilion's `src/` |
+| Kernel SDK | MacKernelSDK, https://github.com/acidanthera/MacKernelSDK, commit `3f750085caa17ec3a7880f11c11bf4f48cd6a164` (Wed Sep 23 2026) |
+
+## rdna3-macos patches (`patch -p1` inside `vermilion-accel/`, in order)
+
+| Patch | Change |
+|---|---|
+| `0001-accel-headless-Info.plist-no-PhxFB-personality.patch` | `Info.plist` keeps only the `NMXAccel` personality (`IOPCIPrimaryMatch 0x744c1002` + `IOPropertyMatch nmxgpu-claimed`); the `PhxFB` framebuffer personality is removed |
+| `0002-accel-NMX_HEADLESS-publishes-no-PhxDisplay-nub.patch` | `#ifndef NMX_HEADLESS` around the `PhxDisplay` nub publish |
+| `0003-accel-NMX_HEADLESS-VRAM-GPU-VA-provider-without-a-fr.patch` | new `accel/nmx_headless.h`: `NMXHeadlessVram`, an `IOService` answering the six `callPlatformFunction` VRAM / GPU-VA requests the accelerator makes of its framebuffer (contiguous `IOBufferMemoryDescriptor` cap 256 MiB, `IORangeAllocator` VA at `0x1000_0000_0000` over 1 TiB); everything else `kIOReturnUnsupported`. `nvrm-accel.cpp` asks it instead of the absent framebuffer |
+| `0004-accel-NMX_HEADLESS-forces-debug.nmxaccel_headless-1.patch` | `gNvHeadless = 1` and `NMXAccelHeadless = Yes` in the registry |
+| `0005-accel-NMX_HEADLESS-refuses-the-N48N-proxy.patch` | the accelerator's own `'N48N'` user-client proxy returns `kIOReturnUnsupported`; RADV opens RDNA3Graphics' user client directly |
+
+## The hand-off (`nmxgpu-claimed`)
+
+`NMXAccel` only matches a PCI device carrying `nmxgpu-claimed`. RDNA3Graphics 0.7.0 sets it, then calls
+`registerService()` on the `IOPCIDevice`. It does this at the end of `start()`, and only when the user VM came up and
+none of `-rdna3-novm`, `-rdna3-nouc`, `-rdna3-noaccel` is in `boot-args`. `RDNA3AccelClaim` in the registry says which
+case happened (`claimed`, `disabled:-rdna3-noaccel`, `not-ready`). `-rdna3-noaccel` is the kill switch: RDNA3Graphics
+keeps working and `NMXAccel` never matches. `stop()` removes the property.
+
+## Building and installing (guest, macOS 26.7.3)
+
+```sh
+userland/accel-kext/build.sh vermilion/src MacKernelSDK out/      # -> out/VermilionAccel.kext, ad-hoc signed
+```
+
+`build.sh` does the following:
+- verifies the manifest and copies the listed files;
+- applies the patches;
+- compiles with Vermilion's `src/vermilion-accel/build.sh` flags plus `-DNMX_HEADLESS`;
+- links against MacKernelSDK, runs `plutil -lint` and signs.
+
+Before loading, check the binary against the running kernel collections with `kext/RDNA3Graphics/tools/kc_extract.py`:
+- `vtcheck`: the 68 `tahoe_fwd.h` thunks;
+- `vtlayout`: the vtables the kext defines against their parents;
+- `linkgate`: every undefined symbol resolved.
+
+Task 021's result is in `bridge/artifacts/021_kc_check.log`.
+
+`IOAcceleratorFamily2` and `IOGraphicsFamily` are only in the system KC, so OpenCore cannot inject this kext. It
+goes through the auxiliary KC. In the task 021 VM, `csr-active-config` is `0x203` (untrusted + unrestricted-FS +
+unapproved kexts; `0x800` stays off) and `SecureBootModel` is `Disabled`. The steps:
+1. `sudo cp -R VermilionAccel.kext /Library/Extensions/ && sudo chown -R root:wheel /Library/Extensions/VermilionAccel.kext`
+2. `sudo kmutil load -p /Library/Extensions/VermilionAccel.kext`. This stages the auxiliary KC even when it answers
+   "not approved".
+3. Allow it once in System Settings > Privacy & Security, then reboot. The approval is tied to this build: a rebuilt
+   kext may ask again.
+
+The Metal plugin goes to `/Library/GPUBundles` (needs `CSR_ALLOW_UNRESTRICTED_FS`):
+- `NVMTLDriver.bundle`, with `libvulkan_radeon.dylib` and `libnvmtl_translate.dylib` in `Contents/MacOS` and in `nvmtl/`;
+- `nvmtl/air-opt`, Apple's, from your own Metal toolchain: the real binary in `Metal.xctoolchain/usr/metal/<ver>/bin/`,
+  not the `usr/bin` launcher; not redistributed;
+- `nvmtl-allow.txt`, listing only the programs that may get the device.
+
+All files `root:wheel`, `go-w`.

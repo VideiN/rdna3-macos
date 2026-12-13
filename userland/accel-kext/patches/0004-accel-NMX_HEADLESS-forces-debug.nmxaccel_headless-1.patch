@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 17:45:17 +0900
+Subject: [PATCH 4/5] accel: NMX_HEADLESS forces debug.nmxaccel_headless = 1
+
+rdna3-macos task 021 (P3): the PHX_FB build only set the headless flag in its
+non-PHX_FB branch, so the Metal plugin offered an AMD device to WindowServer
+(NVMTLDevice.m: headless == 0 && vendor == 0x1002). With NMX_HEADLESS the flag
+and the NMXAccelHeadless registry property are always set.
+---
+ accel/nvrm-accel.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index 6bf76bb..756d813 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -858,6 +858,13 @@ public:
+             // debug.nvaccelfb registers the panel and WindowServer restarts
+             OSDictionary *fbm = serviceMatching("PhxAMDFB");
+             ALOG("AMD accelerator up: watching for PhxFB (the 780M panel) -> WindowServer composites here");
++#ifdef NMX_HEADLESS
++            // rdna3-macos: apps only. The Metal plugin reads debug.nmxaccel_headless and then never offers its device to
++            // WindowServer as a display GPU (NVMTLDevice.m); NMXAccelHeadless tells the same to anyone reading the registry.
++            gNvHeadless = 1;
++            setProperty("NMXAccelHeadless", kOSBooleanTrue);
++            ALOG("NMX_HEADLESS: debug.nmxaccel_headless = 1 -- Metal device for apps, WindowServer untouched");
++#endif
+ #else
+             // AMD/Intel: the Metal device is for apps; WindowServer draws into NMXGPU's framebuffer, and the plugin copies
+             // finished frames into the IOSurfaces it reads (the headless path NVIDIA laptops use)

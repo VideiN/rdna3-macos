@@ -142,6 +142,7 @@ bool RDNA3Graphics::start(IOService *provider)
 	}
 
 	registerService();
+	runAccelClaim();   // after our own registration: NMXAccel attaches only to a fully initialized GPU
 	LOG("start done");
 	return true;
 }
@@ -149,6 +150,10 @@ bool RDNA3Graphics::start(IOService *provider)
 void RDNA3Graphics::stop(IOService *provider)
 {
 	LOG("stop");
+	if (accelClaimed_ && pci_) {
+		pci_->removeProperty("nmxgpu-claimed");
+		accelClaimed_ = false;
+	}
 	if (gpuLock_) {   // no new user-VM work from here on (user clients are terminated before stop())
 		IOLockLock(gpuLock_);
 		uvmOk_ = false;

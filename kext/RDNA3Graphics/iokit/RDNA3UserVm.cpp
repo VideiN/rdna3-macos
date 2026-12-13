@@ -686,11 +686,15 @@ IOReturn RDNA3Graphics::uvmUnmap(uint32_t h, uint64_t va, uint64_t size)
 	        reinterpret_cast<uint8_t *>(bar0_.map->getVirtualAddress() + gpuvm::kPtPoolLo), uvmPtEv_, gSeq_,
 	        uvmRetiredLocked(), ptTableThunk};
 	const vmt::Park mk = vmt::unmap(e, c, va, size);
-	if (c.hw && !vmFlushTlb(c.hw))
+	bool flushed = true;
+	if (c.hw && !vmFlushTlb(c.hw)) {
 		vmt::cancel(e, c, mk);
+		flushed = false;
+	}
 	uvmUnmaps_++;
 	IOLockUnlock(gpuLock_);
-	return kIOReturnSuccess;
+	// PTEs are cleared either way; without a TLB acknowledgement the caller must not hand the pages back (task 021)
+	return flushed ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
 bool RDNA3Graphics::uvmCtxFree(uint32_t h, uint64_t lastSeq)
@@ -841,6 +845,38 @@ void RDNA3Graphics::uvmVramFree(uint64_t off, uint64_t size)
 }
 
 void RDNA3Graphics::uvmGttAccount(int64_t delta) { OSAddAtomic64(delta, &uvmGttUsed_); }
+void RDNA3Graphics::uvmHostAccount(int64_t delta) { OSAddAtomic64(delta, &uvmHostUsed_); }
+bool RDNA3Graphics::uvmHostReserve(uint64_t size)
+{
+	for (;;) {
+		const SInt64 cur = uvmHostUsed_;
+		if ((uint64_t)cur + size > gpuvm::kHostPinCap || (uint64_t)cur + size < (uint64_t)cur)
+			return false;
+		if (OSCompareAndSwap64((UInt64)cur, (UInt64)cur + size, (volatile UInt64 *)&uvmHostUsed_))
+			return true;
+	}
+}
+
+// Task 021 (answer 021 D3): hand the IOPCIDevice to VermilionAccel's NMXAccel (IOPropertyMatch nmxgpu-claimed = true)
+// only once the user VM is up, unless -rdna3-noaccel / -rdna3-novm / -rdna3-nouc (-rdna3-nocp leaves uvmOk_ false).
+void RDNA3Graphics::runAccelClaim()
+{
+	const bool novm = bootArg("-rdna3-novm"), nouc = bootArg("-rdna3-nouc"), noaccel = bootArg("-rdna3-noaccel");
+	const char *st;
+	if (!pci_) {
+		st = "not-ready";
+	} else if (gpuvm::accelClaimAllowed(uvmOk_, novm, nouc, noaccel)) {
+		pci_->setProperty("nmxgpu-claimed", kOSBooleanTrue);
+		accelClaimed_ = true;
+		pci_->registerService();
+		st = "claimed";
+	} else {
+		st = noaccel ? "disabled:-rdna3-noaccel" : novm ? "disabled:-rdna3-novm" : nouc ? "disabled:-rdna3-nouc"
+		                                                                                : "not-ready";
+	}
+	setProperty("RDNA3AccelClaim", st);
+	LOG("accel claim: %s", st);
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // QUERYINFO / READREGS / stats
@@ -960,6 +996,8 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	dNum(d, "vram_granules_used", granUsed);
 	dNum(d, "vram_granules_high_water", granHigh);
 	dNum(d, "gtt_used", uvmGttUsed(), 64);
+	dNum(d, "host_pinned_bytes", uvmHostUsed(), 64);
+	dNum(d, "host_pinned_max", gpuvm::kHostPinCap, 64);
 	dArr(d, "vmid_owner", hw, gpuvm::kNumVmids);
 	dArr(d, "ctx_cntl_after_bind", cntlAfter + gpuvm::kFirstVmid, gpuvm::kNumVmids);
 	dNum(d, "clients_live", (uint32_t)uvmClients_);

@@ -14,10 +14,11 @@ texts are in [`LICENSES/`](LICENSES/). Per-file origins and changes are listed i
 | Register headers and values derived from AMD's `amdgpu` headers (reference only, not copied) | MIT, AMD ([`LICENSES/MIT-AMD.txt`](LICENSES/MIT-AMD.txt)) |
 | `kext/RDNA3Graphics/amd/n48n_abi.h` user-client layouts (Vermilion `PhxNativeABI.h`, after Cobalt64's `navi48-bringup`) | additionally BSD-3-Clause, the Navi48 project ([`LICENSES/BSD-3-Clause-navi48-bringup.txt`](LICENSES/BSD-3-Clause-navi48-bringup.txt)) |
 | `userland/translator/` (pointer to Vermilion `src/translator`: the shader translator `libnvmtl_translate.dylib`, built from that source, not copied) | LGPL-3.0-or-later ([`LICENSES/LGPL-3.0-or-later.txt`](LICENSES/LGPL-3.0-or-later.txt), with [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt)) |
+| `userland/accel-kext/patches/*` and the headless `VermilionAccel.kext` (`NMXAccel`) they apply to (Vermilion `src/vermilion-accel`, NullMoth Systems; not copied). **Noncommercial use only.** Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com) | PolyForm-Noncommercial-1.0.0 ([`LICENSES/PolyForm-Noncommercial-1.0.0.txt`](LICENSES/PolyForm-Noncommercial-1.0.0.txt)) |
 | `userland/metal-plugin/patches/*` and the `NVMTLDriver` Metal plugin they apply to (Vermilion `src/metal-plugin`, NullMoth Systems; not copied). **Noncommercial use only.** Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com) | PolyForm-Noncommercial-1.0.0 ([`LICENSES/PolyForm-Noncommercial-1.0.0.txt`](LICENSES/PolyForm-Noncommercial-1.0.0.txt)) |
 
 The `RDNA3Graphics` kext itself remains MIT / BSD-3-Clause only: it neither contains nor links any LGPL or PolyForm
-code.
+code. It only sets the `nmxgpu-claimed` registry property that lets the separately built `VermilionAccel.kext` match.
 
-Not part of this repository: the translator and Metal plugin sources and binaries, AMD firmware blobs (`third_party/firmware/navi31/*.bin`, AMD's own license, never
+Not part of this repository: the translator, Metal plugin and accelerator kext sources and binaries, Apple's `air-opt`, AMD firmware blobs (`third_party/firmware/navi31/*.bin`, AMD's own license, never
 committed), the Mesa source tree, and the read-only reference checkouts under `third_party/ref-*`.

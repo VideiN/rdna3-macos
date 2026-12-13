@@ -24,7 +24,7 @@ OSDefineMetaClassAndStructors(RDNA3UserClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 601;   // 0.6.1
+constexpr uint32_t kKextBuild = 700;   // 0.7.0
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 
 uint64_t nowNs()
@@ -48,6 +48,7 @@ bool RDNA3UserClient::initWithTask(task_t owningTask, void *securityID, UInt32 t
 {
 	if (!IOUserClient::initWithTask(owningTask, securityID, type))
 		return false;
+	task_ = owningTask;
 	privileged_ = clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
 	lock_ = IOLockAlloc();
 	sleepLock_ = IOLockAlloc();
@@ -72,7 +73,12 @@ bool RDNA3UserClient::start(IOService *provider)
 void RDNA3UserClient::boRelease(Bo &b)
 {
 	if (b.md) {
-		if (!b.vram) {
+		if (b.host) {
+			// mappings are already gone (finishFree / uvmCtxFree unmap + TLB flush first): unpin, then release
+			b.md->complete();
+			owner_->uvmHostAccount(-(int64_t)b.size);
+			hostUsed_ -= b.size;
+		} else if (!b.vram) {
 			b.md->complete();
 			owner_->uvmGttAccount(-(int64_t)b.size);
 			gttUsed_ -= b.size;
@@ -160,6 +166,10 @@ IOReturn RDNA3UserClient::clientMemoryForType(UInt32 type, IOOptionBits *options
 		IOLockUnlock(lock_);
 		return kIOReturnNotFound;
 	}
+	if (b->host) {   // the caller already has these pages; never map them a second time
+		IOLockUnlock(lock_);
+		return kIOReturnNotPermitted;
+	}
 	b->md->retain();
 	*memory = b->md;
 	*options = b->vram ? kIOMapWriteCombineCache : 0;   // BAR0 aperture: write-combined, as the kext's own mapping
@@ -198,6 +208,7 @@ IOReturn RDNA3UserClient::externalMethod(uint32_t selector, IOExternalMethodArgu
 		case PHXN_SEL_GEMVA:     r = doGemVa(a); break;
 		case PHXN_SEL_CTX:       r = doCtx(a); break;
 		case PHXN_SEL_SUBMIT:    r = doSubmit(a); break;
+		case PHXN_SEL_BOIMPORTHOST: r = doBoImportHost(a); break;
 		default:                 r = kIOReturnBadArgument; break;
 		}
 	}
@@ -329,8 +340,58 @@ IOReturn RDNA3UserClient::doBoCreate(IOExternalMethodArguments *a)
 	return kIOReturnSuccess;
 }
 
+// Selector 21 (task 021, answer 021 D2): pin the caller's pages as a GTT-like BO. The GPU maps it later through GEMVA
+// (uvmMapGtt walks the physical pages: SYSTEM | SNOOPED). No kernel mapping, so it is never a fence target or flushed;
+// clientMemoryForType refuses it. Released by BOFREE / close after unmap + TLB flush: complete(), then release().
+IOReturn RDNA3UserClient::doBoImportHost(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 4, 4, 0, 0))
+		return kIOReturnBadArgument;
+	const uint64_t va = a->scalarInput[0], size = a->scalarInput[1];
+	if (!task_)
+		return kIOReturnNotPermitted;
+	switch (gpuvm::hostImportCheck(va, size, a->scalarInput[2], a->scalarInput[3], hostUsed_, owner_->uvmHostUsed())) {
+	case gpuvm::kHostOk: break;
+	case gpuvm::kHostNoResources: return kIOReturnNoResources;
+	default: return kIOReturnBadArgument;
+	}
+	uint32_t h = 1;
+	while (h < PHXN_MAX_BOS && bos_[h].md) h++;
+	if (h >= PHXN_MAX_BOS)
+		return kIOReturnNoResources;
+	if (!owner_->uvmHostReserve(size))   // global cap, reserved atomically against other clients
+		return kIOReturnNoResources;
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, size, kIODirectionInOut, task_);
+	if (!md) {
+		owner_->uvmHostAccount(-(int64_t)size);
+		return kIOReturnNoMemory;
+	}
+	// read-write always: a read-only or unmapped range fails here and is refused, never mapped writable for the GPU
+	const IOReturn pr = md->prepare(kIODirectionInOut);
+	if (pr != kIOReturnSuccess) {
+		md->release();
+		owner_->uvmHostAccount(-(int64_t)size);
+		LOG("uc: host import 0x%llx+0x%llx: prepare 0x%x", va, size, pr);
+		return pr == kIOReturnNoMemory || pr == kIOReturnNoResources ? kIOReturnNoMemory : kIOReturnNotPermitted;
+	}
+	Bo b{};
+	b.md = md;
+	b.size = size;
+	b.domain = PHX_AMDGPU_GEM_DOMAIN_GTT;
+	b.bits = PHXN_PLACED_HOST_IMPORT;
+	b.host = true;
+	bos_[h] = b;
+	hostUsed_ += size;
+	a->scalarOutput[0] = h;
+	a->scalarOutput[1] = size;
+	a->scalarOutput[2] = 0;
+	a->scalarOutput[3] = b.bits;
+	return kIOReturnSuccess;
+}
+
 void RDNA3UserClient::finishFree(uint32_t h)
 {
+	bool unmapped = true;
 	for (int i = 0; i < kMaxMaps; i++)
 		if (maps_[i].used && maps_[i].handle == h) {
 			if (maps_[i].unmapSeq) {
@@ -338,8 +399,18 @@ void RDNA3UserClient::finishFree(uint32_t h)
 				deferred_--;
 			}
 			maps_[i].used = false;
-			if (vmCtx_) owner_->uvmUnmap(vmCtx_, maps_[i].va, maps_[i].size);
+			if (vmCtx_ && owner_->uvmUnmap(vmCtx_, maps_[i].va, maps_[i].size) != kIOReturnSuccess)
+				unmapped = false;
 		}
+	// order for host imports: unmap -> TLB flush (acknowledged) -> complete() -> release(). Without the TLB
+	// acknowledgement the caller's pages stay pinned (counted as a leak) rather than unpinned under a stale TLB.
+	if (bos_[h].host && !unmapped) {
+		LOG("uc: host BO %u: TLB flush not acknowledged, pages stay pinned", h);
+		owner_->uvmClientEvent(2);
+		bos_[h].freeSeq = 0;
+		bos_[h].md = nullptr;   // dropped from the table; the descriptor stays prepared (leaked on purpose)
+		return;
+	}
 	boRelease(bos_[h]);
 }
 
@@ -359,7 +430,7 @@ IOReturn RDNA3UserClient::doBoFree(IOExternalMethodArguments *a)
 	if (!b)
 		return kIOReturnNotFound;
 	// the GPU may still run work that uses this BO: released by reap() once the client's last submission retired
-	if (vmCtx_ && owner_->uvmRetired() < lastSeq_) {
+	if (gpuvm::freeMustDefer(vmCtx_ != 0, owner_->uvmRetired(), lastSeq_)) {
 		b->freeSeq = lastSeq_;
 		deferred_++;
 		return kIOReturnSuccess;
@@ -384,7 +455,7 @@ void RDNA3UserClient::reap()
 			if (vmCtx_) owner_->uvmUnmap(vmCtx_, maps_[i].va, maps_[i].size);
 		}
 	for (uint32_t h = 1; h < PHXN_MAX_BOS && deferred_; h++)
-		if (bos_[h].md && bos_[h].freeSeq && bos_[h].freeSeq <= r) {
+		if (bos_[h].md && gpuvm::deferredReady(bos_[h].freeSeq, r)) {
 			deferred_--;
 			bos_[h].freeSeq = 0;
 			finishFree(h);
@@ -478,7 +549,7 @@ IOReturn RDNA3UserClient::doGemVa(IOExternalMethodArguments *a)
 	for (int i = 0; i < kMaxMaps; i++) {
 		Map &m = maps_[i];
 		if (m.used && !m.unmapSeq && m.handle == v->handle && m.va == va && m.size == v->map_size) {
-			if (vmCtx_ && owner_->uvmRetired() < lastSeq_) {   // cleared by reap() once the GPU is past it
+			if (gpuvm::freeMustDefer(vmCtx_ != 0, owner_->uvmRetired(), lastSeq_)) {   // cleared by reap() once the GPU is past it
 				m.unmapSeq = lastSeq_;
 				deferred_++;
 				return kIOReturnSuccess;

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 17:44:14 +0900
+Subject: [PATCH 1/5] accel: headless Info.plist, no PhxFB personality
+
+rdna3-macos task 021 (P1): PhxAMDFB must never take the display in the headless
+accelerator configuration, whatever the boot-args or NVRAM say. Without this
+personality nothing matches a PhxDisplay nub.
+---
+ Info.plist | 13 -------------
+ 1 file changed, 13 deletions(-)
+
+diff --git a/Info.plist b/Info.plist
+index 576b0e2..3c07751 100644
+--- a/Info.plist
++++ b/Info.plist
+@@ -44,19 +44,6 @@
+ 			<key>MetalPluginName</key>
+ 			<string>../../../Library/GPUBundles/NVMTLDriver</string>
+ 		</dict>
+-		<key>PhxFB</key>
+-		<dict>
+-			<key>CFBundleIdentifier</key>
+-			<string>org.vermilion.accel</string>
+-			<key>IOClass</key>
+-			<string>PhxAMDFB</string>
+-			<key>IOMatchCategory</key>
+-			<string>IOFramebuffer</string>
+-			<key>IOProbeScore</key>
+-			<integer>1000</integer>
+-			<key>IOProviderClass</key>
+-			<string>PhxDisplay</string>
+-		</dict>
+ 	</dict>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>

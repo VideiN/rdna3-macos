@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 17:45:05 +0900
+Subject: [PATCH 3/5] accel: NMX_HEADLESS VRAM / GPU-VA provider without a
+ framebuffer
+
+rdna3-macos task 021 (P2, P5): NVVidMemory and the RM handle / GPU-VA calls go
+to the framebuffer (fFB, PhxAMDFB) through callPlatformFunction. With no
+framebuffer they failed (kIOReturnNotAttached, NVTask::allocate 0). A new
+NMXHeadlessVram service answers the six calls like PhxAMDFB does (contiguous
+system memory, GPU addresses in a 1 TiB range that never enters a page table,
+256 MiB cap) and refuses every display call with kIOReturnUnsupported.
+fFB itself stays NULL, so the scan-out / flip paths keep bailing out early.
+---
+ accel/nmx_headless.h | 111 +++++++++++++++++++++++++++++++++++++++++++
+ accel/nvrm-accel.cpp |  22 +++++++--
+ 2 files changed, 128 insertions(+), 5 deletions(-)
+ create mode 100644 vermilion-accel/accel/nmx_headless.h
+
+diff --git a/accel/nmx_headless.h b/accel/nmx_headless.h
+new file mode 100644
+index 0000000..99e73b4
+--- /dev/null
++++ b/accel/nmx_headless.h
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++// rdna3-macos task 021 (P2, P5): the headless accelerator's VRAM / GPU-VA bookkeeping provider.
++//
++// NMXAccel asks its framebuffer (fFB, PhxAMDFB) for "VRAM" and GPU addresses through callPlatformFunction
++// (nvAllocVram / nvFreeVram / nvRmHandles / nvGpuVaAlloc / nvGpuVaMap / nvGpuVaFree). In the headless configuration no
++// framebuffer starts, so this small service answers those six calls the way PhxAMDFB does (accel/phxfb.cpp vramAlloc /
++// vramFree / rmCall): physically contiguous system memory, and GPU addresses from a 1 TiB range at 0x1000_0000_0000 that
++// never enter a page table. Only the family's bookkeeping objects live there: real GPU memory and command submission go
++// from RADV to the GPU's own kernel driver (RDNA3Graphics, user client 'N48N'). Every display call (nvScanoutInfo,
++// phxFlipBack, phxFlipCommit, phxScanForeign, ...) answers kIOReturnUnsupported.
++#pragma once
++#ifdef NMX_HEADLESS
++
++class NMXHeadlessVram : public IOService {
++    OSDeclareDefaultStructors(NMXHeadlessVram);
++
++public:
++    static constexpr uint64_t kVaBase = 0x100000000000ull, kVaSize = 1ull << 40, kVramCap = 256ull << 20;
++
++    bool init(OSDictionary *d = nullptr) APPLE_KEXT_OVERRIDE {
++        if (!IOService::init(d)) return false;
++        fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
++        return fVa != nullptr;
++    }
++    void free() APPLE_KEXT_OVERRIDE {
++        OSSafeReleaseNULL(fVa);
++        IOService::free();
++    }
++    uint64_t vramBytes() const { return (uint64_t)fVramBytes; }
++
++    using IOService::callPlatformFunction;
++    IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE {
++        if (!fn) return kIOReturnBadArgument;
++        if (fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return vramAlloc((NVRMVramRequest *)p1);
++        if (fn->isEqualTo(NVRM_VRAM_FN_FREE)) return vramFree((NVRMVramRequest *)p1);
++        if (fn->isEqualTo(NVRM_GPUVA_FN_HANDLES) || fn->isEqualTo(NVRM_GPUVA_FN_ALLOC) ||
++            fn->isEqualTo(NVRM_GPUVA_FN_MAP) || fn->isEqualTo(NVRM_GPUVA_FN_FREE))
++            return rmCall(fn, p1);
++        return kIOReturnUnsupported;   // display: no framebuffer in the headless configuration
++    }
++
++private:
++    IORangeAllocator *fVa = nullptr;
++    volatile SInt64 fVramBytes = 0;
++    volatile SInt32 fHandles = 0;
++    unsigned fLogged = 0;
++
++    IOReturn vramAlloc(NVRMVramRequest *r) {
++        if (!r || r->version != NVRM_VRAM_ABI_VERSION || !r->size) return kIOReturnBadArgument;
++        const uint64_t bytes = round_page_64(r->size);
++        if ((uint64_t)OSAddAtomic64((SInt64)bytes, &fVramBytes) + bytes > kVramCap) {
++            OSAddAtomic64(-(SInt64)bytes, &fVramBytes);
++            if (fLogged++ < 16) IOLog("NMXAccel: headless VRAM: %llu bytes refused (cap %llu)\n", bytes, kVramCap);
++            return kIOReturnNoMemory;
++        }
++        IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++            kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x0000FFFFFFFFF000ull);
++        if (b && b->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(b);
++        if (!b) {
++            OSAddAtomic64(-(SInt64)bytes, &fVramBytes);
++            if (fLogged++ < 16) IOLog("NMXAccel: headless VRAM: no contiguous %llu bytes\n", bytes);
++            return kIOReturnNoMemory;
++        }
++        bzero(b->getBytesNoCopy(), bytes);
++        r->handle = b; r->kva = b->getBytesNoCopy(); r->actualSize = bytes; r->allocationCookie = 0;
++        r->phys = b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
++        r->mappedTotal = (uint64_t)fVramBytes;
++        return kIOReturnSuccess;
++    }
++    IOReturn vramFree(NVRMVramRequest *r) {
++        if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
++        IOBufferMemoryDescriptor *b = OSDynamicCast(IOBufferMemoryDescriptor, (OSObject *)r->handle);
++        if (!b) return kIOReturnBadArgument;
++        OSAddAtomic64(-(SInt64)b->getLength(), &fVramBytes);
++        b->complete(); b->release();
++        return kIOReturnSuccess;
++    }
++    IOReturn rmCall(const OSSymbol *fn, void *p1) {
++        if (fn->isEqualTo(NVRM_GPUVA_FN_HANDLES)) {
++            NVRMRmHandles *h = (NVRMRmHandles *)p1;
++            if (!h || h->version != NVRM_GPUVA_ABI_VERSION) return kIOReturnBadArgument;
++            h->kapiDevice = this; h->hClient = 0x50480001; h->hDevice = 0x50480002; h->hSubDevice = 0x50480003;
++            return kIOReturnSuccess;
++        }
++        NVRMGpuVaRequest *g = (NVRMGpuVaRequest *)p1;
++        if (!g || g->version != NVRM_GPUVA_ABI_VERSION) return kIOReturnBadArgument;
++        if (fn->isEqualTo(NVRM_GPUVA_FN_ALLOC)) {
++            const uint64_t len = round_page_64(g->size);
++            uint64_t align = g->align > PAGE_SIZE ? g->align : PAGE_SIZE;
++            if (align & (align - 1)) align = PAGE_SIZE;
++            IORangeScalar off = 0;
++            if (!fVa || !len || !fVa->allocate(len, &off, align)) { g->status = 1; return kIOReturnNoSpace; }
++            g->gpuva = kVaBase + off; g->hVirt = (unsigned)OSIncrementAtomic(&fHandles) + 1; g->status = 0;
++            return kIOReturnSuccess;
++        }
++        if (fn->isEqualTo(NVRM_GPUVA_FN_MAP)) {   // nothing to map: no GPU work reaches these objects
++            g->hMemory = (unsigned)OSIncrementAtomic(&fHandles) + 1; g->status = 0;
++            return kIOReturnSuccess;
++        }
++        if (fn->isEqualTo(NVRM_GPUVA_FN_FREE)) {
++            if (!(g->flags & NVRM_GPUVA_FLAG_UNMAP_ONLY) && fVa && g->gpuva >= kVaBase && g->gpuva - kVaBase < kVaSize)
++                fVa->deallocate(g->gpuva - kVaBase, round_page_64(g->size));
++            g->status = 0;
++            return kIOReturnSuccess;
++        }
++        return kIOReturnUnsupported;
++    }
++};
++OSDefineMetaClassAndStructors(NMXHeadlessVram, IOService)
++
++#endif /* NMX_HEADLESS */
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index 6d1c00f..6bf76bb 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -57,6 +57,7 @@ OSDefineMetaClassAndStructors(PhxDisplay, IOService)
+ #endif
+ #include <sys/sysctl.h>
+ #include <libkern/OSAtomic.h>
++#include "nmx_headless.h"   // rdna3-macos: NMX_HEADLESS VRAM / GPU-VA provider (no framebuffer)
+ extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
+ struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
+ int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
+@@ -306,6 +307,8 @@ public:
+     IONotifier *fIntelNote = nullptr;
+     static NVAccel *gAccel;
+     IOService *fFB = nullptr;
++    IOService *fVramSvc = nullptr;   // NMX_HEADLESS: answers the VRAM / GPU-VA calls when no framebuffer exists
++    IOService *vramService() const { return fFB ? fFB : fVramSvc; }
+     IOService *volatile fFBs[kNvMaxFB] = {};
+     unsigned fFBRegistered = 0;
+     IOLock *fRegLock = nullptr;
+@@ -579,12 +582,13 @@ public:
+     }
+     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
+     IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
+-        if (!fFB) return kIOReturnNotAttached;
++        IOService *svc = vramService();
++        if (!svc) return kIOReturnNotAttached;
+         if (!fSymAlloc) fSymAlloc = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_ALLOC);
+         if (!fSymFree)  fSymFree  = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_FREE);
+         const OSSymbol *fn = alloc ? fSymAlloc : fSymFree;
+         if (!fn) return kIOReturnNoMemory;
+-        return fFB->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
++        return svc->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
+     }
+     IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
+         if (!fb) fb = fFB;
+@@ -806,6 +810,14 @@ public:
+         bool r = IOGraphicsAccelerator2::start(provider);
+         ALOG("IOGraphicsAccelerator2::start -> %d", r);
+         if (r) {
++#ifdef NMX_HEADLESS
++            if (NMXHeadlessVram *hv = OSTypeAlloc(NMXHeadlessVram)) {
++                if (hv->init()) { fVramSvc = hv; ALOG("NMX_HEADLESS: VRAM / GPU-VA bookkeeping from system memory (cap %llu MiB)",
++                                                     NMXHeadlessVram::kVramCap >> 20); }
++                else hv->release();
++            }
++            if (!fVramSvc) ALOG("NMX_HEADLESS: provider allocation FAILED -- VRAM objects will be refused");
++#endif
+             // Tells the Metal plugin that NVResource::pageoff waits for a surface WindowServer's GPU is still writing
+             // (nvSurfWaitReady). Only then does the plugin mark WindowServer's surfaces newest in VRAM at commit; with an
+             // accelerator that does not wait, that mark would let a CPU lock or a copied present read a surface before
+@@ -1937,7 +1949,7 @@ static bool nvAccelRmHandles(struct NVRMRmHandles *out)
+             ALOG("nvAccelRmHandles: no NVAccel instance yet -- too early"); }
+         return false;
+     }
+-    if (!a->fFB) {
++    if (!a->vramService()) {
+         if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
+             ALOG("nvAccelRmHandles: no framebuffer has published yet -- will retry"); }
+         return false;
+@@ -1951,7 +1963,7 @@ static bool nvAccelRmHandles(struct NVRMRmHandles *out)
+     struct NVRMRmHandles h;
+     nvAccelZero(&h, sizeof h);
+     h.version = NVRM_GPUVA_ABI_VERSION;
+-    IOReturn r = a->fFB->callPlatformFunction(sym, false, &h, nullptr, nullptr, nullptr);
++    IOReturn r = a->vramService()->callPlatformFunction(sym, false, &h, nullptr, nullptr, nullptr);
+     sym->release();
+     if (r != kIOReturnSuccess || !h.kapiDevice) {
+         if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
+@@ -1971,7 +1983,7 @@ static IOService *nvAccelNVRM()
+     NVAccel *a = NVAccel::gAccel;
+     if (!a) return nullptr;
+ #ifdef PHX_FB
+-    return a->fFB;   // no NVIDIA RM: PhxFB hands out the surfaces' GPU addresses (accel/phxfb.cpp)
++    return a->vramService();   // no NVIDIA RM: PhxFB (or, headless, NMXHeadlessVram) hands out the GPU addresses
+ #endif
+     if (!a->fNVRM) {
+         OSDictionary *m = IOService::serviceMatching("NVRM");

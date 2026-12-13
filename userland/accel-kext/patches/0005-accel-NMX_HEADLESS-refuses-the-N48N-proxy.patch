@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sun, 13 Dec 2026 17:45:17 +0900
+Subject: [PATCH 5/5] accel: NMX_HEADLESS refuses the 'N48N' proxy
+
+rdna3-macos task 021 (P4): the proxy waits up to 100 s for a PhxBringup service
+that does not exist on this system and remaps selectors for it. RADV opens the
+RDNA3Graphics 'N48N' client directly, so the accelerator answers
+kIOReturnUnsupported instead.
+---
+ accel/nvrm-accel.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index 756d813..ec9bdec 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -638,7 +638,12 @@ public:
+     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                            IOUserClient **handler) APPLE_KEXT_OVERRIDE {
+ #ifdef NMX_ACCEL
++#ifdef NMX_HEADLESS
++        // rdna3-macos: RADV opens the GPU driver's own 'N48N' client (RDNA3Graphics); no PhxBringup to proxy to
++        if (type == 0x4E34384Eu) return kIOReturnUnsupported;
++#else
+         if (type == 0x4E34384Eu) return newNativeProxy(owningTask, securityID, type, handler);   // 'N48N'
++#endif
+ #endif
+         if ((type & 0xFFFF0000u) != 0x4E560000u) {
+             IOReturn fr = IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, handler);

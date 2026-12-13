@@ -10,6 +10,9 @@
 //           and the universal queue (KGQ0), output in GTT and in host-visible VRAM: 4 x 1024/1024 exact
 //   Test 3  3D: VS + FS, render pass clear + vkCmdDraw(3) into a 256x256 RGBA8 image on the universal queue (KGQ0),
 //           copy to a host buffer, exact pixel checks, analytic area window, optional PPM
+//   Test 4  VK_EXT_external_memory_host (task 021, kext selector 21 BO_IMPORT_HOST): two posix_memalign buffers
+//           imported as VkDeviceMemory, the Test 2 shader reads one and writes the other on both queues, checked in
+//           the malloc'd memory itself (4 x 1024/1024 exact); an unaligned pointer is refused
 //
 // The whole sequence runs twice per process (a fresh VkInstance each time); prints PASS/FAIL lines and exits 0 only
 // when every check passed.
@@ -83,6 +86,7 @@ FN(vkFreeMemory);
 FN(vkMapMemory);
 FN(vkUnmapMemory);
 FN(vkCreateBuffer);
+FN(vkGetMemoryHostPointerPropertiesEXT);
 FN(vkDestroyBuffer);
 FN(vkGetBufferMemoryRequirements);
 FN(vkBindBufferMemory);
@@ -216,6 +220,8 @@ static bool load_device(VkDevice d, bool calibrated)
 	LD(d, vkDeviceWaitIdle);
 	if (calibrated)
 		LD(d, vkGetCalibratedTimestampsKHR);
+	vkGetMemoryHostPointerPropertiesEXT =
+	    (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(d, "vkGetMemoryHostPointerPropertiesEXT");
 	return ok;
 }
 
@@ -229,6 +235,8 @@ struct ctx {
 	uint32_t qf_univ, qf_comp;   // universal (GRAPHICS|COMPUTE) and compute-only families
 	VkQueue q_univ, q_comp;
 	bool calibrated;
+	bool host_import;            // VK_EXT_external_memory_host enabled
+	VkDeviceSize host_align;     // minImportedHostPointerAlignment
 };
 
 struct buf {
@@ -419,12 +427,26 @@ static bool test1(struct ctx *c)
 	vkEnumerateDeviceExtensionProperties(c->pd, NULL, &ne, NULL);
 	VkExtensionProperties *ext = calloc(ne ? ne : 1, sizeof(*ext));
 	if (ext && !vkEnumerateDeviceExtensionProperties(c->pd, NULL, &ne, ext))
-		for (uint32_t i = 0; i < ne; i++)
+		for (uint32_t i = 0; i < ne; i++) {
 			c->calibrated |= !strcmp(ext[i].extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+			c->host_import |= !strcmp(ext[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+		}
 	free(ext);
 	printf("  %u device extensions, %s %s\n", ne, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
 	       c->calibrated ? "present" : "absent");
 	EXPECT(c->calibrated, "VK_KHR_calibrated_timestamps not exposed");
+	printf("  %s %s\n", VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, c->host_import ? "present" : "absent");
+	EXPECT(c->host_import, "VK_EXT_external_memory_host not exposed (kext ABI minor < 9?)");
+	if (c->host_import) {
+		VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {
+			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+		VkPhysicalDeviceProperties2 pp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
+		vkGetPhysicalDeviceProperties2(c->pd, &pp);
+		c->host_align = hp.minImportedHostPointerAlignment;
+		printf("  minImportedHostPointerAlignment %llu\n", (unsigned long long)c->host_align);
+		EXPECT(c->host_align >= 4096 && !(c->host_align & (c->host_align - 1)), "host alignment %llu",
+		       (unsigned long long)c->host_align);
+	}
 
 	const float prio = 1.0f;
 	VkDeviceQueueCreateInfo qci[2] = {
@@ -433,9 +455,14 @@ static bool test1(struct ctx *c)
 		{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = c->qf_comp, .queueCount = 1,
 		 .pQueuePriorities = &prio},
 	};
-	const char *exts[] = {VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME};
+	const char *exts[2];
+	uint32_t nexts = 0;
+	if (c->calibrated)
+		exts[nexts++] = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+	if (c->host_import)
+		exts[nexts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
 	VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 2,
-	                          .pQueueCreateInfos = qci, .enabledExtensionCount = c->calibrated ? 1u : 0u,
+	                          .pQueueCreateInfos = qci, .enabledExtensionCount = nexts,
 	                          .ppEnabledExtensionNames = exts};
 	const double t0 = now_ms();
 	VKCHECK(vkCreateDevice(c->pd, &dci, NULL, &c->dev));
@@ -845,6 +872,181 @@ out:
 	return g_fail == f0;
 }
 
+// ---- Test 4: VK_EXT_external_memory_host (kext selector 21) ------------------------------------------------------
+
+#define HOST_BYTES (64u << 10)   // 16 pages each: the import pins and maps them page by page (SYSTEM | SNOOPED)
+
+static VkResult import_host(const struct ctx *c, void *ptr, VkDeviceSize size, struct buf *o)
+{
+	memset(o, 0, sizeof(*o));
+	o->size = size;
+	o->p = ptr;
+	VkMemoryHostPointerPropertiesEXT hpp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+	VkResult r = vkGetMemoryHostPointerPropertiesEXT(
+	    c->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &hpp);
+	if (r)
+		return r;
+	VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+	                                       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+	VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
+	                         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+	if ((r = vkCreateBuffer(c->dev, &bi, NULL, &o->b)))
+		return r;
+	VkMemoryRequirements mr;
+	vkGetBufferMemoryRequirements(c->dev, o->b, &mr);
+	const int mt = find_mem(c, mr.memoryTypeBits & hpp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+	if (mt < 0)
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+	                                        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+	                                        .pHostPointer = ptr};
+	VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp,
+	                           .allocationSize = size, .memoryTypeIndex = (uint32_t)mt};
+	if ((r = vkAllocateMemory(c->dev, &ai, NULL, &o->m)))
+		return r;
+	return vkBindBufferMemory(c->dev, o->b, o->m, 0);
+}
+
+static void import_free(const struct ctx *c, struct buf *b)
+{
+	if (b->b)
+		vkDestroyBuffer(c->dev, b->b, NULL);
+	if (b->m)
+		vkFreeMemory(c->dev, b->m, NULL);   // the caller's pages stay the caller's: nothing is unmapped from it
+	b->b = VK_NULL_HANDLE;
+	b->m = VK_NULL_HANDLE;
+}
+
+static bool test4(struct ctx *c)
+{
+	printf("Test 4: VK_EXT_external_memory_host (selector 21 BO_IMPORT_HOST)\n");
+	const int f0 = g_fail;
+	VkShaderModule sm = VK_NULL_HANDLE;
+	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+	VkPipelineLayout pl = VK_NULL_HANDLE;
+	VkPipeline pipe = VK_NULL_HANDLE;
+	VkDescriptorPool dp = VK_NULL_HANDLE;
+	struct buf in = {0}, out = {0};
+	uint32_t *hin = NULL, *hout = NULL;
+	if (!c->host_import || !vkGetMemoryHostPointerPropertiesEXT) {
+		EXPECT(0, "extension not enabled");
+		goto out;
+	}
+	const size_t al = c->host_align > 4096 ? (size_t)c->host_align : 4096;
+	EXPECT(!posix_memalign((void **)&hin, al, HOST_BYTES) && !posix_memalign((void **)&hout, al, HOST_BYTES),
+	       "posix_memalign");
+	if (!hin || !hout)
+		goto out;
+	memset(hin, 0, HOST_BYTES);
+	memset(hout, 0, HOST_BYTES);
+
+	// an unaligned pointer is refused by RADV before it reaches the kext
+	{
+		VkMemoryHostPointerPropertiesEXT hpp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+		VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+		                                        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+		                                        .pHostPointer = (uint8_t *)hin + 64};
+		vkGetMemoryHostPointerPropertiesEXT(c->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, hin, &hpp);
+		const int mt = find_mem(c, hpp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+		VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp,
+		                           .allocationSize = 4096, .memoryTypeIndex = mt < 0 ? 0u : (uint32_t)mt};
+		VkDeviceMemory m = VK_NULL_HANDLE;
+		const VkResult r = vkAllocateMemory(c->dev, &ai, NULL, &m);
+		printf("  unaligned import (ptr + 64): VkResult %d (refused)\n", (int)r);
+		EXPECT(r != VK_SUCCESS, "an unaligned host pointer was imported");
+		if (m)
+			vkFreeMemory(c->dev, m, NULL);
+	}
+
+	VKCHECK(import_host(c, hin, HOST_BYTES, &in));
+	VKCHECK(import_host(c, hout, HOST_BYTES, &out));
+	VKCHECK(shader(c, scale_comp, sizeof(scale_comp), &sm));
+	VkDescriptorSetLayoutBinding b[2] = {
+		{.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+		 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+		{.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+		 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+	};
+	VkDescriptorSetLayoutCreateInfo dli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+	                                       .bindingCount = 2, .pBindings = b};
+	VKCHECK(vkCreateDescriptorSetLayout(c->dev, &dli, NULL, &dsl));
+	VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = 4};
+	VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+	                                  .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+	VKCHECK(vkCreatePipelineLayout(c->dev, &pli, NULL, &pl));
+	VkComputePipelineCreateInfo cpi = {
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+		          .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main"},
+		.layout = pl};
+	VKCHECK(vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe));
+	VkDescriptorPoolSize ps = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2};
+	VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
+	                                  .poolSizeCount = 1, .pPoolSizes = &ps};
+	VKCHECK(vkCreateDescriptorPool(c->dev, &dpi, NULL, &dp));
+	VkDescriptorSet set;
+	VkDescriptorSetAllocateInfo dai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+	                                   .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl};
+	VKCHECK(vkAllocateDescriptorSets(c->dev, &dai, &set));
+	VkDescriptorBufferInfo bi[2] = {{in.b, 0, N_ELEMS * 4}, {out.b, 0, N_ELEMS * 4}};
+	VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
+	                          .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	                          .pBufferInfo = bi};
+	vkUpdateDescriptorSets(c->dev, 1, &w, 0, NULL);
+
+	static const char *qn[2] = {"compute queue (KCQ0)", "universal queue (KGQ0)"};
+	for (int rep = 0; rep < 2; rep++)
+		for (int q = 0; q < 2; q++) {
+			const uint32_t salt = 0x85EBCA6Bu * (uint32_t)(rep * 2 + q + 1);
+			for (uint32_t i = 0; i < N_ELEMS; i++) {
+				hin[i] = i * 2246822519u ^ salt;   // written through the plain malloc pointer
+				hout[i] = 0xDEADBEEFu;
+			}
+			for (uint32_t i = N_ELEMS; i < HOST_BYTES / 4; i++)
+				hout[i] = 0xA5A5A5A5u;            // beyond the bound range: must stay untouched
+			struct comp_rec r = {pipe, pl, set, out.b};
+			double ms = 0;
+			VkResult vr = submit_once(c, q ? c->qf_univ : c->qf_comp, q ? c->q_univ : c->q_comp, rec_compute,
+			                          &r, &ms);
+			uint32_t ok = 0, first_bad = UINT32_MAX, tail_bad = 0;
+			for (uint32_t i = 0; i < N_ELEMS; i++) {
+				if (hout[i] == hin[i] * 3u + 7u)
+					ok++;
+				else if (first_bad == UINT32_MAX)
+					first_bad = i;
+			}
+			for (uint32_t i = N_ELEMS; i < HOST_BYTES / 4; i++)
+				tail_bad += hout[i] != 0xA5A5A5A5u;
+			printf("  run %d, %s, host in -> host out: VkResult %d, %u/%u exact, tail %u changed, %.3f ms\n", rep,
+			       qn[q], (int)vr, ok, N_ELEMS, tail_bad, ms);
+			EXPECT(vr == VK_SUCCESS, "submit %d", (int)vr);
+			EXPECT(ok == N_ELEMS, "%u/%u, first bad [%u] = 0x%08x", ok, N_ELEMS, first_bad,
+			       first_bad < N_ELEMS ? hout[first_bad] : 0);
+			EXPECT(tail_bad == 0, "%u words beyond the bound range changed", tail_bad);
+		}
+out:
+	if (dp)
+		vkDestroyDescriptorPool(c->dev, dp, NULL);
+	if (pipe)
+		vkDestroyPipeline(c->dev, pipe, NULL);
+	if (pl)
+		vkDestroyPipelineLayout(c->dev, pl, NULL);
+	if (dsl)
+		vkDestroyDescriptorSetLayout(c->dev, dsl, NULL);
+	if (sm)
+		vkDestroyShaderModule(c->dev, sm, NULL);
+	import_free(c, &in);
+	import_free(c, &out);
+	if (hin) {   // still ours after the import is gone: write and read it back
+		hin[0] = 0x12345678u;
+		EXPECT(hin[0] == 0x12345678u, "host page unusable after free");
+	}
+	free(hin);
+	free(hout);
+	printf("Test 4: %s\n", g_fail == f0 ? "PASS" : "FAIL");
+	return g_fail == f0;
+}
+
 // ---- main -----------------------------------------------------------------------------------------------------------
 
 static bool run_once(int loop, const char *ppm)
@@ -866,6 +1068,7 @@ static bool run_once(int loop, const char *ppm)
 	if (test1(&c)) {
 		test2(&c);
 		test3(&c, ppm);
+		test4(&c);
 	}
 	if (c.dev) {
 		EXPECT(vkDeviceWaitIdle(c.dev) == VK_SUCCESS, "vkDeviceWaitIdle");

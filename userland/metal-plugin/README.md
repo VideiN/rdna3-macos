@@ -45,4 +45,5 @@ cp libvulkan_radeon.dylib libnvmtl_translate.dylib out/NVMTLDriver.bundle/Conten
 `build.sh` verifies the source, copies it to `out/metal-plugin-src`, applies `patches/*.patch`, compiles the single
 translation unit `NVMTLDevice.m` like Vermilion's `scripts/build/plugin.sh` (x86_64, macOS 26.0,
 `-Werror=unguarded-availability-new`, `PLUGIN_DEFS` passed through) and writes an ad-hoc signed `NVMTLDriver.bundle`.
-Nothing is installed: Phase 4 decides where the bundle goes.
+Task 021 installs it in `/Library/GPUBundles` with `NMXAccel` from [`../accel-kext`](../accel-kext); see that README for the layout
+(including Apple's `air-opt`, which the plugin needs to read the AIR in `newLibraryWithSource:` libraries).

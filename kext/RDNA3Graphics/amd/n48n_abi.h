@@ -55,6 +55,8 @@ enum {
     PHXN_SEL_CTX       = 6,   /* struct in / out: phxn_ctx */
     PHXN_SEL_SUBMIT    = 7,   /* struct in: phxn_cs_in + n x phxn_cs_ib   out [0] seqno */
     PHXN_SEL_WAITSEQ   = 8,   /* in [0] seqno (or SEQ_LAST) [1] timeout ns [2] 0   out [0] pending [1] retired [2] emitted */
+    PHXN_SEL_BOIMPORTHOST = 21, /* in [0] host VA [1] size [2] flags 0 [3] GPU VA 0   out [0] handle [1] size [2] GPU VA 0
+                                   [3] placement bits (HOST_IMPORT). Pins the caller's pages (task 021) */
 };
 
 /* n48n_info.flags */
@@ -66,6 +68,7 @@ enum {
 #define PHXN_PLACED_CPU_MAPPABLE (1u << 0)
 #define PHXN_PLACED_ZEROED       (1u << 1)
 #define PHXN_PLACED_HI_POOL      (1u << 2)
+#define PHXN_PLACED_HOST_IMPORT  (1u << 3)
 
 #define PHXN_CS_HAS_FENCE (1u << 0)
 

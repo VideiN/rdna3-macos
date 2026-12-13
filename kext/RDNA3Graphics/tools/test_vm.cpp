@@ -3,7 +3,8 @@
 // cancel / reset) against a simulated VRAM page-table pool and a simulated GPU walker; amd/gpuvm.hpp (PTE / PDE
 // encodings, VRAM vs scatter-gather GTT PTEs, canonical VA, pool / TMR / arena refusal, VMID LRU, PM4 submission
 // stream, queue retirement + ring wrap through the 017 gfx11cp::commit, visible-VRAM granule allocator, register
-// locals vs gc_11_0_0_offset.h); amd/cp_layout.hpp pool windows; amd/n48n_abi.h layouts.
+// locals vs gc_11_0_0_offset.h); amd/cp_layout.hpp pool windows; amd/n48n_abi.h layouts; task 021 selector 21
+// host-import checks / pin accounting / deferred release order and the NMXAccel claim gate.
 // usage: test_vm [path to gc_11_0_0_offset.h]   (register cross-check skipped with a note if the header is absent)
 #include <cstddef>
 #include <cstdio>
@@ -760,6 +761,91 @@ static void testTsc(const char *hdr)
 	}
 }
 
+// ---- task 021: selector 21 BO_IMPORT_HOST checks, pin accounting, deferred release order, NMXAccel claim gate ----
+static void testHostImport()
+{
+	using namespace gpuvm;
+	const uint64_t va = 0x7f0000000000ull;
+	CHECK_EQ(PHXN_SEL_BOIMPORTHOST, 21u);
+	CHECK_EQ(PHXN_PLACED_HOST_IMPORT, 8u);
+	CHECK_EQ(PHXN_PLACED_HOST_IMPORT & (PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED | PHXN_PLACED_HI_POOL), 0u);
+	CHECK_EQ(hostImportCheck(va, 4096, 0, 0, 0, 0), kHostOk);
+	// zero / map-at-import refused
+	CHECK_EQ(hostImportCheck(0, 4096, 0, 0, 0, 0), kHostBadArgument);
+	CHECK_EQ(hostImportCheck(va, 0, 0, 0, 0, 0), kHostBadArgument);
+	CHECK_EQ(hostImportCheck(va, 4096, 1, 0, 0, 0), kHostBadArgument);
+	CHECK_EQ(hostImportCheck(va, 4096, 0, 0x100000, 0, 0), kHostBadArgument);
+	// alignment
+	CHECK_EQ(hostImportCheck(va + 8, 4096, 0, 0, 0, 0), kHostBadArgument);
+	CHECK_EQ(hostImportCheck(va, 4095, 0, 0, 0, 0), kHostBadArgument);
+	CHECK_EQ(hostImportCheck(va, 4096 + 64, 0, 0, 0, 0), kHostBadArgument);
+	// wrap and the user-VA top
+	CHECK_EQ(hostImportCheck(0xFFFFFFFFFFFFF000ull, 0x2000, 0, 0, 0, 0), kHostBadArgument);
+	CHECK_EQ(hostImportCheck(kUserVaTop - 0x1000, 0x1000, 0, 0, 0, 0), kHostOk);
+	CHECK_EQ(hostImportCheck(kUserVaTop - 0x1000, 0x2000, 0, 0, 0, 0), kHostBadArgument);
+	CHECK_EQ(hostImportCheck(0x0000800000000000ull, 0x1000, 0, 0, 0, 0), kHostBadArgument);   // kernel half
+	// per-BO size: kGttMaxBo exactly is fine, one page more is refused (NoResources -> -ENOMEM)
+	CHECK_EQ(hostImportCheck(0x100000000ull, kGttMaxBo, 0, 0, 0, 0), kHostOk);
+	CHECK_EQ(hostImportCheck(0x100000000ull, kGttMaxBo + 4096, 0, 0, 0, 0), kHostNoResources);
+	// per-client and global caps, exact fit
+	CHECK_EQ(hostImportCheck(va, 4096, 0, 0, kHostPinCap - 4096, 0), kHostOk);
+	CHECK_EQ(hostImportCheck(va, 8192, 0, 0, kHostPinCap - 4096, 0), kHostNoResources);
+	CHECK_EQ(hostImportCheck(va, 4096, 0, 0, 0, kHostPinCap - 4096), kHostOk);
+	CHECK_EQ(hostImportCheck(va, 8192, 0, 0, 0, kHostPinCap - 4096), kHostNoResources);
+	CHECK_EQ(hostImportCheck(va, 4096, 0, 0, ~0ull - 100, 0), kHostNoResources);   // counter overflow
+	static_assert(kHostPinCap == 1024ull << 20 && kGttMaxBo == 256ull << 20, "answer 021 D2 caps");
+
+	// accounting model of the user client: host pins never touch the GTT counters
+	const uint64_t gtt = 3 * 4096;
+	uint64_t host = 0, global = 0;
+	for (int i = 0; i < 4; i++) {
+		CHECK_EQ(hostImportCheck(0x100000000ull, kGttMaxBo, 0, 0, host, global), kHostOk);
+		host += kGttMaxBo;
+		global += kGttMaxBo;
+	}
+	CHECK_EQ(host, kHostPinCap);
+	CHECK_EQ(hostImportCheck(0x100000000ull, 4096, 0, 0, host, global), kHostNoResources);   // full
+	CHECK_EQ(hostImportCheck(0x100000000ull, 4096, 0, 0, 0, global), kHostNoResources);      // other client, global full
+	CHECK_EQ(gtt, 3u * 4096);
+	for (int i = 0; i < 4; i++) { host -= kGttMaxBo; global -= kGttMaxBo; }
+	CHECK_EQ(host, 0u);
+	CHECK_EQ(global, 0u);
+
+	// deferred release: BOFREE while the last submission is in flight keeps the BO (and its pins) until it retired
+	CHECK(freeMustDefer(true, 9, 10));
+	CHECK(!freeMustDefer(true, 10, 10));
+	CHECK(!freeMustDefer(false, 0, 10));   // no VM context: nothing could have run
+	CHECK(!deferredReady(10, 9));
+	CHECK(deferredReady(10, 10));
+	CHECK(deferredReady(10, 11));
+	CHECK(!deferredReady(0, 99));          // not a deferred BO
+
+	// release order on the simulated walker: host pages mapped SYSTEM|SNOOPED, unmap leaves no PTE before unpinning
+	Sim s;
+	vmt::Ctx c = newCtx(s);
+	Env e = env(s);
+	const uint64_t sg[4] = {0x5551000ull, 0x1230000ull, 0x77777000ull, 0x2000ull};
+	bool noPage = false;
+	const uint64_t gva = 0x800000ull;
+	CHECK_EQ(vmt::map(e, c, gva, 0x4000, [&](uint64_t p) { return pteGtt(sg[p / 4096], 0xe); }, &noPage), 0x4000ull);
+	for (int i = 0; i < 4; i++) {
+		const uint64_t pte = gpuWalk(s, c.phys, gva + (uint64_t)i * 4096);
+		CHECK_EQ(pte & kPteAddrMask, sg[i]);
+		CHECK_EQ(pte & 0xFFF, 0x77u);
+	}
+	vmt::unmap(e, c, gva, 0x4000);
+	for (int i = 0; i < 4; i++) CHECK_EQ(gpuWalk(s, c.phys, gva + (uint64_t)i * 4096), 0u);
+
+	// NMXAccel hand-off gate (-rdna3-noaccel, implied by -rdna3-novm / -rdna3-nouc; -rdna3-nocp -> uvmOk false)
+	CHECK(accelClaimAllowed(true, false, false, false));
+	CHECK(!accelClaimAllowed(false, false, false, false));
+	CHECK(!accelClaimAllowed(true, true, false, false));
+	CHECK(!accelClaimAllowed(true, false, true, false));
+	CHECK(!accelClaimAllowed(true, false, false, true));
+	for (int m = 0; m < 16; m++)
+		CHECK_EQ(accelClaimAllowed(m & 1, m & 2, m & 4, m & 8), m == 1);
+}
+
 int main(int argc, char **argv)
 {
 	const char *hdr = argc > 1 ? argv[1] : nullptr;
@@ -775,6 +861,7 @@ int main(int argc, char **argv)
 	testGranules();
 	testHubEnable();
 	testAbi();
+	testHostImport();
 	testRegs(hdr);
 	testTsc(argc > 2 ? argv[2] : nullptr);
 	std::printf("test_vm: %d passed, %d failed\n", g_pass, g_fail);
