@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # macOS Tahoe dev VM with RX 7900 XTX VFIO passthrough (Linux KVM).
-# Usage: run-tahoe-vfio.sh [--dry-run] [--std-vga] [--cpu-haswell] [--headless] [--smp-legacy] [--rombar]
+# Usage: run-tahoe-vfio.sh [--dry-run] [--std-vga] [--cpu-haswell] [--headless] [--smp-legacy] [--rombar] [--wifi] [--input]
 #   --dry-run      run pre-flight checks and print the final QEMU command line only
 #   --std-vga      debug mode: boot with -vga std and WITHOUT VFIO devices
 #   --cpu-haswell  use Haswell-noTSX CPU model instead of Skylake-Client-noTSX-IBRS
@@ -8,14 +8,17 @@
 #   --smp-legacy   -smp 16,sockets=1,cores=16,threads=1 (12/10 topology) instead of cores=8,threads=2
 #   --rombar       expose the GPU option ROM to OVMF (rombar=1). Default rombar=0: the VBIOS ROM is not run in
 #                  the guest, so a PSP left running by a previous boot cannot hang OVMF (task 011, C2PMSG_33 poll)
+#   --wifi         pass through Intel AX210 Wi-Fi (8086:2725) via VFIO on pcie.2 (must be bound to vfio-pci)
+#   --input        attach host keyboard + mouse via QEMU input-linux evdev (Left Ctrl + Right Ctrl toggles focus)
 set -euo pipefail
 
 VM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 QEMU="${QEMU:-qemu-system-x86_64}"
 GPU_ID="1002:744c"
 AUD_ID="1002:ab30"
+WIFI_ID="8086:2725"
 
-DRY_RUN=0; STD_VGA=0; CPU_HASWELL=0; HEADLESS=0; SMP_LEGACY=0; ROMBAR=0
+DRY_RUN=0; STD_VGA=0; CPU_HASWELL=0; HEADLESS=0; SMP_LEGACY=0; ROMBAR=0; WIFI_PT=0; INPUT_EVDEV=0
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY_RUN=1 ;;
@@ -24,7 +27,9 @@ for a in "$@"; do
     --headless) HEADLESS=1 ;;
     --smp-legacy) SMP_LEGACY=1 ;;
     --rombar) ROMBAR=1 ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    --wifi) WIFI_PT=1 ;;
+    --input) INPUT_EVDEV=1 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
@@ -57,7 +62,7 @@ check_vfio_dev() {  # $1=label $2=bdf
 }
 
 echo "== pre-flight checks =="
-GPU_BDF=""; AUD_BDF=""
+GPU_BDF=""; AUD_BDF=""; WIFI_BDF=""
 if [[ $STD_VGA -eq 0 ]]; then
   if GPU_BDF="$(find_bdf "$GPU_ID")"; then
     check_vfio_dev GPU "$GPU_BDF"
@@ -68,6 +73,9 @@ if [[ $STD_VGA -eq 0 ]]; then
     else bad "GPU BAR0 size=${BAR0_MIB} MiB (>= 4 GiB: macOS cannot map it) -> run: sudo $VM_DIR/resize-bar0.sh 10"; fi
   else bad "GPU $GPU_ID not found"; fi
   if AUD_BDF="$(find_bdf "$AUD_ID")"; then check_vfio_dev AUDIO "$AUD_BDF"; else warn "audio $AUD_ID not found; GPU only"; AUD_BDF=""; fi
+  if [[ $WIFI_PT -eq 1 ]]; then
+    if WIFI_BDF="$(find_bdf "$WIFI_ID")"; then check_vfio_dev WIFI "$WIFI_BDF"; else bad "Wi-Fi $WIFI_ID not found"; fi
+  fi
   [[ -c /dev/vfio/vfio ]] && ok "/dev/vfio/vfio present" || bad "/dev/vfio/vfio missing"
 else
   warn "--std-vga: VFIO devices excluded, using -vga std"
@@ -120,6 +128,22 @@ ARGS=(
   -device usb-tablet,id=tablet,bus=xhci.0
 )
 
+if [[ $INPUT_EVDEV -eq 1 ]]; then
+  ARGS+=( -device usb-mouse,id=mouse_rel,bus=xhci.0 )
+  _ev_idx=0
+  for _ev in /dev/input/by-id/*-event-kbd; do
+    [[ -r "$_ev" ]] || continue
+    _ev_idx=$((_ev_idx + 1))
+    ARGS+=( -object "input-linux,id=kbd${_ev_idx},evdev=${_ev},grab_all=on,repeat=on" )
+  done
+  _ev_idx=0
+  for _ev in /dev/input/by-id/*-event-mouse; do
+    [[ -r "$_ev" ]] || continue
+    _ev_idx=$((_ev_idx + 1))
+    ARGS+=( -object "input-linux,id=mouse${_ev_idx},evdev=${_ev}" )
+  done
+fi
+
 if [[ $STD_VGA -eq 1 ]]; then
   ARGS+=( -vga std )
 else
@@ -128,6 +152,12 @@ else
     -device "vfio-pci,host=$GPU_BDF,bus=pcie.1,addr=0x0,multifunction=on,rombar=$ROMBAR"
   )
   [[ -n "$AUD_BDF" ]] && ARGS+=( -device "vfio-pci,host=$AUD_BDF,bus=pcie.1,addr=0x0.1" )
+  if [[ -n "$WIFI_BDF" ]]; then
+    ARGS+=(
+      -device pcie-root-port,id=pcie.2,bus=pcie.0,addr=0x6,slot=2,chassis=2
+      -device "vfio-pci,host=$WIFI_BDF,bus=pcie.2,addr=0x0"
+    )
+  fi
   ARGS+=( -vga none -display none )
 fi
 
