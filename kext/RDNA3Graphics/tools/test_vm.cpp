@@ -18,6 +18,7 @@
 #include "amd/cp_layout.hpp"
 #include "amd/gfx11_cp.hpp"
 #include "amd/gpuvm.hpp"
+#include "amd/rdna3_surfmark_abi.h"
 #include "amd/n48n_abi.h"
 #include "amd/navi31_regs.hpp"
 #include "amd/vm_tables.hpp"
@@ -1115,6 +1116,35 @@ static void testPlaceBo()
 	CHECK_EQ(used, kGttCap);
 }
 
+// Task 038: selector 30's plane check and the accelerator escape layout (version 2: 8 x u32, u64 size, 40 B)
+static void testSurfMark()
+{
+	CHECK_EQ(RDNA3_SEL_SURFGPUMARK, (unsigned)PHXN_SEL_SURFGPUMARK);
+	CHECK(rdna3_surfmark_plane_ok(0x80000000ull));
+	CHECK(rdna3_surfmark_plane_ok(0x80000001ull));
+	const uint64_t bad[] = {0, 1, 2, 0x80000002ull, 0x80000003ull, 0x40000000ull, 0xC0000000ull, 0xC0000001ull,
+	                        0x80000000ull | 0xFull, 0x100000000ull | 0x80000000ull, 0x8000000080000000ull, ~0ull, 0x7FFFFFFFull};
+	for (uint64_t p : bad)
+		CHECK(!rdna3_surfmark_plane_ok(p));
+	uint32_t accepted = 0;
+	for (uint64_t p = 0; p < 0x100000000ull; p += 0x10001ull)
+		accepted += rdna3_surfmark_plane_ok(p) ? 1 : 0;
+	CHECK_EQ(accepted, 0u);   // the stride never lands on the two accepted planes
+	CHECK_EQ(sizeof(rdna3_surfmark_esc), (size_t)40);
+	CHECK_EQ(offsetof(rdna3_surfmark_esc, version), (size_t)0);
+	CHECK_EQ(offsetof(rdna3_surfmark_esc, surface_id), (size_t)4);
+	CHECK_EQ(offsetof(rdna3_surfmark_esc, plane), (size_t)8);
+	CHECK_EQ(offsetof(rdna3_surfmark_esc, h_client), (size_t)12);
+	CHECK_EQ(offsetof(rdna3_surfmark_esc, h_src_client), (size_t)16);
+	CHECK_EQ(offsetof(rdna3_surfmark_esc, h_src_memory), (size_t)20);
+	CHECK_EQ(offsetof(rdna3_surfmark_esc, status), (size_t)24);
+	CHECK_EQ(offsetof(rdna3_surfmark_esc, pad), (size_t)28);
+	CHECK_EQ(offsetof(rdna3_surfmark_esc, size), (size_t)32);
+	CHECK_EQ(RDNA3_SURFMARK_VERSION, 2u);
+	CHECK_EQ(RDNA3_SURFMARK_CMD, 0xE3u);
+	CHECK_EQ(RDNA3_SURFMARK_OFF, 0x80000002u);
+}
+
 int main(int argc, char **argv)
 {
 	const char *hdr = argc > 1 ? argv[1] : nullptr;
@@ -1133,6 +1163,7 @@ int main(int argc, char **argv)
 	testGranules();
 	testHubEnable();
 	testAbi();
+	testSurfMark();
 	testHostImport();
 	testFbSlice();
 	testRegs(hdr);

@@ -31,7 +31,11 @@ brought up the GPU and its DCN scanout, and `NMXAccel` / `PhxAMDFB` (VermilionAc
     crash: a pid change, or a gap of up to 15 s with no WindowServer, with no new `.ips` (at most two per boot). The
     window grows to fit it, and the respawned WindowServer must then keep its pid for 5 s with `debug.nvaccel_iop_ok`
     advancing after the handoff. A pid change with a new `.ips`, or no respawn within 15 s, still fails.
-11. Logs `SUCCESS` and stays asleep, so that launchd's shutdown TERM sets SHOWFULLNAME back to true for the next boot's
+11. Task 038, frame pacing: after a successful verify it sets `debug.nvaccel_iop_vsync=1` (a copied frame completes on
+    the next VBL tick instead of at once: no more two presents in one refresh followed by a skipped one), only once
+    `debug.phxfb_vbl_locked` reads 1 (head 0's VBL on OTG0, accel patch 0014; waits up to 10 s). Already 1, no such
+    sysctl, VBL not locked, `RDNA3BOOT_VSYNC=0` or the boot-arg `-rdna3-novsync`: left alone and logged. Never a failure.
+12. Logs `SUCCESS` and stays asleep, so that launchd's shutdown TERM sets SHOWFULLNAME back to true for the next boot's
     first (non-Metal) WindowServer.
 
 On any failure after the pending marker it does not reboot and does not restart WindowServer again. It leaves the

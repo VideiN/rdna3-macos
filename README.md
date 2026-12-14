@@ -9,13 +9,13 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 - **Guest OS**: macOS Tahoe `26.7.3` (Darwin `25.6.0`, Build `25G342`, `x86_64`), OpenCore KVM/VFIO passthrough (`BAR0 = 1 GiB`)
 - **Host OS**: Ubuntu `26.04.1 LTS` (Linux `7.0.0-48-generic`, KVM/QEMU + `vfio-pci`)
 
-## Current Status (`RDNA3Graphics 0.15.2`, build 1502)
+## Current Status (`RDNA3Graphics 0.15.3`, build 1503)
 
 - **Kernel driver (`kext/RDNA3Graphics/`, 100% MIT / BSD-3-Clause)**:
   - PCI BAR0/2/5 bring-up, IP Discovery (`61/61` instances verified against Linux golden dump), RSMU/SMN access
   - PSP 13.0.0 (`sOS`, KM ring, TOC, SMC FW, TMR, non-PSP IP FW autoload), SMU 13.0.0 (`78.131.0`), IH 6.0 MSI
   - SDMA 6.0 (SDMA0 copy/trap + SDMA1 empty-ring idle), RS64 CP + Doorbells + MES 11.0 + KCQ0/KGQ0
-  - 4-level GFXHUB GPUVM (96 VM contexts over hardware `VMID 1..7` with LRU steals; visible-VRAM BOs spill to a 2 GiB GTT budget when the 832 MiB pool is full) + `N48N` `IOUserClient` (selectors `0..8, 21, 99, 100`, root-only telemetry selector `97`)
+  - 4-level GFXHUB GPUVM (96 VM contexts over hardware `VMID 1..7` with LRU steals; visible-VRAM BOs spill to a 2 GiB GTT budget when the 832 MiB pool is full) + `N48N` `IOUserClient` (selectors `0..8, 21, 30, 99, 100`, root-only telemetry selector `97`; selector `30` forwards WindowServer's GPU completion marks to `NMXAccel`, so its swap copy waits for the frame it shows)
   - `gfx_v11_0` GFX clock gating + SMU UCLK/FCLK pin + Linux DCHUBBUB watermarks (`~68 W` pinned default) and opt-in `b15` low-power idle (`-rdna3-lowpower`: `DET0=9` + `DAL TABLE_WATERMARKS` + DRAM stutter + UCLK/FCLK unpin + `SetFclkSwitchAllow(1)` + 200 ms kernel underflow watchdog → **`18.2 W` @ 1080p60**, **`19.2 W` @ 2560×1440 120 Hz**, 0 RPM fan, 42°C hotspot, 0 underflows)
   - Hardened DAL `0x09` stale hard-minimum release (`145 MHz` true DPM0 on idle/noscanout, `156 MHz` for `1080p60`, `521 MHz` for `1440p120`)
   - Per-VMID `SQ_CMD` soft GPU recovery (`VMID 1..7`, `CHECK_VMID`) recovering both latched VM faults and endless shaders in `~1.02 s` without crashing `WindowServer`
@@ -26,14 +26,14 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 - **Userland & Desktop Stack (`userland/`, `patches/mesa/`, `tools/autoboot/`)**:
   - Mesa RADV Darwin backend patches (`patches/mesa/`) + Apple MSL / Metal shader translation (`userland/translator/`) + `NVMTLDriver.bundle` patches (`userland/metal-plugin/`)
   - `VermilionAccel.kext` (`NMX_FB`) patches (`userland/accel-kext/`) with dynamic `rdna3-fb-active-*` mode / `120 Hz` VBL and live EDID support; staged v3 (0013/0014): the `N48N` proxy of RDNA3Graphics for sandboxed apps (Mesa 0021 falls back to it), head-0 VBL locked to OTG0, opt-in A/B flip
-  - `tools/autoboot/` (`local.rdna3boot.plist` + `rdna3boot.sh`): unattended cold-boot `LaunchDaemon` arming `PhxAGDC` + `WindowServer` with fail-safe pending/kill-switch guards, `pmset` sleep-off defaults, and `SHOWFULLNAME` loginwindow guard, and the clean WindowServer session handoff (no `.ips`, respawned within 15 s) treated as success
+  - `tools/autoboot/` (`local.rdna3boot.plist` + `rdna3boot.sh`): unattended cold-boot `LaunchDaemon` arming `PhxAGDC` + `WindowServer` with fail-safe pending/kill-switch guards, `pmset` sleep-off defaults, and `SHOWFULLNAME` loginwindow guard, the clean WindowServer session handoff (no `.ips`, respawned within 15 s) treated as success, and frame pacing (`debug.nvaccel_iop_vsync=1` once the VBL is locked to OTG0)
 
 ## Repository Layout
 
 | Path | Description |
 |---|---|
 | `kext/RDNA3Graphics/` | Native macOS kernel driver (`RDNA3Graphics.kext`), userspace diagnostic tools, and host unit test suite (`make test`) |
-| `tools/autoboot/` | Unattended macOS `LaunchDaemon` (`local.rdna3boot`) + host/guest bash mock test suite (`117/0`) |
+| `tools/autoboot/` | Unattended macOS `LaunchDaemon` (`local.rdna3boot`) + host/guest bash mock test suite (`137/0`) |
 | `patches/mesa/` | Mesa RADV Darwin patches for Navi 31 |
 | `userland/translator/` | Build instructions and provenance pointer for `libnvmtl_translate.dylib` (LGPL-3.0-or-later) |
 | `userland/metal-plugin/` | Patches and build script for `NVMTLDriver.bundle` (PolyForm-Noncommercial-1.0.0) |

@@ -17,6 +17,7 @@
 #include "amd/gpuvm.hpp"
 #include "amd/n48n_abi.h"
 #include "amd/rdna3_fb_abi.h"
+#include "amd/rdna3_surfmark_abi.h"
 
 #define LOG(fmt, ...) IOLog("[RDNA3] " fmt "\n", ##__VA_ARGS__)
 
@@ -25,7 +26,7 @@ OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 1502;   // 0.15.2
+constexpr uint32_t kKextBuild = 1503;   // 0.15.3
 constexpr uint64_t kRecoverGraceNs = 250000000ull;   // task 029: after a soft recovery, up to 250 ms more for the target
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 // task 029 (d1): a waiter checks the stall clock this often while it waits, so the recovery fires near the 1 s
@@ -198,6 +199,8 @@ IOReturn IOAccelRDNA3NativeClient::externalMethod(uint32_t selector, IOExternalM
 		return kIOReturnNotReady;
 	if (selector == PHXN_SEL_WAITSEQ)
 		return hello_ ? doWaitSeq(a) : kIOReturnNotReady;   // waits without the client lock
+	if (selector == PHXN_SEL_SURFGPUMARK)
+		return hello_ ? doSurfGpuMark(a) : kIOReturnNotReady;   // touches no client state; NMXAccel takes its own lock
 	IOLockLock(lock_);
 	reap();
 	IOReturn r;
@@ -295,6 +298,46 @@ IOReturn IOAccelRDNA3NativeClient::doSmuMetrics(IOExternalMethodArguments *a)
 }
 
 // task 032: selector 100, root only. Action 0 = vbl-info, 1..3 = RDNA3_FLIP_QUERY / _TO / _PRIME_B.
+// Task 038: selector 30. RADV marks every surface a WindowServer command buffer writes as pending at commit and ready at
+// GPU completion; NMXAccel's swap waits for a pending surface before it copies it to the scanout buffer. Without these
+// marks it copied CoreDisplay's display surfaces while their GPU write was still queued (an older frame on screen).
+// Only the mark plane is forwarded; NMXAccel itself takes marks from WindowServer alone.
+IOReturn IOAccelRDNA3NativeClient::doSurfGpuMark(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 2, 1, 0, 0))
+		return kIOReturnBadArgument;
+	a->scalarOutput[0] = RDNA3_SURFMARK_OFF;
+	if (a->scalarInput[0] > 0xFFFFFFFFull || !rdna3_surfmark_plane_ok(a->scalarInput[1]))
+		return kIOReturnSuccess;
+	static IOService *accel;   // NMXAccel never unloads once matched; one reference kept, as fNative in the accelerator
+	if (!accel) {
+		OSDictionary *m = IOService::serviceMatching(RDNA3_SURFMARK_SERVICE);
+		IOService *s = m ? IOService::copyMatchingService(m) : nullptr;
+		if (m)
+			m->release();
+		if (!s) {
+			owner_->uvmSurfMark(false);
+			return kIOReturnSuccess;
+		}
+		if (!OSCompareAndSwapPtr(nullptr, s, &accel))
+			s->release();
+	}
+	const OSSymbol *fn = OSSymbol::withCStringNoCopy(RDNA3_SURFMARK_FN);
+	if (!fn)
+		return kIOReturnSuccess;
+	rdna3_surfmark_esc e = {};
+	e.version = RDNA3_SURFMARK_VERSION;
+	e.surface_id = static_cast<uint32_t>(a->scalarInput[0]);
+	e.plane = static_cast<uint32_t>(a->scalarInput[1]);
+	e.status = RDNA3_SURFMARK_OFF;
+	const IOReturn r = accel->callPlatformFunction(fn, false, &e, current_task(),
+	                                               reinterpret_cast<void *>(static_cast<uintptr_t>(RDNA3_SURFMARK_CMD)), nullptr);
+	fn->release();
+	a->scalarOutput[0] = r == kIOReturnSuccess ? e.status : RDNA3_SURFMARK_OFF;
+	owner_->uvmSurfMark(r == kIOReturnSuccess && e.status == 0);
+	return kIOReturnSuccess;
+}
+
 IOReturn IOAccelRDNA3NativeClient::doDcnFlip(IOExternalMethodArguments *a)
 {
 	if (a->scalarInputCount != 2 || a->scalarOutputCount != 0 || a->structureInputSize != 0 ||

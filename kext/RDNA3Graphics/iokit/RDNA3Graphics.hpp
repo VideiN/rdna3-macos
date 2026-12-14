@@ -107,6 +107,8 @@ public:
 	bool uvmHostReserve(uint64_t size);                       // selector 21 global pin cap (atomic)
 	bool uvmGttReserve(uint64_t size);                        // task 033: the GTT budget, reserved atomically
 	void uvmVisSpill() { OSIncrementAtomic64(&uvmVisSpills_); }   // a VRAM BO placed in GTT (pool full)
+	// task 038: selector 30, WindowServer's completion marks forwarded to NMXAccel (taken / not taken)
+	void uvmSurfMark(bool taken) { OSIncrementAtomic64(taken ? &uvmSurfMarks_ : &uvmSurfMarkFails_); }
 	void uvmHostAccount(int64_t delta);
 	uint64_t uvmHostUsed() const { return (uint64_t)uvmHostUsed_; }
 	// task 022: the 48 MiB framebuffer slice (gpuvm::kFb*), read back by selector 99 only
@@ -489,6 +491,7 @@ private:
 	UvmQueue uq_[2] = {};                           // 0 compute (KCQ0), 1 gfx (KGQ0)
 	rdna3::gpuvm::Granules *gran_ = nullptr;        // IOMalloc'd
 	volatile SInt64 uvmGttUsed_ = 0, uvmHostUsed_ = 0, uvmVisSpills_ = 0, uvmGttRefused_ = 0;
+	volatile SInt64 uvmSurfMarks_ = 0, uvmSurfMarkFails_ = 0;
 	bool accelClaimed_ = false;
 	bool fbOk_ = false;
 	volatile SInt64 fbReads_ = 0;

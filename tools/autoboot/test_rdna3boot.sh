@@ -129,6 +129,8 @@ setup() {   # setup <case name>: a fresh root with the defaults of a normal boot
 	echo 0 >"$S/sysctl/debug.phxagdc"
 	echo 0 >"$S/sysctl/debug.nvaccel_iop"
 	echo 0 >"$S/sysctl/debug.nvaccelfb"
+	echo 0 >"$S/sysctl/debug.nvaccel_iop_vsync"
+	echo 1 >"$S/sysctl/debug.phxfb_vbl_locked"
 	printf '# rdna3-macos 025: Metal for desktop apps + WindowServer\n*\n' >"$T/gpub/nvmtl-allow.txt"
 	echo 'backup 021' >"$T/gpub/nvmtl-allow.txt.021"
 	echo 'backup 022' >"$T/gpub/nvmtl-allow.txt.022"
@@ -148,7 +150,7 @@ daemon() {
 		RDNA3BOOT_ORIG="$T/db/rdna3boot.showfullname.orig" RDNA3BOOT_MARKER="$T/db/rdna3boot.restart" \
 		RDNA3BOOT_ALLOW="$T/gpub/nvmtl-allow.txt" RDNA3BOOT_DR="$T/dr" RDNA3BOOT_LWDOM="$T/com.apple.loginwindow" \
 		RDNA3BOOT_PB="$B/PlistBuddy" RDNA3BOOT_IOREG_WAIT=3 RDNA3BOOT_WS_WAIT=3 RDNA3BOOT_OID_WAIT=2 \
-		RDNA3BOOT_AGDC_WAIT=3 RDNA3BOOT_VERIFY_WAIT=12 RDNA3BOOT_STABLE=2 RDNA3BOOT_HANDOFF_WAIT=5 RDNA3BOOT_RESIDENT=0 "$@" \
+		RDNA3BOOT_AGDC_WAIT=3 RDNA3BOOT_VBL_WAIT=3 RDNA3BOOT_VERIFY_WAIT=12 RDNA3BOOT_STABLE=2 RDNA3BOOT_HANDOFF_WAIT=5 RDNA3BOOT_RESIDENT=0 "$@" \
 		/bin/bash "$SUT"
 }
 calls() { grep -c -- "$1" "$S/calls" 2>/dev/null; }
@@ -177,7 +179,10 @@ ok "arm order: phxagdc=1 < nvaccel_iop=1 < nvaccelfb=1 < nvaccelfb=3 < killall" 
 	"$(line 'sysctl -w debug.nvaccelfb=1')" -lt "$(line 'sysctl -w debug.nvaccelfb=3')" -a \
 	"$(line 'sysctl -w debug.nvaccelfb=3')" -lt "$(line 'killall -9 WindowServer')"
 ok "exactly one killall -9 WindowServer" eq "$(calls 'killall -9 WindowServer')" 1
-ok "four arm writes, nothing else written" eq "$(calls 'sysctl -w')" 4
+ok "four arm writes + iop_vsync, nothing else written" eq "$(calls 'sysctl -w')" 5
+ok "frame pacing: iop_vsync=1 after the killall" test "$(line 'killall -9 WindowServer')" -lt "$(line 'sysctl -w debug.nvaccel_iop_vsync=1')"
+ok "frame pacing: iop_vsync reads 1" eq "$(cat "$S/sysctl/debug.nvaccel_iop_vsync")" 1
+ok "frame pacing: logged before SUCCESS" test "$(grep -n 'frame pacing: debug.nvaccel_iop_vsync=1 (VBL locked' "$T/log" | head -1 | cut -d: -f1)" -lt "$(grep -n SUCCESS "$T/log" | head -1 | cut -d: -f1)"
 ok "restart allowed by the console user" has "allowed by console user 'root'"
 ok "pending removed" gone "$T/db/rdna3boot.pending"
 ok "no failure marker" gone "$T/db/rdna3boot-failed"
@@ -391,6 +396,48 @@ rm -f "$S/ws_pid"
 run
 ok "no WindowServer: FAIL" has 'FAIL: no WindowServer after'
 ok "no WindowServer: nothing armed" noarm
+
+# 15. task 038: frame pacing. Never a failure; only on a VBL locked to OTG0; switches.
+setup vsync_unlocked
+echo 0 >"$S/sysctl/debug.phxfb_vbl_locked"
+run
+ok "VBL unlocked: SUCCESS" has 'SUCCESS'
+ok "VBL unlocked: iop_vsync not written" eq "$(calls 'sysctl -w debug.nvaccel_iop_vsync')" 0
+ok "VBL unlocked: logged" has "frame pacing: debug.phxfb_vbl_locked '0' after 3s"
+setup vsync_nooid   # an NMXAccel without the oid
+rm -f "$S/sysctl/debug.nvaccel_iop_vsync"
+run
+ok "no iop_vsync oid: SUCCESS" has 'SUCCESS'
+ok "no iop_vsync oid: not written" eq "$(calls 'sysctl -w debug.nvaccel_iop_vsync')" 0
+ok "no iop_vsync oid: logged" has 'no debug.nvaccel_iop_vsync (older NMXAccel): skipped'
+setup vsync_nolockoid   # a PhxAMDFB without patch 0014
+rm -f "$S/sysctl/debug.phxfb_vbl_locked"
+run
+ok "no vbl_locked oid: SUCCESS" has 'SUCCESS'
+ok "no vbl_locked oid: not written" eq "$(calls 'sysctl -w debug.nvaccel_iop_vsync')" 0
+setup vsync_already
+echo 1 >"$S/sysctl/debug.nvaccel_iop_vsync"
+run
+ok "already 1: not written again" eq "$(calls 'sysctl -w debug.nvaccel_iop_vsync')" 0
+ok "already 1: logged" has 'debug.nvaccel_iop_vsync already 1'
+setup vsync_env_off
+run RDNA3BOOT_VSYNC=0
+ok "RDNA3BOOT_VSYNC=0: SUCCESS" has 'SUCCESS'
+ok "RDNA3BOOT_VSYNC=0: not written" eq "$(calls 'sysctl -w debug.nvaccel_iop_vsync')" 0
+setup vsync_bootarg
+echo '-v keepsyms=1 serial=3 -rdna3-novsync debug=0x14e' >"$S/bootargs"
+run
+ok "-rdna3-novsync: SUCCESS (not a kill switch)" has 'SUCCESS'
+ok "-rdna3-novsync: not written" eq "$(calls 'sysctl -w debug.nvaccel_iop_vsync')" 0
+ok "-rdna3-novsync: logged" has 'boot-arg -rdna3-novsync'
+setup vsync_on_fail   # a failed bring-up never turns pacing on
+echo zero >"$S/iop_mode"
+run
+ok "failed bring-up: iop_vsync not written" eq "$(calls 'sysctl -w debug.nvaccel_iop_vsync')" 0
+setup vsync_live_desktop   # no restart: pacing still on
+echo imchaewan >"$S/console"; echo 50 >"$S/sysctl/debug.nvaccel_iop_ok"; echo always >"$S/iop_mode"
+run
+ok "no restart: iop_vsync=1" eq "$(cat "$S/sysctl/debug.nvaccel_iop_vsync")" 1
 
 echo "test_rdna3boot: $PASS passed, $FAIL failed"
 [ $FAIL = 0 ]

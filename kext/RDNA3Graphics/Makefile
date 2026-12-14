@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.15.2
+VERSION  = 0.15.3
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -135,7 +135,7 @@ $(BUILD)/test_vcn: $(VCN_SRCS) amd/vcn4.hpp amd/mmhub3.hpp amd/gpuvm.hpp amd/cp_
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(VCN_SRCS) -o $@
 VM_SRCS = tools/test_vm.cpp amd/gpuvm.cpp amd/gfx11_cp.cpp
-$(BUILD)/test_vm: $(VM_SRCS) amd/gpuvm.hpp amd/vm_tables.hpp amd/n48n_abi.h $(CP_HDRS)
+$(BUILD)/test_vm: $(VM_SRCS) amd/gpuvm.hpp amd/vm_tables.hpp amd/n48n_abi.h amd/rdna3_surfmark_abi.h $(CP_HDRS)
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(VM_SRCS) -o $@
 # guest tool (macOS): N48N user-client end-to-end test, tests 1-5 of task 018

@@ -1293,6 +1293,8 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	dNum(d, "gtt_cap", gpuvm::kGttCap, 64);
 	dNum(d, "gtt_refused", (uint64_t)uvmGttRefused_, 64);
 	dNum(d, "vis_to_gtt_fallbacks", (uint64_t)uvmVisSpills_, 64);
+	dNum(d, "surf_gpu_marks", (uint64_t)uvmSurfMarks_, 64);
+	dNum(d, "surf_gpu_mark_fails", (uint64_t)uvmSurfMarkFails_, 64);
 	dNum(d, "host_pinned_bytes", uvmHostUsed(), 64);
 	dNum(d, "host_pinned_max", gpuvm::kHostPinCap, 64);
 	dNum(d, "fb_reads", (uint64_t)fbReads_, 64);

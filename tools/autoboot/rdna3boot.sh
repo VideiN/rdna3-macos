@@ -11,6 +11,8 @@
 #   wait for WindowServer -> arm (debug.phxagdc=1, debug.nvaccel_iop=1, debug.nvaccelfb=1, debug.nvaccelfb=3) ->
 #   EXACTLY ONE killall -9 WindowServer -> verify (WindowServer stable, debug.nvaccel_iop_ok > 0, no new .ips) -> stay
 #   resident for the shutdown TERM (the login-window guard back ON for the next boot's first, non-Metal WindowServer).
+#   After a successful verify (task 038): frame pacing ON (debug.nvaccel_iop_vsync=1) once head 0's VBL is locked to
+#   OTG0 (debug.phxfb_vbl_locked=1); never a failure, skipped with RDNA3BOOT_VSYNC=0 or the boot-arg -rdna3-novsync.
 # It never reboots and never restarts WindowServer a second time. Any failure leaves SSH up and the failure marker.
 #
 # Fail-safes:
@@ -42,6 +44,8 @@ STABLE=${RDNA3BOOT_STABLE:-5}              # s the restarted WindowServer must k
 HANDOFF_WAIT=${RDNA3BOOT_HANDOFF_WAIT:-15} # s for launchd to respawn a WindowServer that exited cleanly (task 032)
 MAX_HANDOFFS=2                             # clean exits + respawns tolerated in one verify window
 RESIDENT=${RDNA3BOOT_RESIDENT:-1}          # 0: exit after the verdict (tests)
+VSYNC=${RDNA3BOOT_VSYNC:-1}                # task 038: 0 leaves debug.nvaccel_iop_vsync alone
+VBL_WAIT=${RDNA3BOOT_VBL_WAIT:-10}         # s for debug.phxfb_vbl_locked to read 1
 KILLSW="-rdna3-noautoboot -phxfboff -rdna3-nofb -rdna3-noaccel"
 
 exec >>"$LOG" 2>&1
@@ -316,7 +320,33 @@ log "verify after ${t}s: WindowServer ${p:-none} (stable since ${since}s), crash
 [ $handoffs = 0 ] || [ "$adv" = 1 ] || finish_fail "debug.nvaccel_iop_ok did not advance after the session handoff"
 [ "$adv" = 1 ] || log "note: debug.nvaccel_iop_ok did not advance in ${t}s (a static screen?)"
 
-# ---- 9. success: stay resident for the shutdown TERM
+# ---- 9. frame pacing (task 038). With debug.nvaccel_iop_vsync=0 a copied frame completes at once, so WindowServer
+# presented twice within one refresh and then skipped the next (3-4 ms frames, then 12-16 ms gaps: Fish Bowl's stutter).
+# 1 completes it on the next VBL tick. Only on a VBL locked to OTG0 (patch 0014): the software timer would pace a
+# 120 Hz panel at 60 Hz. Nothing here fails the bring-up.
+vsync_on() {
+	case "$BA" in *" -rdna3-novsync "*) log "frame pacing: boot-arg -rdna3-novsync: debug.nvaccel_iop_vsync left at '$(sysn debug.nvaccel_iop_vsync)'"; return 0 ;; esac
+	if [ "$VSYNC" != 1 ]; then log "frame pacing: RDNA3BOOT_VSYNC=$VSYNC: debug.nvaccel_iop_vsync left at '$(sysn debug.nvaccel_iop_vsync)'"; return 0; fi
+	local cur locked="" i
+	cur=$(sysn debug.nvaccel_iop_vsync)
+	if [ -z "$cur" ]; then log "frame pacing: no debug.nvaccel_iop_vsync (older NMXAccel): skipped"; return 0; fi
+	if [ "$cur" = 1 ]; then log "frame pacing: debug.nvaccel_iop_vsync already 1"; return 0; fi
+	for ((i = 0; i < VBL_WAIT; i++)); do
+		locked=$(sysn debug.phxfb_vbl_locked)
+		[ "$locked" = 1 ] && break
+		nap 1
+	done
+	if [ "$locked" != 1 ]; then
+		log "frame pacing: debug.phxfb_vbl_locked '${locked}' after ${VBL_WAIT}s (VBL not on OTG0): debug.nvaccel_iop_vsync stays '$cur'"
+		return 0
+	fi
+	sysctl -w debug.nvaccel_iop_vsync=1 >/dev/null 2>&1
+	local rc=$?
+	log "frame pacing: debug.nvaccel_iop_vsync=1 (VBL locked to OTG0): rc $rc, reads '$(sysn debug.nvaccel_iop_vsync)'"
+}
+vsync_on
+
+# ---- 10. success: stay resident for the shutdown TERM
 trap on_term_resident TERM
 rm -f "$PENDING"
 OWN_PENDING=0
