@@ -25,7 +25,7 @@ OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 1501;   // 0.15.1
+constexpr uint32_t kKextBuild = 1502;   // 0.15.2
 constexpr uint64_t kRecoverGraceNs = 250000000ull;   // task 029: after a soft recovery, up to 250 ms more for the target
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 // task 029 (d1): a waiter checks the stall clock this often while it waits, so the recovery fires near the 1 s
@@ -377,8 +377,11 @@ IOReturn IOAccelRDNA3NativeClient::doBoCreate(IOExternalMethodArguments *a)
 
 	Bo b{};
 	b.size = size;
-	// VRAM requested: the visible pool (64 KiB granules, zeroed, CPU-mappable through BAR0); full -> GTT if allowed
-	if (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) {
+	// VRAM requested: the visible pool (64 KiB granules, zeroed, CPU-mappable through BAR0). Full: task 033 spills the
+	// BO to GTT (Vermilion b70) whatever the flags, within the GTT budget (gpuvm::placeBo), and counts it.
+	const bool wantVram = (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) != 0;
+	bool vramOk = false;
+	if (wantVram) {
 		uint64_t off = 0;
 		const uint64_t vsize = (size + gpuvm::kBoGranule - 1) & ~(uint64_t)(gpuvm::kBoGranule - 1);
 		if (owner_->uvmVramAlloc(vsize, &off)) {
@@ -387,35 +390,42 @@ IOReturn IOAccelRDNA3NativeClient::doBoCreate(IOExternalMethodArguments *a)
 				owner_->uvmVramFree(off, vsize);
 				return kIOReturnNoMemory;
 			}
+			vramOk = true;
 			b.vram = true;
 			b.vramOff = off;
 			b.size = vsize;   // granules are owned whole; the map / CPU size stays `size` (md length)
 			b.domain = PHX_AMDGPU_GEM_DOMAIN_VRAM;
 			b.bits = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
 			vramUsed_ += vsize;
-		} else if (!(d & PHX_AMDGPU_GEM_DOMAIN_GTT) && (f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS)) {
-			return kIOReturnNoMemory;
 		}
 	}
-	if (!b.md) {
-		if (size > gpuvm::kGttMaxBo || owner_->uvmGttUsed() + size > gpuvm::kGttCap)
+	const gpuvm::Place place = gpuvm::placeBo(wantVram, vramOk, size, owner_->uvmGttUsed());
+	if (place == gpuvm::kPlaceRefuse)
+		return kIOReturnNoMemory;
+	if (place != gpuvm::kPlaceVram) {
+		if (!owner_->uvmGttReserve(size))   // the same budget, taken atomically against other clients
 			return kIOReturnNoMemory;
 		// page alignment only: the GPU maps BOs page by page (Vermilion: a larger alignment made XNU allocate
 		// physically contiguous memory)
 		IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
 		    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, PAGE_SIZE);
-		if (!md)
-			return kIOReturnNoMemory;
-		if (md->prepare() != kIOReturnSuccess) {
+		if (md && md->prepare() != kIOReturnSuccess) {
 			md->release();
+			md = nullptr;
+		}
+		if (!md) {
+			owner_->uvmGttAccount(-(int64_t)size);
 			return kIOReturnNoMemory;
 		}
 		bzero(md->getBytesNoCopy(), size);
 		b.md = md;
 		b.kva = static_cast<uint8_t *>(md->getBytesNoCopy());
 		b.domain = PHX_AMDGPU_GEM_DOMAIN_GTT;
-		b.bits = PHXN_PLACED_ZEROED;
-		owner_->uvmGttAccount((int64_t)size);
+		// a spilled VRAM BO: CPU-mappable like any GTT BO (clientMemoryForType maps its pages), and said so, since the
+		// caller asked for VRAM, which it would have mapped through BAR0
+		b.bits = place == gpuvm::kPlaceSpill ? PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED : PHXN_PLACED_ZEROED;
+		if (place == gpuvm::kPlaceSpill)
+			owner_->uvmVisSpill();
 		gttUsed_ += size;
 	}
 	bos_[h] = b;

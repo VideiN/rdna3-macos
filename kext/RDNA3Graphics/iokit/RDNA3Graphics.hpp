@@ -105,6 +105,8 @@ public:
 	void uvmGttAccount(int64_t delta);
 	uint64_t uvmGttUsed() const { return (uint64_t)uvmGttUsed_; }
 	bool uvmHostReserve(uint64_t size);                       // selector 21 global pin cap (atomic)
+	bool uvmGttReserve(uint64_t size);                        // task 033: the GTT budget, reserved atomically
+	void uvmVisSpill() { OSIncrementAtomic64(&uvmVisSpills_); }   // a VRAM BO placed in GTT (pool full)
 	void uvmHostAccount(int64_t delta);
 	uint64_t uvmHostUsed() const { return (uint64_t)uvmHostUsed_; }
 	// task 022: the 48 MiB framebuffer slice (gpuvm::kFb*), read back by selector 99 only
@@ -455,7 +457,11 @@ private:
 		uint64_t lastStart, lastIbVa;   // ring dword index of the last submission, its first IB VA (diagnostics)
 		uint32_t lastCtx;
 	};
-	static constexpr uint32_t kMaxVmCtx = 16;
+	// Task 033: 96 VM contexts (was 16; Vermilion phx_classes.cpp kMaxCtx 96). A desktop with Safari open had 16
+	// Metal processes and the 17th (com.apple.WebKit.GPU) got none. Hardware VMIDs stay 1..7 (vmBind's LRU steals);
+	// every context's root takes one 64 KiB chunk of the PT pool, so 96 roots use 96 of its 1024 chunks.
+	static constexpr uint32_t kMaxVmCtx = 96;
+	static_assert(kMaxVmCtx * 4 <= rdna3::gpuvm::kPtChunks, "96 contexts leave the PT pool >= 3/4 for their tables");
 	IOLock *gpuLock_ = nullptr;
 	bool uvmOk_ = false, uvmTouched_ = false, uvmGttFlush_ = false;
 	rdna3::gpuvm::VmidRegs vmidRegs_[8] = {};      // index = hardware VMID (1..7 used)
@@ -482,12 +488,13 @@ private:
 	uint64_t hwTick_ = 0, gSeq_ = 0;
 	UvmQueue uq_[2] = {};                           // 0 compute (KCQ0), 1 gfx (KGQ0)
 	rdna3::gpuvm::Granules *gran_ = nullptr;        // IOMalloc'd
-	volatile SInt64 uvmGttUsed_ = 0, uvmHostUsed_ = 0;
+	volatile SInt64 uvmGttUsed_ = 0, uvmHostUsed_ = 0, uvmVisSpills_ = 0, uvmGttRefused_ = 0;
 	bool accelClaimed_ = false;
 	bool fbOk_ = false;
 	volatile SInt64 fbReads_ = 0;
 	volatile SInt32 uvmClients_ = 0, uvmClientsOpened_ = 0, uvmClientsClosed_ = 0, uvmLeaks_ = 0, uvmRefused_ = 0;
 	uint32_t uvmRegWrites_ = 0, uvmBootWrites_ = 0, uvmTlbFlushes_ = 0, uvmTlbTimeouts_ = 0, uvmTlbMaxUs_ = 0;
+	uint32_t uvmCtxHigh_ = 0, uvmCtxFull_ = 0;           // task 033: contexts in use at most / alloc refused
 	uint32_t uvmBinds_ = 0, uvmSteals_ = 0, uvmBindTimeouts_ = 0, uvmMaps_ = 0, uvmUnmaps_ = 0, uvmMapFails_ = 0;
 	uint32_t uvmCtxRetired_ = 0, uvmSpaceWaits_ = 0, uvmSubmitFails_ = 0, uvmPoolRefused_ = 0;
 	uint32_t uvmPtEv_[rdna3::vmt::EvCount] = {};

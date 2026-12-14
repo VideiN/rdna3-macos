@@ -934,6 +934,187 @@ static void testHostImport()
 		CHECK_EQ(accelClaimAllowed(m & 1, m & 2, m & 4, m & 8), m == 1);
 }
 
+// Task 033: 96 VM contexts in one PT pool, each with a root and a mapping; freed the kext's way (tables zeroed, shadow
+// reset) and reused without taking new chunks
+static void testCtx96()
+{
+	constexpr uint32_t kCtx = 96;
+	static_assert(kCtx * 4 <= gpuvm::kPtChunks, "the kext's static_assert");
+	Sim s;
+	Env e = env(s);
+	static vmt::Ctx c[kCtx];
+	bool noPage = false;
+	const uint64_t va = 0x800100000000ull;
+	for (uint32_t i = 0; i < kCtx; i++) {
+		c[i] = newCtx(s);
+		const uint64_t bo = gpuvm::kBoPoolLo + (uint64_t)i * 0x10000;
+		CHECK_EQ(vmt::map(e, c[i], va, 0x2000, [&](uint64_t p) { return gpuvm::pteVram(bo + p, 0xe); }, &noPage), 0x2000ull);
+	}
+	CHECK_EQ(s.next, kCtx);   // one chunk each: root + 3 directories / leaf fit its first 16 tables
+	uint32_t distinctRoots = 0;
+	for (uint32_t i = 0; i < kCtx; i++) {
+		CHECK_EQ(gpuWalk(s, c[i].phys, va + 0x1000), gpuvm::pteVram(gpuvm::kBoPoolLo + (uint64_t)i * 0x10000 + 0x1000, 0xe));
+		distinctRoots += (i == 0 || c[i].phys != c[i - 1].phys) ? 1u : 0u;
+		const vmt::Census z = vmt::census(e, c[i], 0);
+		CHECK_EQ(z.dirs + z.leaves, c[i].used);
+		CHECK_EQ(z.livePtes, 2u);   // leaf PTEs
+	}
+	CHECK_EQ(distinctRoots, kCtx);
+	// free all (RDNA3Graphics::uvmCtxFree): zero the used tables, reset the shadow, used = 1
+	for (uint32_t i = 0; i < kCtx; i++) {
+		for (uint32_t t = 0; t < c[i].used; t++) memset(c[i].chunk[0] + (size_t)t * 4096, 0, 4096);
+		vmt::reset(e, c[i]);
+		c[i].used = 1;
+		c[i].busy = false;
+		CHECK_EQ(gpuWalk(s, c[i].phys, va), 0u);
+	}
+	// reuse every slot with a different mapping: no new chunk, every walk sees only its own tables
+	for (uint32_t i = 0; i < kCtx; i++) {
+		c[i].busy = true;
+		vmt::reset(e, c[i]);
+		const uint64_t bo = gpuvm::kBoPoolLo + 0x1000000 + (uint64_t)i * 0x10000;
+		CHECK_EQ(vmt::map(e, c[i], 0x100000000ull, 0x1000, [&](uint64_t) { return gpuvm::pteVram(bo, 0x6); }, &noPage),
+		         0x1000ull);
+	}
+	CHECK_EQ(s.next, kCtx);
+	for (uint32_t i = 0; i < kCtx; i++) {
+		CHECK_EQ(gpuWalk(s, c[i].phys, 0x100000000ull) & gpuvm::kPteAddrMask,
+		         gpuvm::kBoPoolLo + 0x1000000 + (uint64_t)i * 0x10000);
+		CHECK_EQ(gpuWalk(s, c[i].phys, va), 0u);   // the old mapping is gone
+	}
+}
+
+// Task 033: 24 contexts through hardware VMIDs 1..7 in round-robin waves (rdna3_ctx_stress on the host): the kext's
+// bind bookkeeping (gpuvm::vmidBind) steals only VMIDs whose work retired, every submission runs on its own context's
+// root, and nothing leaks when all close.
+static void testVmidSteal()
+{
+	constexpr uint32_t kCtx = 24, kWaves = 12;
+	Sim s;
+	Env e = env(s);
+	static vmt::Ctx c[kCtx + 1];
+	bool noPage = false;
+	const uint64_t va = 0x800200000000ull;
+	for (uint32_t h = 1; h <= kCtx; h++) {
+		c[h] = newCtx(s);
+		const uint64_t bo = gpuvm::kBoPoolLo + (uint64_t)h * 0x10000;
+		CHECK_EQ(vmt::map(e, c[h], va, 0x1000, [&](uint64_t) { return gpuvm::pteVram(bo, 0xe); }, &noPage), 0x1000ull);
+	}
+	gpuvm::HwVmid hw[gpuvm::kNumVmids] = {};
+	uint32_t ctxHw[kCtx + 1] = {};
+	uint64_t regRoot[8] = {};   // VMID n's PAGE_TABLE_BASE as the kext last programmed it
+	uint64_t seq = 0, retired = 0, tick = 0;
+	uint32_t steals = 0, waits = 0, fresh = 0, badSteal = 0, badRoot = 0, badOwner = 0, submits = 0;
+	constexpr uint64_t kLag = 9;   // the GPU retires up to 9 submissions behind
+	for (uint32_t w = 0; w < kWaves; w++) {
+		for (uint32_t h = 1; h <= kCtx; h++) {
+			uint32_t victim = 0, vmid = 0;
+			bool fr = false;
+			gpuvm::HwVmid before[gpuvm::kNumVmids];
+			for (;;) {
+				memcpy(before, hw, sizeof hw);
+				vmid = gpuvm::vmidBind(hw, gpuvm::kNumVmids, h, &ctxHw[h], retired, ++tick, &victim, &fr);
+				if (vmid)
+					break;
+				waits++;
+				CHECK(retired < seq);   // only ever stuck while work is in flight
+				retired++;              // the GPU retires one more
+			}
+			CHECK(vmid >= gpuvm::kFirstVmid && vmid < gpuvm::kFirstVmid + gpuvm::kNumVmids);
+			const gpuvm::HwVmid &was = before[vmid - gpuvm::kFirstVmid];
+			if (victim) {
+				steals++;
+				if (was.ctx != victim || was.lastSeq > retired) badSteal++;
+				ctxHw[victim] = 0;   // RDNA3Graphics::vmBind clears the victim's VMID
+			}
+			for (uint32_t i = 0; i < gpuvm::kNumVmids; i++)   // an unretired VMID never changes hands
+				if (before[i].ctx && before[i].lastSeq > retired && hw[i].ctx != before[i].ctx) badSteal++;
+			if (fr) {
+				fresh++;
+				regRoot[vmid] = c[h].phys;   // program PAGE_TABLE_BASE, flush the TLB
+			}
+			// submit: the GPU walks VMID vmid's root and must find this context's BO
+			seq++;
+			hw[vmid - gpuvm::kFirstVmid].lastSeq = seq;
+			submits++;
+			if (gpuWalk(s, regRoot[vmid], va) != gpuvm::pteVram(gpuvm::kBoPoolLo + (uint64_t)h * 0x10000, 0xe)) badRoot++;
+			if (seq > kLag && retired < seq - kLag) retired = seq - kLag;
+			// owner invariant: VMID slot <-> context, one to one
+			for (uint32_t i = 0; i < gpuvm::kNumVmids; i++)
+				if (hw[i].ctx && ctxHw[hw[i].ctx] != gpuvm::kFirstVmid + i) badOwner++;
+			for (uint32_t x = 1; x <= kCtx; x++)
+				if (ctxHw[x] && hw[ctxHw[x] - gpuvm::kFirstVmid].ctx != x) badOwner++;
+		}
+	}
+	CHECK_EQ(submits, kCtx * kWaves);
+	CHECK_EQ(badSteal, 0u);
+	CHECK_EQ(badRoot, 0u);
+	CHECK_EQ(badOwner, 0u);
+	CHECK(steals > 0);
+	CHECK_EQ(fresh, steals + gpuvm::kNumVmids);   // 7 first binds, then one fresh bind per steal
+	CHECK(waits > 0);                            // 24 > 7 with a lagging GPU: binds waited for retirement
+	// a context bound again right away keeps its VMID, no reprogramming
+	{
+		const uint32_t h = (uint32_t)hw[0].ctx, old = ctxHw[h];
+		uint32_t victim = 1;
+		bool fr = true;
+		CHECK_EQ(gpuvm::vmidBind(hw, gpuvm::kNumVmids, h, &ctxHw[h], retired, ++tick, &victim, &fr), old);
+		CHECK(!fr);
+		CHECK_EQ(victim, 0u);
+	}
+	// a GPU that retires nothing: once every VMID holds unretired work, binds of others fail (the kext waits ~2 s)
+	{
+		for (uint32_t i = 0; i < gpuvm::kNumVmids; i++) hw[i].lastSeq = seq + 1;
+		uint32_t h = 0;
+		for (uint32_t x = 1; x <= kCtx && !h; x++) if (!ctxHw[x]) h = x;
+		uint32_t victim = 0;
+		bool fr = false;
+		CHECK(h != 0);
+		CHECK_EQ(gpuvm::vmidBind(hw, gpuvm::kNumVmids, h, &ctxHw[h], seq, ++tick, &victim, &fr), 0u);
+		CHECK_EQ(ctxHw[h], 0u);
+	}
+	// all close (uvmCtxFree after retirement): every VMID free, every table released
+	retired = seq + 1;
+	for (uint32_t h = 1; h <= kCtx; h++) {
+		if (ctxHw[h]) {
+			hw[ctxHw[h] - gpuvm::kFirstVmid].ctx = 0;
+			ctxHw[h] = 0;
+		}
+		vmt::reset(e, c[h]);
+		c[h].used = 1;
+	}
+	for (uint32_t i = 0; i < gpuvm::kNumVmids; i++) CHECK_EQ(hw[i].ctx, 0u);
+	CHECK_EQ(s.next, kCtx);
+}
+
+// Task 033: BO_CREATE placement and the 2 GiB GTT budget
+static void testPlaceBo()
+{
+	using namespace gpuvm;
+	static_assert(kGttCap == 2048ull << 20 && kGttMaxBo == 256ull << 20 && kHostPinCap == 1024ull << 20, "task 033 caps");
+	CHECK_EQ(placeBo(true, true, 4096, 0), kPlaceVram);
+	CHECK_EQ(placeBo(true, true, 4096, kGttCap), kPlaceVram);          // VRAM placed: the GTT budget does not matter
+	CHECK_EQ(placeBo(false, false, 4096, 0), kPlaceGtt);
+	CHECK_EQ(placeBo(true, false, 4096, 0), kPlaceSpill);              // pool full: spill
+	CHECK_EQ(placeBo(true, false, kGttMaxBo, 0), kPlaceSpill);
+	CHECK_EQ(placeBo(true, false, kGttMaxBo + 4096, 0), kPlaceRefuse); // larger than a GTT BO may be
+	CHECK_EQ(placeBo(false, false, kGttMaxBo + 4096, 0), kPlaceRefuse);
+	CHECK_EQ(placeBo(true, false, 4096, kGttCap - 4096), kPlaceSpill); // exactly fills the budget
+	CHECK_EQ(placeBo(true, false, 8192, kGttCap - 4096), kPlaceRefuse);
+	CHECK_EQ(placeBo(false, false, 8192, kGttCap - 4096), kPlaceRefuse);
+	CHECK_EQ(placeBo(true, false, 4096, ~0ull - 100), kPlaceRefuse);   // no wrap
+	CHECK_EQ(placeBo(true, false, 0, 0), kPlaceRefuse);
+	CHECK(gttFits(0, kGttMaxBo));
+	CHECK(!gttFits(kGttCap, 4096));
+	// 8 BOs of 256 MiB fill 2 GiB; the ninth does not fit
+	uint64_t used = 0;
+	int placed = 0;
+	for (int i = 0; i < 9; i++)
+		if (placeBo(true, false, kGttMaxBo, used) == kPlaceSpill) { used += kGttMaxBo; placed++; }
+	CHECK_EQ(placed, 8);
+	CHECK_EQ(used, kGttCap);
+}
+
 int main(int argc, char **argv)
 {
 	const char *hdr = argc > 1 ? argv[1] : nullptr;
@@ -946,6 +1127,9 @@ int main(int argc, char **argv)
 	testPackets();
 	testRingWrap();
 	testVmidLru();
+	testCtx96();
+	testVmidSteal();
+	testPlaceBo();
 	testGranules();
 	testHubEnable();
 	testAbi();

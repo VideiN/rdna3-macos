@@ -133,6 +133,29 @@ int pickVmid(const HwVmid *hw, uint32_t count, uint64_t retired)
 	return pick;
 }
 
+uint32_t vmidBind(HwVmid *hw, uint32_t count, uint32_t h, uint32_t *ctxHw, uint64_t retired, uint64_t tick,
+                  uint32_t *victim, bool *fresh)
+{
+	*victim = 0;
+	*fresh = false;
+	if (*ctxHw >= kFirstVmid && *ctxHw - kFirstVmid < count && hw[*ctxHw - kFirstVmid].ctx == h) {
+		hw[*ctxHw - kFirstVmid].lastUse = tick;
+		return *ctxHw;
+	}
+	const int pick = pickVmid(hw, count, retired);
+	if (pick < 0)
+		return 0;
+	HwVmid &v = hw[pick];
+	if (v.ctx && v.ctx != h)
+		*victim = v.ctx;
+	v.ctx = h;
+	v.lastSeq = 0;   // the victim's work retired (pickVmid), so nothing of it is in flight in this VMID
+	v.lastUse = tick;
+	*ctxHw = kFirstVmid + (uint32_t)pick;
+	*fresh = true;
+	return *ctxHw;
+}
+
 void granInit(Granules &g)
 {
 	for (auto &w : g.bits) w = 0;

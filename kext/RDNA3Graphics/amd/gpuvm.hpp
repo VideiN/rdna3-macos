@@ -46,7 +46,22 @@ constexpr uint32_t kPtChunkBytes = 64u << 10;                           // vmt::
 constexpr uint32_t kPtTables = (uint32_t)((kPtPoolHi - kPtPoolLo) / 4096);
 constexpr uint32_t kPtChunks = (uint32_t)((kPtPoolHi - kPtPoolLo) / kPtChunkBytes);
 constexpr uint32_t kBoGranule = 64u << 10;
-constexpr uint64_t kGttCap = 1024ull << 20, kGttMaxBo = 256ull << 20;   // GTT BO budget (all clients) / largest BO
+// GTT BO budget (all clients) / largest BO. Task 033: 2 GiB (was 1 GiB; the guest has 12 GiB), the largest BO stays
+// 256 MiB, and the host-import pin cap below stays 1 GiB.
+constexpr uint64_t kGttCap = 2048ull << 20, kGttMaxBo = 256ull << 20;
+// Does a GTT BO of `size` fit the budget with `used` already taken (per BO and in all, no wrap)?
+constexpr bool gttFits(uint64_t used, uint64_t size)
+{
+	return size && size <= kGttMaxBo && used + size >= used && used + size <= kGttCap;
+}
+// BO_CREATE placement (task 033, Vermilion b70 pattern): VRAM is tried first when asked for; when the visible pool is
+// full the BO spills to GTT whatever the flags (NO_CPU_ACCESS included: GTT is GPU-mapped the same way), as long as it
+// fits the GTT budget. kPlaceSpill = asked for VRAM, placed in GTT (counted, reported CPU_MAPPABLE | ZEROED).
+enum Place : uint32_t { kPlaceVram = 0, kPlaceGtt = 1, kPlaceSpill = 2, kPlaceRefuse = 3 };
+constexpr Place placeBo(bool wantVram, bool vramOk, uint64_t size, uint64_t gttUsed)
+{
+	return wantVram && vramOk ? kPlaceVram : !gttFits(gttUsed, size) ? kPlaceRefuse : wantVram ? kPlaceSpill : kPlaceGtt;
+}
 // Selector 21 host imports (answer 021 D2): pinned caller pages, counted apart from the GTT budget.
 constexpr uint64_t kHostPinCap = 1024ull << 20;              // per client and for all clients together
 constexpr uint64_t kUserVaTop = 0x00007FFFFFFFF000ull;       // highest user VA (x86_64, 4 KiB pages)
@@ -290,6 +305,12 @@ struct HwVmid {
 // Index into hw[0..count) to (re)use: a free one, else the least recently used whose last submission retired;
 // -1 when every one is busy.
 int pickVmid(const HwVmid *hw, uint32_t count, uint64_t retired);
+// The bookkeeping of a bind (kext vmBind, gpuLock_ held): context `h` whose current VMID is *ctxHw (0 = none). Keeps
+// its VMID (LRU touched); else takes pickVmid's (a free one, or the least recently used whose work retired), stealing
+// it from its owner (*victim = that context, whose VMID the caller must clear). Returns the hardware VMID
+// (kFirstVmid..) and sets *fresh when the caller must program it (root, TLB flush); 0 = every VMID busy (retry).
+uint32_t vmidBind(HwVmid *hw, uint32_t count, uint32_t h, uint32_t *ctxHw, uint64_t retired, uint64_t tick,
+                  uint32_t *victim, bool *fresh);
 
 // ---- visible-VRAM granule allocator (first fit) ----------------------------------------------------------------
 struct Granules {

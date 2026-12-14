@@ -9,13 +9,13 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 - **Guest OS**: macOS Tahoe `26.7.3` (Darwin `25.6.0`, Build `25G342`, `x86_64`), OpenCore KVM/VFIO passthrough (`BAR0 = 1 GiB`)
 - **Host OS**: Ubuntu `26.04.1 LTS` (Linux `7.0.0-48-generic`, KVM/QEMU + `vfio-pci`)
 
-## Current Status (`RDNA3Graphics 0.15.1`, build 1501)
+## Current Status (`RDNA3Graphics 0.15.2`, build 1502)
 
 - **Kernel driver (`kext/RDNA3Graphics/`, 100% MIT / BSD-3-Clause)**:
   - PCI BAR0/2/5 bring-up, IP Discovery (`61/61` instances verified against Linux golden dump), RSMU/SMN access
   - PSP 13.0.0 (`sOS`, KM ring, TOC, SMC FW, TMR, non-PSP IP FW autoload), SMU 13.0.0 (`78.131.0`), IH 6.0 MSI
   - SDMA 6.0 (SDMA0 copy/trap + SDMA1 empty-ring idle), RS64 CP + Doorbells + MES 11.0 + KCQ0/KGQ0
-  - 4-level GFXHUB GPUVM (`VMID 1..7`) + `N48N` `IOUserClient` (selectors `0..8, 21, 99`, root-only telemetry selector `97`)
+  - 4-level GFXHUB GPUVM (96 VM contexts over hardware `VMID 1..7` with LRU steals; visible-VRAM BOs spill to a 2 GiB GTT budget when the 832 MiB pool is full) + `N48N` `IOUserClient` (selectors `0..8, 21, 99, 100`, root-only telemetry selector `97`)
   - `gfx_v11_0` GFX clock gating + SMU UCLK/FCLK pin + Linux DCHUBBUB watermarks (`~68 W` pinned default) and opt-in `b15` low-power idle (`-rdna3-lowpower`: `DET0=9` + `DAL TABLE_WATERMARKS` + DRAM stutter + UCLK/FCLK unpin + `SetFclkSwitchAllow(1)` + 200 ms kernel underflow watchdog → **`18.2 W` @ 1080p60**, **`19.2 W` @ 2560×1440 120 Hz**, 0 RPM fan, 42°C hotspot, 0 underflows)
   - Hardened DAL `0x09` stale hard-minimum release (`145 MHz` true DPM0 on idle/noscanout, `156 MHz` for `1080p60`, `521 MHz` for `1440p120`)
   - Per-VMID `SQ_CMD` soft GPU recovery (`VMID 1..7`, `CHECK_VMID`) recovering both latched VM faults and endless shaders in `~1.02 s` without crashing `WindowServer`

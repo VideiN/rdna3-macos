@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.15.1
+VERSION  = 0.15.2
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -144,6 +144,12 @@ $(BUILD)/rdna3_submit_test: tools/rdna3_submit_test.c tools/fd3_shader.h amd/n48
 	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_submit_test.c -framework IOKit \
 	    -framework CoreFoundation -o $@
 submit_test: $(BUILD)/rdna3_submit_test
+# task 033: 24 N48N connections (VM contexts) through the 7 hardware VMIDs, WRITE_DATA waves, no root needed
+$(BUILD)/rdna3_ctx_stress: tools/rdna3_ctx_stress.c amd/n48n_abi.h
+	@mkdir -p $(BUILD)
+	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_ctx_stress.c -framework IOKit \
+	    -framework CoreFoundation -o $@
+ctx_stress: $(BUILD)/rdna3_ctx_stress
 # task 031: VCN decode create / destroy through N48N in a user VMID (MMHUB), then GFX / compute (run with sudo)
 $(BUILD)/rdna3_vcn_test: tools/rdna3_vcn_test.c tools/fd3_shader.h amd/n48n_abi.h
 	@mkdir -p $(BUILD)
@@ -171,7 +177,7 @@ $(BUILD)/rdna3_telemetry: tools/rdna3_telemetry.c amd/n48n_abi.h
 	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_telemetry.c -framework IOKit -framework CoreFoundation -o $@
 fb_read: $(BUILD)/rdna3_fb_read
 telemetry: $(BUILD)/rdna3_telemetry
-.PHONY: submit_test fb_read telemetry
+.PHONY: submit_test ctx_stress fb_read telemetry
 # Phase 3.1 (task 019): SPIR-V headers (glslangValidator, committed) and the loader-free Vulkan test (macOS).
 # MESA_DIR provides include/vulkan only; the ICD is passed at run time (--icd).
 GLSLANG ?= glslangValidator

@@ -767,7 +767,19 @@ uint32_t RDNA3Graphics::uvmCtxAlloc()
 		h = i + 1;
 		break;
 	}
+	if (h) {
+		uint32_t live = 0;
+		for (uint32_t i = 0; i < kMaxVmCtx; i++)
+			live += vmCtx_[i].busy ? 1 : 0;
+		if (live > uvmCtxHigh_)
+			uvmCtxHigh_ = live;
+	} else {
+		uvmCtxFull_++;
+	}
 	IOLockUnlock(gpuLock_);
+	if (!h)
+		LOG("uvm: no VM context free (%u slots, high water %u, PT pool chunk %u of %u)", kMaxVmCtx, uvmCtxHigh_,
+		    ptPoolNext_, gpuvm::kPtChunks);
 	return h;
 }
 
@@ -788,14 +800,13 @@ uint32_t RDNA3Graphics::vmBind(uint32_t h)
 	using namespace gpuvm;
 	vmt::Ctx &c = vmCtx_[h - 1];
 	const uint64_t now = ++hwTick_;
-	if (c.hw) {
-		hwv_[c.hw - kFirstVmid].lastUse = now;
-		return c.hw;
-	}
-	int pick = -1;
-	for (int spin = 0; pick < 0; spin++) {
-		pick = pickVmid(hwv_, kNumVmids, uvmRetiredLocked());
-		if (pick >= 0)
+	// its own VMID (LRU touched), else a free or retired one (stolen from its owner); while every VMID holds unretired
+	// work, wait (bounded ~2 s) for the oldest to retire
+	uint32_t vmid = 0, victim = 0;
+	bool fresh = false;
+	for (int spin = 0;; spin++) {
+		vmid = vmidBind(hwv_, kNumVmids, h, &c.hw, uvmRetiredLocked(), now, &victim, &fresh);
+		if (vmid)
 			break;
 		if (spin > 40000) {
 			uvmBindTimeouts_++;
@@ -803,16 +814,12 @@ uint32_t RDNA3Graphics::vmBind(uint32_t h)
 		}
 		IODelay(50);
 	}
-	HwVmid &hv = hwv_[pick];
-	if (hv.ctx) {
-		vmCtx_[hv.ctx - 1].hw = 0;
+	if (victim && victim <= kMaxVmCtx) {   // its tables stay; it binds again (and is flushed) on its next use
+		vmCtx_[victim - 1].hw = 0;
 		uvmSteals_++;
 	}
-	hv.ctx = h;
-	hv.lastSeq = 0;
-	hv.lastUse = now;
-	const uint32_t vmid = kFirstVmid + (uint32_t)pick;
-	c.hw = vmid;
+	if (!fresh)
+		return vmid;
 	const VmidRegs &r = vmidRegs_[vmid];
 	const uint64_t root = c.phys;
 	wreg32Checked(r.baseLo, (uint32_t)pdeLocal(root));   // root in VRAM (local): phys | VALID
@@ -1063,6 +1070,18 @@ void RDNA3Graphics::uvmVramFree(uint64_t off, uint64_t size)
 
 void RDNA3Graphics::uvmGttAccount(int64_t delta) { OSAddAtomic64(delta, &uvmGttUsed_); }
 void RDNA3Graphics::uvmHostAccount(int64_t delta) { OSAddAtomic64(delta, &uvmHostUsed_); }
+bool RDNA3Graphics::uvmGttReserve(uint64_t size)
+{
+	for (;;) {
+		const SInt64 cur = uvmGttUsed_;
+		if (!gpuvm::gttFits((uint64_t)cur, size)) {
+			OSIncrementAtomic64(&uvmGttRefused_);
+			return false;
+		}
+		if (OSCompareAndSwap64((UInt64)cur, (UInt64)cur + size, (volatile UInt64 *)&uvmGttUsed_))
+			return true;
+	}
+}
 bool RDNA3Graphics::uvmHostReserve(uint64_t size)
 {
 	for (;;) {
@@ -1249,7 +1268,7 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	for (uint32_t i = 0; i < kMaxVmCtx; i++)
 		if (vmCtx_[i].busy) { live++; tables += vmCtx_[i].used; }
 	for (uint32_t i = 0; i < gpuvm::kNumVmids; i++) hw[i] = hwv_[i].ctx;
-	const uint32_t granUsed = gran_->used, granHigh = gran_->highWater, chunks = ptPoolNext_;
+	const uint32_t granUsed = gran_->used, granHigh = gran_->highWater, chunks = ptPoolNext_, ctxHigh = uvmCtxHigh_;
 	const uint32_t kcqSubmits = uq_[0].submits, kgqSubmits = uq_[1].submits;
 	const uint64_t kcqW = kcqRing_.wptr, kgqW = kgqRing_.wptr;
 	uint32_t cntlAfter[8];
@@ -1263,11 +1282,17 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	dNum(d, "kcq_wptr", kcqW, 64);
 	dNum(d, "kgq_wptr", kgqW, 64);
 	dNum(d, "contexts_live", live);
+	dNum(d, "contexts_high_water", ctxHigh);
+	dNum(d, "max_contexts", kMaxVmCtx);
 	dNum(d, "pt_tables_live", tables);
 	dNum(d, "pt_chunks_allocated", chunks);
+	dNum(d, "pt_chunks_total", gpuvm::kPtChunks);
 	dNum(d, "vram_granules_used", granUsed);
 	dNum(d, "vram_granules_high_water", granHigh);
 	dNum(d, "gtt_used", uvmGttUsed(), 64);
+	dNum(d, "gtt_cap", gpuvm::kGttCap, 64);
+	dNum(d, "gtt_refused", (uint64_t)uvmGttRefused_, 64);
+	dNum(d, "vis_to_gtt_fallbacks", (uint64_t)uvmVisSpills_, 64);
 	dNum(d, "host_pinned_bytes", uvmHostUsed(), 64);
 	dNum(d, "host_pinned_max", gpuvm::kHostPinCap, 64);
 	dNum(d, "fb_reads", (uint64_t)fbReads_, 64);
@@ -1279,6 +1304,7 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	dNum(d, "client_leaks", (uint32_t)uvmLeaks_);
 	dNum(d, "client_refused", (uint32_t)uvmRefused_);
 	dNum(d, "ctx_retired_not_idle", uvmCtxRetired_);
+	dNum(d, "ctx_alloc_failures", uvmCtxFull_);
 	dNum(d, "vm_reg_writes", uvmRegWrites_);
 	dNum(d, "tlb_flushes", uvmTlbFlushes_);
 	dNum(d, "tlb_timeouts", uvmTlbTimeouts_);

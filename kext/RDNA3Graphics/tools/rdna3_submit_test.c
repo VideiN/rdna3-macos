@@ -7,7 +7,7 @@
 // WRITE_DATA encoding and the FD-3 compute shader (tools/fd3_shader.h, its fd3ok form). Changes: the service is
 // RDNA3Graphics, the fault-default / recovery probes are gone, VRAM BOs, both queues, five numbered tests.
 //
-//   1  HELLO (ABI 1.12) / QUERYINFO: kext build 1501 (0.15.1), ring 2048 dw, vram_vis_total 832 MiB, vram_hi 0, NATIVE_BOOT
+//   1  HELLO (ABI 1.12) / QUERYINFO: kext build 1502 (0.15.2), ring 2048 dw, vram_vis_total 832 MiB, vram_hi 0, NATIVE_BOOT
 //   2  GTT IB with WRITE_DATA 0x5EED0001 into a GTT BO, on KCQ0 (compute)
 //   3  a VRAM BO at VA 0x800100000000 (canonical 0xFFFF800100000000) holding the IB and its target: WRITE_DATA on
 //      KCQ0 (0x5EED0002) and on KGQ0 (0x5EED0012); the 48-bit form of the VA is refused (not canonical)
@@ -230,7 +230,7 @@ static int test1(struct phxn_info *base)
 	       (unsigned long long)hout[1], (unsigned long long)hout[2], (unsigned long long)hout[3]);
 	EXPECT(!kr, "HELLO");
 	EXPECT(hout[0] == (PHXN_ABI_VERSION | ((uint64_t)PHXN_ABI_MINOR << 16)), "abi");
-	EXPECT(hout[1] == 1501, "kext build");
+	EXPECT(hout[1] == 1502, "kext build");
 	EXPECT(hout[2] == PHXN_MAX_IBS, "max_ibs");
 	uint64_t bad[2] = {2, 0};
 	hn = 4;
@@ -249,7 +249,7 @@ static int test1(struct phxn_info *base)
 	       (unsigned long long)(inf.gtt_cap >> 20), (unsigned long long)(inf.pt_used >> 10),
 	       (unsigned long long)(inf.pt_cap >> 10), (unsigned long long)inf.seq_retired,
 	       (unsigned long long)inf.seq_emitted, inf.flags, inf.vmid);
-	EXPECT(inf.abi_version == PHXN_ABI_VERSION && inf.kext_build == 1501, "info abi / build");
+	EXPECT(inf.abi_version == PHXN_ABI_VERSION && inf.kext_build == 1502, "info abi / build");
 	EXPECT(inf.ring_size_dw == 2048, "ring_size_dw");
 	EXPECT(inf.vram_vis_total == 832ull << 20, "vram_vis_total");
 	EXPECT(inf.vram_hi_total == 0 && inf.vram_hi_free == 0, "vram_hi");
