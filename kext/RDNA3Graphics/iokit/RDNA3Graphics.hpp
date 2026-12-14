@@ -38,6 +38,8 @@
 #include "amd/dcn32_dpwatch.hpp"
 #include "amd/dcn32_lowpower.hpp"
 #include "amd/dcn32_scanout.hpp"
+#include "amd/mmhub3.hpp"
+#include "amd/vcn4.hpp"
 #include "amd/vbios_obj.hpp"
 #include "amd/gfx11_cg.hpp"
 #include "amd/gfx11_cp.hpp"
@@ -79,6 +81,9 @@ public:
 	IOReturn uvmMapVram(uint32_t h, uint64_t va, uint64_t vramOff, uint64_t size, uint32_t vmFlags);
 	IOReturn uvmUnmap(uint32_t h, uint64_t va, uint64_t size);
 	IOReturn uvmSubmit(uint32_t h, bool gfx, const rdna3::gpuvm::Ib *ibs, uint32_t n, uint64_t *seq, uint32_t *vmid);
+	// task 031: N48N SUBMIT ip_type AMDGPU_HW_IP_VCN_ENC (7) -> VCN0 unified ring; kIOReturnNotReady when VCN is off / stuck
+	IOReturn uvmSubmitVcn(uint32_t h, const rdna3::gpuvm::Ib *ibs, uint32_t n, uint64_t *seq, uint32_t *vmid);
+	bool vcnReady() const { return vcnRunning_ && !vcnStuck_; }
 	uint64_t uvmRetired();                                    // every seqno <= this has finished
 	uint64_t uvmEmitted();
 	uint32_t uvmVmidOf(uint32_t h);                           // hardware VMID bound to the context, 0 = none
@@ -200,6 +205,38 @@ private:
 	uint64_t recLastAddr_ = 0, recStallRetired_ = ~0ull, recStallSinceNs_ = 0, recActedRetired_ = ~0ull,
 	         recLastRetired_[2] = {0, 0};
 	uint64_t readQueueFence(uint32_t qi);
+	// ---- task 031: VCN 4.0 instance 0 + MMHUB 3.0 user VM (iokit/RDNA3Vcn4.cpp), opt-in -rdna3-vcn ----
+	void runVcn();                          // after runSmuPin, before runDcn32
+	void vcnStop(const char *why);          // shutdown order step 1: drain, stop_dpg, PowerDownVcn(0) (idempotent)
+	void mmhubRestore(const char *why);     // shutdown order: LAST (after the Stage E teardown / DAL release)
+	void mmhubBind(uint32_t vmid, uint64_t rootPde);   // gpuLock_ held; only while mmhubOn_
+	bool mmhubFlush(uint32_t vmid);                    // gpuLock_ held; false (and VCN stuck) on an ACK timeout
+	uint64_t readVcnFence();                            // gpuLock_ held; 64-bit view of the 32-bit VCN fence
+	void vcnPublish(const char *when);
+	void vcnMarkStuck(const char *why);
+	rdna3::RegIo vcnIo();
+	bool vcnAllow(uint32_t dw);
+	static uint32_t vcnIoRead(void *ctx, uint32_t dw);
+	static void vcnIoWrite(void *ctx, uint32_t dw, uint32_t v);
+	static int vcnHookPsp(void *ctx, uint32_t fwType, const uint8_t *data, uint32_t len);
+	static int vcnHookSmu(void *ctx, bool up);
+	static constexpr unsigned kVcnMaxAllow = 160;
+	uint32_t vcnAllow_[kVcnMaxAllow] = {};
+	unsigned vcnAllowN_ = 0;
+	uint32_t vcnRefused_ = 0, vcnRegWrites_ = 0;
+	rdna3::vcn4::Engine vcn_{};
+	rdna3::mmhub3::Regs mmRegs_{};
+	rdna3::mmhub3::Saved mmSaved_{};
+	rdna3::mmhub3::Report mmRep_{};
+	rdna3::gpuvm::Track vcnTr_{};
+	bool vcnWanted_ = false, vcnRunning_ = false, vcnStuck_ = false, vcnProps_ = false, mmhubOn_ = false;
+	const char *vcnState_ = "disabled";
+	const char *vcnWhy_ = "";
+	uint64_t vcnStageOff_ = 0;
+	uint32_t vcnSubmits_ = 0, vcnRingTestsOk_ = 0, vcnIbTestsOk_ = 0, vcnSpaceWaits_ = 0, vcnStopRc_ = 0;
+	uint32_t mmhubFaultStatus_ = 0, mmhubFaultAddrLo_ = 0, mmhubFaultAddrHi_ = 0;
+	int vcnPspRc_[2] = {1, 1}, vcnSmuRc_[2] = {1, 1};
+	uint32_t vcnPspResp_[2] = {0, 0}, vcnPspWaitUs_[2] = {0, 0}, vcnSmuUs_[2] = {0, 0};
 	bool poolZero(uint64_t off, uint32_t len);           // PT / BO pools only (checkCpuWrite pools + inPtPool/inBoPool)
 	IOReturn uvmMapCommon(uint32_t h, uint64_t va, uint64_t size, bool vram, IOMemoryDescriptor *md, uint64_t off,
 	                      uint32_t vmFlags);

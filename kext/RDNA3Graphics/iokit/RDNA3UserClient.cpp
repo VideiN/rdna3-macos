@@ -24,7 +24,7 @@ OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 1400;   // 0.14.0
+constexpr uint32_t kKextBuild = 1500;   // 0.15.0
 constexpr uint64_t kRecoverGraceNs = 250000000ull;   // task 029: after a soft recovery, up to 250 ms more for the target
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 // task 029 (d1): a waiter checks the stall clock this often while it waits, so the recovery fires near the 1 s
@@ -698,9 +698,13 @@ IOReturn IOAccelRDNA3NativeClient::doSubmit(IOExternalMethodArguments *a)
 	for (uint32_t i = 0; i < h.num_ibs; i++) {
 		phxn_cs_ib ib;
 		bcopy(in + sizeof(h) + i * sizeof(ib), &ib, sizeof(ib));
-		if (ib._pad || (ib.ip_type != PHX_AMDGPU_HW_IP_GFX && ib.ip_type != PHX_AMDGPU_HW_IP_COMPUTE) ||
+		if (ib._pad ||
+		    (ib.ip_type != PHX_AMDGPU_HW_IP_GFX && ib.ip_type != PHX_AMDGPU_HW_IP_COMPUTE &&
+		     ib.ip_type != PHX_AMDGPU_HW_IP_VCN_ENC) ||
 		    ib.ip_instance != 0 || ib.ring != 0)
 			return kIOReturnBadArgument;
+		if (ib.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC && (ib.flags || h.num_ibs > vcn4::kMaxFrameIbs))
+			return kIOReturnBadArgument;   // task 031: no IB flags on the VCN unified queue, at most 4 IBs a frame
 		if (i == 0) ip0 = ib.ip_type;
 		else if (ib.ip_type != ip0)
 			return kIOReturnBadArgument;   // one engine per submission
@@ -735,7 +739,9 @@ IOReturn IOAccelRDNA3NativeClient::doSubmit(IOExternalMethodArguments *a)
 		flushGtt();
 	uint64_t seq = 0;
 	uint32_t vmid = 0;
-	const IOReturn r = owner_->uvmSubmit(vmCtx_, ip0 == PHX_AMDGPU_HW_IP_GFX, ibs, h.num_ibs, &seq, &vmid);
+	const IOReturn r = ip0 == PHX_AMDGPU_HW_IP_VCN_ENC
+	                       ? owner_->uvmSubmitVcn(vmCtx_, ibs, h.num_ibs, &seq, &vmid)   // task 031: NotReady if VCN off / stuck
+	                       : owner_->uvmSubmit(vmCtx_, ip0 == PHX_AMDGPU_HW_IP_GFX, ibs, h.num_ibs, &seq, &vmid);
 	if (r != kIOReturnSuccess)
 		return r;
 	lastSeq_ = seq;

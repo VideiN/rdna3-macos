@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.14.0
+VERSION  = 0.15.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -17,7 +17,7 @@ SOS_BIN  = $(FW)/psp_13_0_0_sos.bin
 SMU_BIN  = $(FW)/smu_13_0_0.bin
 # Phase 2.2 autoload set (gfx_ucode.hpp FileId order): file name -> C symbol rdna3_fw_<name with . and - as _>
 GFX_FW   = sdma_6_0_0 gc_11_0_0_pfp gc_11_0_0_me gc_11_0_0_mec gc_11_0_0_mes_2 gc_11_0_0_mes1 gc_11_0_0_imu \
-           gc_11_0_0_rlc dcn_3_2_0_dmcub
+           gc_11_0_0_rlc dcn_3_2_0_dmcub vcn_4_0_0
 GFX_OBJS = $(GFX_FW:%=$(BUILD)/obj/gen/%_fw.o)
 GEN      = $(BUILD)/gen
 .DEFAULT_GOAL := all
@@ -25,7 +25,8 @@ GEN      = $(BUILD)/gen
 SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp amd/smu13_dal.cpp amd/gfx11_recover.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
            amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/gfx11_cp.cpp amd/mes11.cpp amd/gpuvm.cpp \
            iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp amd/dcn32_lowpower.cpp iokit/RDNA3Dcn32.cpp iokit/RDNA3LowPower.cpp \
-           iokit/RDNA3FBSquatter.cpp iokit/RDNA3SmuPin.cpp iokit/RDNA3GfxCg.cpp amd/gfx11_cg.cpp
+           iokit/RDNA3FBSquatter.cpp iokit/RDNA3SmuPin.cpp iokit/RDNA3GfxCg.cpp amd/gfx11_cg.cpp \
+           amd/vcn4.cpp amd/mmhub3.cpp iokit/RDNA3Vcn4.cpp
 SRCS_C   = iokit/kmod_info.c
 OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
            $(BUILD)/obj/gen/smu_13_0_0_fw.o $(GFX_OBJS)
@@ -126,6 +127,13 @@ REC_SRCS = tools/test_recover.cpp amd/gfx11_recover.cpp
 $(BUILD)/test_recover: $(REC_SRCS) amd/gfx11_recover.hpp amd/gpuvm.hpp amd/hwio.hpp
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(REC_SRCS) -o $@
+# task 031: VCN 4.0 + MMHUB 3.0 (headers vendored in third_party/amdgpu-headers)
+AMDGPU_HDRS ?= ../../third_party/amdgpu-headers
+VCN_BIN   = $(FW)/vcn_4_0_0.bin
+VCN_SRCS = tools/test_vcn.cpp amd/vcn4.cpp amd/mmhub3.cpp amd/smu13.cpp
+$(BUILD)/test_vcn: $(VCN_SRCS) amd/vcn4.hpp amd/mmhub3.hpp amd/gpuvm.hpp amd/cp_layout.hpp amd/smu13.hpp amd/hwio.hpp amd/gfx11_cp.hpp
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(HOSTFLAGS) $(VCN_SRCS) -o $@
 VM_SRCS = tools/test_vm.cpp amd/gpuvm.cpp amd/gfx11_cp.cpp
 $(BUILD)/test_vm: $(VM_SRCS) amd/gpuvm.hpp amd/vm_tables.hpp amd/n48n_abi.h $(CP_HDRS)
 	@mkdir -p $(BUILD)
@@ -136,6 +144,13 @@ $(BUILD)/rdna3_submit_test: tools/rdna3_submit_test.c tools/fd3_shader.h amd/n48
 	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_submit_test.c -framework IOKit \
 	    -framework CoreFoundation -o $@
 submit_test: $(BUILD)/rdna3_submit_test
+# task 031: VCN decode create / destroy through N48N in a user VMID (MMHUB), then GFX / compute (run with sudo)
+$(BUILD)/rdna3_vcn_test: tools/rdna3_vcn_test.c tools/fd3_shader.h amd/n48n_abi.h
+	@mkdir -p $(BUILD)
+	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_vcn_test.c -framework IOKit \
+	    -framework CoreFoundation -o $@
+vcn_test: $(BUILD)/rdna3_vcn_test
+.PHONY: vcn_test
 # task 029 (W4): live fault injection + SQ_CMD soft recovery (run with sudo)
 $(BUILD)/rdna3_recover_test: tools/rdna3_recover_test.c tools/fd3_shader.h amd/n48n_abi.h
 	@mkdir -p $(BUILD)
@@ -200,7 +215,7 @@ mtl_probe: $(BUILD)/rdna3_mtl_probe
 metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosurface_test
 .PHONY: msl_test mtl_probe metal_tests
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma $(BUILD)/test_cg \
-      $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover
+      $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover $(BUILD)/test_vcn
 	python3 tools/check_infoplist.py Info.plist
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
 	./$(BUILD)/test_gfx $(FW)
@@ -211,6 +226,7 @@ test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_
 	./$(BUILD)/test_mes
 	./$(BUILD)/test_vm $(GC_OFFSET_H) $(SMUIO_OFFSET_H)
 	./$(BUILD)/test_recover $(GC_OFFSET_H)
+	./$(BUILD)/test_vcn $(AMDGPU_HDRS) $(VCN_BIN) $(FW)
 	./$(BUILD)/test_dcn $(DCN_OFFSET_H) $(SMUIO_OFFSET_H) $(NBIO_OFFSET_H) $(DMCUB_BIN)
 	./$(BUILD)/test_discovery $(GOLDEN)
 	./$(BUILD)/test_discovery $(GOLDEN) --emit > $(BUILD)/emit_selftest.log

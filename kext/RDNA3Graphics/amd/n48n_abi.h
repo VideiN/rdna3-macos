@@ -116,6 +116,7 @@ N48N_STATIC_ASSERT(sizeof(struct rdna3_smu_sample) == RDNA3_SMU_SAMPLE_SIZE, "sm
 #define PHXN_INFO_HUNG         (1u << 0)
 #define PHXN_INFO_S1B_POSITIVE (1u << 1)
 #define PHXN_INFO_NATIVE_BOOT  (1u << 2)
+#define PHXN_INFO_VCN          (1u << 3)   /* task 031: VCN0 unified ring up (-rdna3-vcn); SUBMIT ip_type 7 accepted */
 
 /* BoCreate scalar out [3] */
 #define PHXN_PLACED_CPU_MAPPABLE (1u << 0)
@@ -146,6 +147,7 @@ N48N_STATIC_ASSERT(sizeof(struct rdna3_smu_sample) == RDNA3_SMU_SAMPLE_SIZE, "sm
 #define PHX_AMDGPU_CTX_OP_QUERY_STATE2 4u
 #define PHX_AMDGPU_HW_IP_GFX 0u
 #define PHX_AMDGPU_HW_IP_COMPUTE 1u
+#define PHX_AMDGPU_HW_IP_VCN_ENC 7u   /* task 031: VCN 4.0 unified queue (decode / encode IBs), ip_instance 0, ring 0 */
 #define PHX_AMDGPU_IB_FLAG_CE                     (1u << 0)
 #define PHX_AMDGPU_IB_FLAG_PREAMBLE               (1u << 1)
 #define PHX_AMDGPU_IB_FLAG_PREEMPT                (1u << 2)

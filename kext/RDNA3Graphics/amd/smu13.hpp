@@ -35,6 +35,8 @@ constexpr uint32_t kMsgSetToolsDramAddrHigh = 0x10;
 constexpr uint32_t kMsgSetToolsDramAddrLow = 0x11;
 constexpr uint32_t kMsgTransferTableSmu2Dram = 0x12;
 constexpr uint32_t kMsgDisallowGfxOff = 0x29;
+constexpr uint32_t kMsgPowerUpVcn = 0x2A;     // task 031, smu_v13_0_0_ppsmc.h PPSMC_MSG_PowerUpVcn
+constexpr uint32_t kMsgPowerDownVcn = 0x2B;   // task 031, PPSMC_MSG_PowerDownVcn
 constexpr uint32_t kMsgRunDcBtc = 0x36;
 // Task 026 Stage R (answer 026-3 R-a / R-b / R-f): clock pins, the PCIe freeze and the metrics read, main mailbox
 // only (smu_v13_0_0_ppsmc.h). sendPinMsg() only.
@@ -99,6 +101,10 @@ int sendPinMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param,
 // dcn32_update_clocks when the display can take a p-state switch). Only these two parameters.
 bool isUnpinAllowed(uint32_t msg, uint32_t param);
 int sendUnpin(const RegIo &io, const Mailbox &mb, uint32_t clk, uint32_t timeoutUs, MsgResult *r);
+// task 031 (VCN 4.0 instance 0): PowerUpVcn / PowerDownVcn with argument 0 only (instance 0; smu_v13_0_set_vcn_enable
+// sends inst << 16, Vermilion vcn_up.sh sends 0). VCN1, the JPEG messages and any other argument are refused.
+bool isVcnAllowed(uint32_t msg, uint32_t param);
+int sendVcnPower(const RegIo &io, const Mailbox &mb, bool up, uint32_t timeoutUs, MsgResult *r);
 // the re-pin: SetHardMinByFreq(UCLK or FCLK, MHz != 0) through the Stage R rule (isPinAllowed)
 inline int sendRepin(const RegIo &io, const Mailbox &mb, uint32_t clk, uint32_t mhz, uint32_t timeoutUs, MsgResult *r)
 {

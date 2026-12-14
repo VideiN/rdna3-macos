@@ -167,6 +167,7 @@ bool RDNA3Graphics::start(IOService *provider)
 		runUserVm();       // GFXHUB VMIDs 1..7, PT / BO pools, KCQ0 / KGQ0 handed to the N48N user client
 		runGfxCg();        // task 026 answer 5 R-CG2: GFX clock gating (GC idle after CP / MES / user VM init)
 		runSmuPin();       // task 026 Stage R: UCLK / FCLK hard min = max, PCIe freeze (Stage E needs it)
+		runVcn();          // task 031: opt-in -rdna3-vcn: MMHUB user VM + VCN0 (default: RDNA3Vcn4 "disabled", 0 access)
 		runDcn32();        // task 023: DCN 3.2 survey (read-only) -> VBIOS -> DMUB -> HPD / AUX / DDC
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
@@ -226,6 +227,10 @@ void RDNA3Graphics::stop(IOService *provider)
 	if (lpProps_) {
 		lpProps_ = false;
 		removeProperty("RDNA3LowPower");
+	}
+	if (vcnProps_) {   // task 031: VCN stopped and MMHUB restored by dcnStop() -> dcnScanoutOff() above
+		vcnProps_ = false;
+		removeProperty("RDNA3Vcn4");
 	}
 	if (dpwProps_) {   // task 029 (D2): the watch was stopped by dcnStop() above
 		dpwProps_ = false;

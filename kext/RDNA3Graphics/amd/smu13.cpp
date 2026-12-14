@@ -150,6 +150,17 @@ int sendUnpin(const RegIo &io, const Mailbox &mb, uint32_t clk, uint32_t timeout
 	return sendCore(io, mb, kMsgSetHardMinByFreq, param, timeoutUs, r, false, isUnpinAllowed(kMsgSetHardMinByFreq, param));
 }
 
+bool isVcnAllowed(uint32_t msg, uint32_t param)
+{
+	return (msg == kMsgPowerUpVcn || msg == kMsgPowerDownVcn) && param == 0;
+}
+
+int sendVcnPower(const RegIo &io, const Mailbox &mb, bool up, uint32_t timeoutUs, MsgResult *r)
+{
+	const uint32_t msg = up ? kMsgPowerUpVcn : kMsgPowerDownVcn;
+	return sendCore(io, mb, msg, 0, timeoutUs, r, false, isVcnAllowed(msg, 0));
+}
+
 FwStatus checkFwStatus(const RegIo &io, uint32_t smnAddr, uint32_t timeoutUs)
 {
 	FwStatus f{};

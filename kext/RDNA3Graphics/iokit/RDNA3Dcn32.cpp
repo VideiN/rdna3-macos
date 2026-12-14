@@ -1143,10 +1143,13 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 
 void RDNA3Graphics::dcnScanoutOff(const char *why)
 {
+	vcnStop(why);   // task 031 (answer Q2): VCN drained, stop_dpg, PowerDownVcn(0) first
 	lpStop(why);    // task 030: low-power watchdog drained, stutter forced off, FCLK switch off, UCLK / FCLK re-pinned
 	dpwStop(why);   // task 029 (D2): the watch timer cancelled and drained before anything is torn down
-	if (!scanLive_ || !scanRep_ || !dcnRegs_)
+	if (!scanLive_ || !scanRep_ || !dcnRegs_) {
+		mmhubRestore(why);   // task 031: last
 		return;
+	}
 	scanLive_ = false;
 	const dcn32::Regs &R = *dcnRegs_;
 	const RegIo io = makeIo();
@@ -1159,6 +1162,7 @@ void RDNA3Graphics::dcnScanoutOff(const char *why)
 	    why, scanout::rcName(rc), scanRep_->downStage, scanRep_->downWrites, scanRep_->downBad,
 	    dplink::rcName(scanRep_->off.rc), scanRep_->off.disableSent, scanRep_->off.power);
 	dalRelease(why);   // task 027: the hard minimums go only after the pipe is dark
+	mmhubRestore(why);   // task 031 (answer Q2): MMHUB restored last
 }
 
 // ---- task 027: DISPCLK / DPPCLK through the DAL mailbox (amd/smu13_dal) ----------------------------------------

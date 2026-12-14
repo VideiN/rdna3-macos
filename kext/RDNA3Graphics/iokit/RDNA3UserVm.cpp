@@ -686,6 +686,9 @@ bool RDNA3Graphics::vmFlushTlb(uint32_t vmid)
 	}
 	if (us > uvmTlbMaxUs_)
 		uvmTlbMaxUs_ = us;
+	// task 031 (answer Q6): MMHUB engine 17 on every bind / map / unmap / PT update while the MMHUB VM is enabled
+	if (mmhubOn_ && !mmhubFlush(vmid))
+		acked = false;
 	return acked;
 }
 
@@ -707,6 +710,11 @@ uint64_t RDNA3Graphics::uvmRetiredLocked()
 		if (!uq_[qi].ready || uq_[qi].tr.head == uq_[qi].tr.tail)
 			continue;
 		const uint64_t x = gpuvm::trackRetiredUpTo(uq_[qi].tr, readQueueFence(qi), gSeq_);
+		if (x < r)
+			r = x;
+	}
+	if (vcnWanted_ && vcnTr_.head != vcnTr_.tail) {   // task 031: the VCN0 unified ring
+		const uint64_t x = gpuvm::trackRetiredUpTo(vcnTr_, readVcnFence(), gSeq_);
 		if (x < r)
 			r = x;
 	}
@@ -818,6 +826,7 @@ uint32_t RDNA3Graphics::vmBind(uint32_t h)
 	uvmCtxCntlAfter_[vmid] = rreg32(r.cntl);
 	uvmRegWrites_ += 7;
 	uvmBinds_++;
+	mmhubBind(vmid, pdeLocal(root));   // task 031: the MMHUB mirror (no access unless -rdna3-vcn enabled the MMHUB)
 	vmFlushTlb(vmid);
 	return vmid;
 }
@@ -1175,7 +1184,8 @@ void RDNA3Graphics::uvmFillInfo(phxn_info *inf)
 	inf->va_high_last = gpuvm::kVaHighLast;
 	inf->max_bos = PHXN_MAX_BOS;
 	inf->fence_slots = PHXN_FENCE_SLOTS;
-	inf->flags = PHXN_INFO_NATIVE_BOOT | (uvmFaultDw_ && rreg32(uvmFaultDw_) ? PHXN_INFO_HUNG : 0u);
+	inf->flags = PHXN_INFO_NATIVE_BOOT | (uvmFaultDw_ && rreg32(uvmFaultDw_) ? PHXN_INFO_HUNG : 0u) |
+	             (vcnReady() ? PHXN_INFO_VCN : 0u);
 }
 
 // READREGS: admin only (IOAccelRDNA3NativeClient) and only these read-only dwords.
@@ -1185,7 +1195,9 @@ IOReturn RDNA3Graphics::uvmReadRegs(uint32_t first, uint32_t count, uint32_t *ou
 		return kIOReturnNotReady;
 	const uint32_t allowed[] = {uvmGrbmStatusDw_, uvmCpStatDw_, uvmRlcStatDw_, uvmFaultCntlDw_, uvmFaultDw_,
 	                            uvmDw_[4] /* FAULT_ADDR_LO32 */, uvmDw_[5] /* FAULT_ADDR_HI32 */, uvmDw_[9] /* GB_ADDR_CONFIG */,
-	                            uvmDw_[3] /* GCVM_L2_STATUS */};
+	                            uvmDw_[3] /* GCVM_L2_STATUS */,
+	                            // task 031: MMVM_L2_PROTECTION_FAULT_STATUS / ADDR_LO32 / ADDR_HI32 (0 unless -rdna3-vcn)
+	                            mmRegs_.faultStatus, mmRegs_.faultAddrLo, mmRegs_.faultAddrHi};
 	for (uint32_t i = 0; i < count; i++) {
 		bool ok = gpuvm::tscWindow(tscUpperDw_, first + i, 1);
 		for (uint32_t a : allowed) ok |= a && a == first + i;
@@ -1290,6 +1302,8 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	dNum(d, "refused_writes", refusedWrites_);
 	setProperty("RDNA3UserVm", d);
 	d->release();
+	if (vcnWanted_)   // task 031: the VCN / MMHUB counters (vcn_submits, mmhub_flushes, ...) refresh with the user VM
+		vcnPublish(when);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

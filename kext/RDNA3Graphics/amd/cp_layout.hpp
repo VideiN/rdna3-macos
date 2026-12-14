@@ -114,6 +114,19 @@ static_assert(inArena(kDmubLo, kDmubHi - kDmubLo) && kDmubLo >= kSysDefaultPage 
 static_assert(kDmubHi - kDmubLo <= 4ull << 20 && kDmubLo % kPage == 0 && kDmubHi % kPage == 0, "DMUB 4 MiB, paged");
 static_assert(checkCpuWrite(kDmubLo, kDmubHi - kDmubLo, 0x40000000ull) == kWinOk, "DMUB windows CPU-writable");
 
+// task 031 (answer 031 Q4): VCN0 area (ring, fences, decode test IBs / messages, VCPU stack + context, fw_shared),
+// [76, 80) MiB of the arena, MC = fb_start + offset (VMID 0)
+constexpr uint64_t kVcnLo = 0x04C00000ull, kVcnSize = 0xB1000ull, kVcnHi = kVcnLo + kVcnSize;
+static_assert(inArena(kVcnLo, kVcnSize) && kVcnLo >= kDmubHi && kVcnHi <= kArenaHi && kVcnLo % 0x10000 == 0,
+              "VCN0 area inside the arena, after DMUB");
+static_assert(!overlaps(kVcnLo, kVcnHi, kForbidLowLo, kForbidLowHi) && !overlaps(kVcnLo, kVcnHi, kForbidTmrLo, kForbidTmrHi) &&
+              !overlaps(kVcnLo, kVcnHi, kWin1Lo, kWin1Hi) && !overlaps(kVcnLo, kVcnHi, kArenaLo, kUsedHi) &&
+              !overlaps(kVcnLo, kVcnHi, kSysDefaultPage, kSysDefaultPage + kPage) &&
+              !overlaps(kVcnLo, kVcnHi, kDmubLo, kDmubHi) && !overlaps(kVcnLo, kVcnHi, kPtPoolLo, kPtPoolHi) &&
+              !overlaps(kVcnLo, kVcnHi, kBoPoolLo, kBoPoolHi) && !overlaps(kVcnLo, kVcnHi, kFbLo, kFbHi),
+              "VCN0 area disjoint from every other region");
+static_assert(checkCpuWrite(kVcnLo, kVcnSize, 0x40000000ull) == kWinOk, "VCN0 area CPU-writable");
+
 constexpr bool blockOk(const Block &b)
 {
 	return inArena(b.ring, kRingSize) && (b.ring & 0xff) == 0 && b.ring + kRingSize <= b.wb &&
