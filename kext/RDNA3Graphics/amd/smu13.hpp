@@ -95,6 +95,15 @@ int sendSetupMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t para
 // TransferTableSmu2Dram(TABLE_SMU_METRICS). Never anything else (no DAL mailbox: this is the MP1 main mailbox).
 bool isPinAllowed(uint32_t msg, uint32_t param);
 int sendPinMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r);
+// task 030 (b15 low power): SetHardMinByFreq(UCLK or FCLK, 0) = the PMFW default (Vermilion uclk.sh unpin, Linux
+// dcn32_update_clocks when the display can take a p-state switch). Only these two parameters.
+bool isUnpinAllowed(uint32_t msg, uint32_t param);
+int sendUnpin(const RegIo &io, const Mailbox &mb, uint32_t clk, uint32_t timeoutUs, MsgResult *r);
+// the re-pin: SetHardMinByFreq(UCLK or FCLK, MHz != 0) through the Stage R rule (isPinAllowed)
+inline int sendRepin(const RegIo &io, const Mailbox &mb, uint32_t clk, uint32_t mhz, uint32_t timeoutUs, MsgResult *r)
+{
+	return sendPinMsg(io, mb, kMsgSetHardMinByFreq, (clk << 16) | (mhz & 0xffffu), timeoutUs, r);
+}
 // skipPrePoll: only for the first message after the PSP loaded the PMFW (SMU_FW_INIT).
 int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r,
             bool skipPrePoll = false);

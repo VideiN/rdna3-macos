@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // RDNA3Graphics — task 027 (answer 027 Q1): the hardened DAL -> PMFW mailbox, for exactly one message:
-// DALSMC_MSG_SetHardMinByFreq (0x09) on PPCLK_DISPCLK (8) / PPCLK_DPPCLK (9). Nothing else can be sent.
+// DALSMC_MSG_SetHardMinByFreq (0x09) on PPCLK_DISPCLK (8) / PPCLK_DPPCLK (9); task 030 adds the WATERMARKS table hand-off
+// (0x05 / 0x06 to one validated address, 0x08 TABLE_WATERMARKS) and SetFclkSwitchAllow (0x11, 0 / 1). Nothing else.
 //
 // Why: Stage R + R-CG let PMFW drop DISPCLK / DPPCLK to DPM0 (DENTIST DID 0x40 = 4300 / 16 = 268.75 MHz, task 027 q0);
 // a 497.75 MHz pixel clock (2560x1440 @ 119.998 Hz) needs both >= ~505 MHz. Upstream Linux raises them through this
@@ -29,7 +30,13 @@ constexpr uint32_t kMsgDw = 0x1628A, kArgDw = 0x16273, kRespDw = 0x16274;
 // MP1 segment-0 local offsets (MP1 seg0 base 0x16000 on Navi 31)
 constexpr uint32_t kMsgLocal = 0x028A, kArgLocal = 0x0273, kRespLocal = 0x0274;
 
-constexpr uint32_t kMsgSetHardMinByFreq = 0x09;      // DALSMC_MSG_SetHardMinByFreq: the only allowed message
+constexpr uint32_t kMsgSetHardMinByFreq = 0x09;      // DALSMC_MSG_SetHardMinByFreq (DISPCLK / DPPCLK)
+// task 030 (b15 low power): the WATERMARKS table hand-off and the FCLK switch permission (dalsmc.h), nothing else
+constexpr uint32_t kMsgSetDalDramAddrHigh = 0x05;    // only (State.wmMc >> 32)
+constexpr uint32_t kMsgSetDalDramAddrLow = 0x06;     // only (uint32_t)State.wmMc, 4 KiB aligned
+constexpr uint32_t kMsgTransferTableDram2Smu = 0x08; // only TABLE_WATERMARKS
+constexpr uint32_t kMsgSetFclkSwitchAllow = 0x11;    // only FCLK_SWITCH_DISALLOW (0) / FCLK_SWITCH_ALLOW (1)
+constexpr uint32_t kTableWatermarks = 2;             // dcn32_smu13_driver_if.h TABLE_WATERMARKS
 constexpr uint32_t kMsgSetAlwaysWaitDmcubResp = 0x14;   // NEVER sent (hazard H3); named only for the refusal test
 static_assert(kMsgSetHardMinByFreq != kMsgSetAlwaysWaitDmcubResp, "0x14 must never be the allowed message");
 constexpr uint32_t kClkDispclk = 8, kClkDppclk = 9;  // PPCLK_DISPCLK / PPCLK_DPPCLK (smu13_driver_if_v13_0_0.h)
@@ -44,6 +51,7 @@ constexpr Mailbox kMailbox{kMsgDw, kArgDw, kRespDw};
 
 struct State {
 	bool dead = false;       // latched by the first timeout: every later message is refused
+	uint64_t wmMc = 0;       // task 030: the one WatermarksExternal_t MC address 0x05 / 0x06 may carry (0 = none)
 	uint32_t sent = 0, refused = 0, writes = 0;
 	uint32_t lastResp = 0, lastOut = 0, maxPollUs = 0;
 };
@@ -52,11 +60,24 @@ const char *statusName(int s);
 
 // (clk << 16) | MHz, Linux's argument
 inline uint32_t hardMinArg(uint32_t clk, uint32_t mhz) { return (clk << 16) | (mhz & 0xffffu); }
-// The allow-list: message 0x09 only, clk 8 or 9, 0 < MHz <= 600 (0 only when release = true: the teardown).
-bool allowed(uint32_t msg, uint32_t param, bool release);
-// One message. Refused (zero writes) unless allowed(), the mailbox is kMailbox and !st->dead.
+// The allow-list: 0x09 with clk 8 or 9, 0 < MHz <= 600 (0 only when release = true: the teardown); 0x05 / 0x06 only the
+// halves of wmMc (non-zero, 4 KiB aligned); 0x08 only TABLE_WATERMARKS; 0x11 only 0 / 1. 0x14 and every other id: never.
+bool allowed(uint32_t msg, uint32_t param, bool release, uint64_t wmMc = 0);
+// One message. Refused (zero writes) unless allowed() (with st->wmMc), the mailbox is kMailbox and !st->dead.
 int send(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, bool release, State *st,
          uint32_t *out = nullptr);
+
+// ---- task 030: WatermarksExternal_t (dcn32_smu13_driver_if.h) as Linux dcn32_notify_wm_ranges() fills it ----------
+// 4 rows {WmSetting u8, Flags u8, pad[2]} + Spare[16] + MmHubPadding[8] = 28 dwords; row i = set i, Flags = wm_type
+// (dcn32_build_wm_range_table_fpu): A, B WATERMARKS_CLOCK_RANGE (0), C WATERMARKS_DUMMY_PSTATE (1), D WATERMARKS_MALL (2).
+constexpr uint32_t kWmTableDwords = 28, kWmTableBytes = kWmTableDwords * 4;
+static_assert(kWmTableBytes == 112, "sizeof(WatermarksExternal_t)");
+void buildWmTable(uint32_t out[kWmTableDwords]);
+// The address the kext may hand over: non-zero, 4 KiB aligned
+inline bool wmAddrOk(uint64_t mc) { return mc && !(mc & 0xfffu); }
+// SetDalDramAddrHigh(hi) -> SetDalDramAddrLow(lo) -> TransferTableDram2Smu(TABLE_WATERMARKS), Linux's order; stops at
+// the first failure (later messages not sent). st->wmMc must already hold the table's address.
+int sendWmTable(const RegIo &io, const Mailbox &mb, State *st, int rc[3]);
 
 // ---- DENTIST (DCCG DENTIST_DISPCLK_CNTL) ----
 constexpr uint32_t kDentistDispDoneBit = 1u << 19, kDentistDppDoneBit = 1u << 20;

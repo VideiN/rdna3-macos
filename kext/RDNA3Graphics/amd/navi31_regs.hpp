@@ -181,6 +181,10 @@ constexpr uint32_t kIhRingSize = 256 * 1024;
 constexpr uint64_t kIhWptrVramOffset = 0x00540000ull;
 constexpr uint64_t kSmuDriverTableVramOffset = 0x00600000ull;
 constexpr uint32_t kSmuDriverTableSize = 0x10000u;      // >= every SMU 13.0.0 table except PMSTATUSLOG (COMBO 0x4000)
+// task 030: the DAL WatermarksExternal_t page (DALSMC SetDalDramAddrHigh / Low + TransferTableDram2Smu TABLE_WATERMARKS),
+// in the free 64 KiB between the SMU driver table (SmuMetrics_t lands there) and the tool table
+constexpr uint64_t kDalWmVramOffset = 0x00610000ull;
+constexpr uint32_t kDalWmSize = 0x1000u;
 constexpr uint64_t kSmuToolTableVramOffset = 0x00620000ull;
 constexpr uint32_t kSmuToolTableSize = 0x19000u;        // SMU13_TOOL_SIZE
 constexpr uint32_t kSmuComboPptableSize = 0x4000u;      // MP0_MP1_DATA_REGION_SIZE_COMBOPPTABLE
@@ -194,6 +198,14 @@ static_assert(kSmcFwVramOffset + kSmcFwMax <= kIhRingVramOffset, "SMC slot / IH 
 static_assert(kIhRingVramOffset + kIhRingSize <= kIhWptrVramOffset, "IH ring / wptr overlap");
 static_assert(kIhWptrVramOffset + 4 <= kSmuDriverTableVramOffset, "IH wptr / SMU driver table overlap");
 static_assert(kSmuDriverTableVramOffset + kSmuDriverTableSize <= kSmuToolTableVramOffset, "SMU tables overlap");
+static_assert(kSmuDriverTableVramOffset + kSmuDriverTableSize <= kDalWmVramOffset, "SMU driver table / DAL WM page overlap");
+static_assert(kDalWmVramOffset + kDalWmSize <= kSmuToolTableVramOffset, "DAL WM page / SMU tool table overlap");
+static_assert((kDalWmVramOffset & 0xfffu) == 0 && kDalWmSize == 0x1000u, "DAL WM page: one 4 KiB page");
+static_assert(kDalWmVramOffset >= 0x00200000ull && kDalWmVramOffset + kDalWmSize <= 0x01000000ull,
+              "DAL WM page outside [0, 2) MiB and the [16, 64) MiB TMR (inside the CPU write window)");
+static_assert(kDalWmVramOffset + kDalWmSize <= 0x04000000ull || kDalWmVramOffset >= 0x05000000ull,
+              "DAL WM page outside the [64, 80) MiB CP arena");
+static_assert(kDalWmVramOffset + kDalWmSize <= 0x3D000000ull, "DAL WM page below the [976, 1024) MiB FB slice");
 static_assert(kSmuToolTableVramOffset + kSmuToolTableSize <= kNpFwBufVramOffset, "SMU tool table / fw_buf overlap");
 static_assert(kSmuComboPptableSize <= kSmuDriverTableSize, "COMBO_PPTABLE must fit the driver table");
 static_assert((kSmuDriverTableVramOffset & 0xfff) == 0 && (kSmuToolTableVramOffset & 0xfff) == 0, "PAGE alignment");

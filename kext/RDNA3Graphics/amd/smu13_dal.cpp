@@ -21,10 +21,22 @@ const char *statusName(int s)
 	}
 }
 
-bool allowed(uint32_t msg, uint32_t param, bool release)
+bool allowed(uint32_t msg, uint32_t param, bool release, uint64_t wmMc)
 {
-	if (msg != kMsgSetHardMinByFreq)
-		return false;
+	switch (msg) {
+	case kMsgSetDalDramAddrHigh:
+		return !release && wmAddrOk(wmMc) && param == static_cast<uint32_t>(wmMc >> 32);
+	case kMsgSetDalDramAddrLow:
+		return !release && wmAddrOk(wmMc) && param == static_cast<uint32_t>(wmMc);
+	case kMsgTransferTableDram2Smu:
+		return !release && param == kTableWatermarks;
+	case kMsgSetFclkSwitchAllow:
+		return !release && param <= 1;
+	case kMsgSetHardMinByFreq:
+		break;
+	default:
+		return false;   // 0x14 SetAlwaysWaitDmcubResp (hazard H3) and every other id
+	}
 	const uint32_t clk = param >> 16, mhz = param & 0xffffu;
 	if (clk != kClkDispclk && clk != kClkDppclk)
 		return false;
@@ -54,7 +66,7 @@ int send(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, bool 
 	State &s = st ? *st : dummy;
 	if (!io.valid() || mb.msgDw != kMsgDw || mb.argDw != kArgDw || mb.respDw != kRespDw)
 		return kErrArgs;
-	if (!allowed(msg, param, release)) {
+	if (!allowed(msg, param, release, s.wmMc)) {
 		s.refused++;
 		return kErrRefused;
 	}
@@ -179,6 +191,30 @@ int releaseBoth(const RegIo &io, const Mailbox &mb, State *st, int *rcDisp, int 
 	if (rcDisp) *rcDisp = a;
 	if (rcDpp) *rcDpp = b;
 	return a != kOk ? a : b;
+}
+
+void buildWmTable(uint32_t out[kWmTableDwords])
+{
+	for (uint32_t i = 0; i < kWmTableDwords; i++) out[i] = 0;
+	static const uint8_t kFlags[4] = {0, 0, 1, 2};   // CLOCK_RANGE, CLOCK_RANGE, DUMMY_PSTATE, MALL
+	for (uint32_t i = 0; i < 4; i++) out[i] = i | (static_cast<uint32_t>(kFlags[i]) << 8);
+}
+
+int sendWmTable(const RegIo &io, const Mailbox &mb, State *st, int rc[3])
+{
+	int dummy[3];
+	int *r = rc ? rc : dummy;
+	r[0] = r[1] = r[2] = kErrArgs;
+	if (!st || !wmAddrOk(st->wmMc))
+		return kErrArgs;
+	r[0] = send(io, mb, kMsgSetDalDramAddrHigh, static_cast<uint32_t>(st->wmMc >> 32), false, st);
+	if (r[0] != kOk)
+		return r[0];
+	r[1] = send(io, mb, kMsgSetDalDramAddrLow, static_cast<uint32_t>(st->wmMc), false, st);
+	if (r[1] != kOk)
+		return r[1];
+	r[2] = send(io, mb, kMsgTransferTableDram2Smu, kTableWatermarks, false, st);
+	return r[2];
 }
 
 }  // namespace dal

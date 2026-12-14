@@ -965,6 +965,9 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 				scanout::Opts o{};
 				o.bars = bars;
 				o.nowUs = monoUs;
+				lpReadLevel();
+				if (lpLevel_ != lowpower::kOff)
+					o.det0Override = lowpower::kDetSegments;   // task 030: b15 DET0 9 (1080p60 too); default: the policy's
 				const int rc = scanout::enable(dio, R, k, sink, m, scanPre_, o, scanD0_, &scanState_, scanRep_);
 				if (rc == scanout::kOk) {
 					scanConn_ = k;
@@ -1140,6 +1143,7 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 
 void RDNA3Graphics::dcnScanoutOff(const char *why)
 {
+	lpStop(why);    // task 030: low-power watchdog drained, stutter forced off, FCLK switch off, UCLK / FCLK re-pinned
 	dpwStop(why);   // task 029 (D2): the watch timer cancelled and drained before anything is torn down
 	if (!scanLive_ || !scanRep_ || !dcnRegs_)
 		return;
@@ -1735,6 +1739,7 @@ void RDNA3Graphics::runDcn32()
 	if (img)
 		IOFree(img, dcn32::kRomMax);
 	dpwStart(top);   // task 029 (D2): only with Stage E live
+	lpStart(top);    // task 030: -rdna3-lowpower* only (default: nothing read, written or sent)
 	dStr(top, "state", st);
 	dNum(top, "dcn_writes_allowed", dcnAllowN_);
 	dNum(top, "dcn_write_budget", kDcnWriteBudget);

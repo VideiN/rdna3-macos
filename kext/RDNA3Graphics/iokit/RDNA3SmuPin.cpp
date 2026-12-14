@@ -195,9 +195,12 @@ IOReturn RDNA3Graphics::smuMetrics(struct rdna3_smu_sample *out)
 	memset(out, 0, sizeof(*out));
 	out->version = RDNA3_SMU_SAMPLE_VERSION;
 	out->uptime_us = monoUsNow();
-	out->pin = smuPinBits_;
-	out->uclk_pin_mhz = uclkPinMhz_;
-	out->fclk_pin_mhz = fclkPinMhz_;
+	// task 030: a clock the low-power recipe unpinned on purpose is reported unpinned (bit clear, 0 MHz), so the guard's
+	// pin check never takes its intended DPM drop for a failure; lp_ flips before the unpin message is sent
+	const bool uFree = lp_.uclkUnpinned, fFree = lp_.fclkUnpinned;
+	out->pin = smuPinBits_ & ~((uFree ? RDNA3_SMU_PIN_UCLK : 0u) | (fFree ? RDNA3_SMU_PIN_FCLK : 0u));
+	out->uclk_pin_mhz = uFree ? 0 : uclkPinMhz_;
+	out->fclk_pin_mhz = fFree ? 0 : fclkPinMhz_;
 	out->pcie_gen = pcieGen_;
 	out->pcie_lanes = pcieLanes_;
 	out->drv_pm_state = static_cast<uint32_t>(getPowerState());

@@ -178,6 +178,9 @@ struct Opts {
 	// the elapsed time, never over the requested window. nullptr: the requested window is taken as elapsed.
 	uint64_t (*nowUs)(void *ctx) = nullptr;
 	void *clockCtx = nullptr;
+	// task 030: DET0 segments instead of the policy's (0 = the policy's; -rdna3-lowpower* asks 9 on 1080p60, the b15
+	// recipe's det.sh set 9). Only 3..9; anything else is refused at E-b2.
+	uint8_t det0Override = 0;
 };
 enum Rc : int { kOk = 0, kErrPre, kErrMode, kErrPolicy, kErrLink, kErrClock, kErrOtg, kErrTrain, kErrStream, kErrPlane,
                 kErrVerify, kErrRefused, kErrDmubDead, kErrArg, kErrBudget };
@@ -232,6 +235,7 @@ struct Report {
 	uint32_t vidM;
 	uint32_t pixDivAfter;   // OTG_PIXEL_RATE_DIV after the two-pixels-per-clock write (0 = not written)
 	uint32_t detAfter;      // DCHUBBUB_DET0_CTRL after the resize (0 = not resized)
+	uint8_t det0Want;       // the DET0 segments E-b2 aimed at (the policy's or Opts.det0Override)
 	uint32_t writes, refused, polls, pollTimeouts;
 	uint32_t framesBeforeLink;   // E-c: OTG0 frame-count delta over 50 ms with the DTO running (before the stream)
 	uint32_t framesBeforeLinkUs; // ... and the elapsed time it was counted over

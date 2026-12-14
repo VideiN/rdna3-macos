@@ -222,6 +222,11 @@ void RDNA3Graphics::stop(IOService *provider)
 			removeProperty(k);
 		}
 	}
+	lpStop("stop");   // task 030: no-op when dcnScanoutOff already ran it
+	if (lpProps_) {
+		lpProps_ = false;
+		removeProperty("RDNA3LowPower");
+	}
 	if (dpwProps_) {   // task 029 (D2): the watch was stopped by dcnStop() above
 		dpwProps_ = false;
 		removeProperty("RDNA3DcnWatch");

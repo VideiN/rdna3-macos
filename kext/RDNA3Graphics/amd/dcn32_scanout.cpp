@@ -801,17 +801,22 @@ int stageClocks(Ctx &x, const Mode &m, const Pre &pre)
 int stageDet(Ctx &x, const Policy &p, const Pre &pre)
 {
 	x.rep.step = "e-b2-det";
-	if ((pre.det0 & kDetSizeMask) == p.det0)
+	const uint8_t ov = x.opts ? x.opts->det0Override : 0;
+	if (ov && (ov < 3 || ov > 9))
+		return fail(x, kErrArg, "DET0 override outside 3..9");
+	const uint32_t want = ov ? ov : p.det0;
+	x.rep.det0Want = static_cast<uint8_t>(want);
+	if ((pre.det0 & kDetSizeMask) == want)
 		return kOk;   // 1080p60: DET0 stays the boot's 3 segments, zero writes
-	if (const char *w = detReason(pre, p.det0))
+	if (const char *w = detReason(pre, want))
 		return fail(x, kErrPre, w);
 	x.rep.stage |= kStageDet;
-	if (!x.rmw(DCHUBBUB_DET0_CTRL, p.det0, kDetSizeMask))
+	if (!x.rmw(DCHUBBUB_DET0_CTRL, want, kDetSizeMask))
 		return fail(x, kErrRefused, "DET0 write refused");
 	if (((pre.det0 >> 8) & kDetSizeMask) &&
-	    !x.poll(DCHUBBUB_DET0_CTRL, kDetSizeMask << 8, static_cast<uint32_t>(p.det0) << 8, 1000))
+	    !x.poll(DCHUBBUB_DET0_CTRL, kDetSizeMask << 8, want << 8, 1000))
 		return fail(x, kErrClock, "DET0_SIZE_CURRENT never reached the new size");
-	if ((x.rd(DCHUBBUB_DET0_CTRL) & kDetSizeMask) != p.det0)
+	if ((x.rd(DCHUBBUB_DET0_CTRL) & kDetSizeMask) != want)
 		return fail(x, kErrClock, "DET0_SIZE did not read back");
 	x.rep.detAfter = x.rd(DCHUBBUB_DET0_CTRL);
 	if (x.rd(DCHUBBUB_COMPBUF_CTRL) & 0x80000000u)
@@ -1084,7 +1089,7 @@ int stageVerify(Ctx &x, const Mode &m, uint64_t mc, dplink::Link l, const Opts &
 	if (x.rep.stage & kStageDet) {   // only a resized DET is judged (the 1080p60 path reads nothing new)
 		t.detEnd = x.rd(DCHUBBUB_DET0_CTRL);
 		x.rep.detAfter = t.detEnd;
-		if (!x.rep.policy || ((t.detEnd >> 8) & kDetSizeMask) != x.rep.policy->det0)
+		if (!x.rep.policy || ((t.detEnd >> 8) & kDetSizeMask) != x.rep.det0Want)
 			t.bad |= kBadDetCurrent;
 	}
 	uint8_t s[3] = {};

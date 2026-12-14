@@ -954,6 +954,31 @@ static void testScanoutQhd()
 		CHECK(h == kDefaultLogFnv && rep->logN == kDefaultLogN,
 		      "default 1080p60 write log identical to RDNA3Graphics 0.11.0's (%u writes)", rep->logN);
 	}
+	{   // task 030: -rdna3-lowpower* on 1080p60 = DET0 9 (b15 det.sh set 9); the rest of the default path unchanged
+		So s;
+		soInit(s);
+		auto rep = std::make_unique<Report>();
+		dplink::State st{};
+		Opts o9 = o;
+		o9.det0Override = 9;
+		CHECK(run(s, d0, o9, *rep, st, sink) == kOk && (rep->stage & kStageDet) && !(rep->stage & kStagePixDiv) &&
+		          rep->det0Want == 9 && (rep->detAfter & 0x1fu) == 9 && ((rep->m.detEnd >> 8) & 0x1fu) == 9 &&
+		          !(rep->m.bad & kBadDetCurrent),
+		      "lowpower 1080p60: DET0 resized to 9, current follows, E1 clean (stage 0x%x det 0x%x end 0x%x bad 0x%x)",
+		      rep->stage, rep->detAfter, rep->m.detEnd, rep->m.bad);
+		unsigned detW = 0;
+		for (auto &wv : s.lk.writes) detW += wv.first == dw(DCHUBBUB_DET0_CTRL);
+		CHECK(detW == 1 && rep->logN > 0, "lowpower 1080p60: exactly one DET0 write (%u)", detW);
+		for (uint8_t bad : {1, 2, 10, 20}) {
+			So s2;
+			soInit(s2);
+			auto r2 = std::make_unique<Report>();
+			dplink::State st2{};
+			Opts ob = o;
+			ob.det0Override = bad;
+			CHECK(run(s2, d0, ob, *r2, st2, sink) != kOk, "DET0 override %u refused", bad);
+		}
+	}
 	// ---- answer 027-4: MIN_TTU_VBLANK above every UCLK p-state watermark, inside VSTARTUP (b2 wedge / b3_ttu clean) ----
 	{
 		uint32_t maxUclk = 0;

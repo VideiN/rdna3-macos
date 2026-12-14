@@ -36,6 +36,7 @@
 
 #include "amd/dcn32.hpp"
 #include "amd/dcn32_dpwatch.hpp"
+#include "amd/dcn32_lowpower.hpp"
 #include "amd/dcn32_scanout.hpp"
 #include "amd/vbios_obj.hpp"
 #include "amd/gfx11_cg.hpp"
@@ -280,6 +281,30 @@ private:
 	rdna3::dpwatch::Counters dpwPub_{};
 	uint64_t dpwT0Ms_ = 0;
 	char dpwState_[48] = "not-run";
+	// task 030: the b15 low-power recipe (amd/dcn32_lowpower), opt-in (-rdna3-lowpower[=stutter|uclk|full]), and its
+	// 200 ms underflow watchdog; lpStop() restores the pinned state before anything is torn down (dcnScanoutOff)
+	int lpLevel_ = 0;                       // lowpower::Level asked by the boot-args (read once in runDcn32)
+	void lpReadLevel();
+	void lpStart(OSDictionary *top);
+	void lpStop(const char *why);
+	void lpTick(IOTimerEventSource *);
+	void lpPublish();
+	static bool lpHookDalWm(void *c);
+	static bool lpHookUnpinUclk(void *c);
+	static bool lpHookUnpinFclk(void *c);
+	static bool lpHookFclkSwitch(void *c, bool allow);
+	static bool lpHookRepin(void *c);
+	rdna3::lowpower::Hooks lpHooks();
+	IOTimerEventSource *lpTimer_ = nullptr;
+	IOLock *lpLock_ = nullptr;
+	volatile bool lpStopping_ = false;
+	bool lpProps_ = false;
+	rdna3::lowpower::Regs lpRegs_{};
+	rdna3::lowpower::Status lp_{};
+	uint64_t lpT0Ms_ = 0;
+	int lpDalRc_[3] = {0, 0, 0};
+	uint32_t lpSmuFails_ = 0;
+	char lpLastSmu_[64] = "";
 	rdna3::scanout::Report *scanRep_ = nullptr;   // IOMalloc'd by Stage E, freed in stop()
 	rdna3::scanout::Pre scanPre_{};
 	rdna3::dplink::Conn scanConn_{};

@@ -139,6 +139,17 @@ int sendPinMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param,
 	return sendCore(io, mb, msg, param, timeoutUs, r, false, isPinAllowed(msg, param));
 }
 
+bool isUnpinAllowed(uint32_t msg, uint32_t param)
+{
+	return msg == kMsgSetHardMinByFreq && (param == (kClkUclk << 16) || param == (kClkFclk << 16));
+}
+
+int sendUnpin(const RegIo &io, const Mailbox &mb, uint32_t clk, uint32_t timeoutUs, MsgResult *r)
+{
+	const uint32_t param = clk << 16;
+	return sendCore(io, mb, kMsgSetHardMinByFreq, param, timeoutUs, r, false, isUnpinAllowed(kMsgSetHardMinByFreq, param));
+}
+
 FwStatus checkFwStatus(const RegIo &io, uint32_t smnAddr, uint32_t timeoutUs)
 {
 	FwStatus f{};

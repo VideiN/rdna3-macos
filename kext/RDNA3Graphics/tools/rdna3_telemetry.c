@@ -128,7 +128,7 @@ int main(int argc, char **argv)
 {
 	uint32_t interval = 1000, count = 0;
 	const char *tag = "";
-	int stop = 0;
+	int stop = 0, allowDpm = 0;
 	uint32_t maxHot = 90, maxPower = 0, rateHz = 60, minDisp = 0;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--interval") && i + 1 < argc)
@@ -145,10 +145,12 @@ int main(int argc, char **argv)
 			maxPower = (uint32_t)strtoul(argv[++i], NULL, 0);
 		else if (!strcmp(argv[i], "--rate-hz") && i + 1 < argc)
 			rateHz = (uint32_t)strtoul(argv[++i], NULL, 0);
+		else if (!strcmp(argv[i], "--allow-dpm"))
+			allowDpm = 1;   // task 030: -rdna3-lowpower boots: the intended UCLK / FCLK drop is no flag
 		else if (!strcmp(argv[i], "--min-disp") && i + 1 < argc)
 			minDisp = (uint32_t)strtoul(argv[++i], NULL, 0);
 		else {
-			printf("usage: %s [--interval MS] [--count N] [--tag TEXT] [--stop] [--max-hot C] [--max-power W] [--rate-hz HZ] "
+			printf("usage: %s [--interval MS] [--count N] [--tag TEXT] [--stop] [--max-hot C] [--max-power W] [--rate-hz HZ] [--allow-dpm] "
 			       "[--min-disp MHZ]\n", argv[0]);
 			return 1;
 		}
@@ -196,9 +198,9 @@ int main(int argc, char **argv)
 		if (s.status)
 			strcat(f, " SMU");
 		if (haveBase && !s.status) {
-			if (s.uclk_pin_mhz && x.clk[2] * 100ull < s.uclk_pin_mhz * 95ull)
+			if (!allowDpm && s.uclk_pin_mhz && x.clk[2] * 100ull < s.uclk_pin_mhz * 95ull)
 				strcat(f, " UCLK");
-			if (s.fclk_pin_mhz && x.clk[3] * 100ull < s.fclk_pin_mhz * 95ull)
+			if (!allowDpm && s.fclk_pin_mhz && x.clk[3] * 100ull < s.fclk_pin_mhz * 95ull)
 				strcat(f, " FCLK");
 			if (x.rate != b0.rate || x.width != b0.width)
 				strcat(f, " PCIE");

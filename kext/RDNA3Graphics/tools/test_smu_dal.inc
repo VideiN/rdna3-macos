@@ -291,3 +291,126 @@ static void test_dal_stale()
 	      !D::releaseVerified(268, 521));
 	CHECK(D::staleName(D::kStaleRelease)[0] == 'r' && D::staleName(D::kStaleAdopt)[0] == 'a' && D::staleName(99)[0] == '?');
 }
+
+// task 030 (b15): the extended allow-list, exhaustively, and the WATERMARKS table hand-off
+static void test_dal_lowpower()
+{
+	using namespace daltest;
+	const uint64_t wm = 0x0000008000610000ull;   // fbBase 0x80_0000_0000 + 6 MiB + 64 KiB (the kext's slot)
+	CHECK(D::kMsgSetDalDramAddrHigh == 0x05 && D::kMsgSetDalDramAddrLow == 0x06 && D::kMsgTransferTableDram2Smu == 0x08 &&
+	      D::kMsgSetFclkSwitchAllow == 0x11 && D::kTableWatermarks == 2);
+	// every id x a parameter set covering each rule's edges, with and without a WM address, release or not
+	const uint32_t params[] = {0u, 1u, 2u, 3u, 0xffffffffu, static_cast<uint32_t>(wm >> 32), static_cast<uint32_t>(wm),
+	                           static_cast<uint32_t>(wm) + 4, D::hardMinArg(8, 521), D::hardMinArg(9, 0),
+	                           D::hardMinArg(2, 0), D::hardMinArg(3, 1249), 0x10000u, 0x80u};
+	unsigned accepted = 0;
+	for (uint32_t id = 0; id < 256; id++)
+		for (uint32_t p : params)
+			for (int hasWm = 0; hasWm < 2; hasWm++)
+				for (int rel = 0; rel < 2; rel++) {
+					const uint64_t m = hasWm ? wm : 0;
+					bool want = false;
+					const uint32_t clk = p >> 16, mhz = p & 0xffffu;
+					switch (id) {
+					case 0x05: want = !rel && m && p == static_cast<uint32_t>(m >> 32); break;
+					case 0x06: want = !rel && m && p == static_cast<uint32_t>(m); break;
+					case 0x08: want = !rel && p == 2; break;
+					case 0x09: want = (clk == 8 || clk == 9) && (rel ? mhz == 0 : (mhz > 0 && mhz <= 600)); break;
+					case 0x11: want = !rel && p <= 1; break;
+					default: want = false;
+					}
+					CHECK(D::allowed(id, p, rel, m) == want);
+					// send(): refused = zero mailbox writes; accepted = exactly 3
+					DalSim s;
+					D::State st;
+					st.wmMc = m;
+					const int rc = D::send(io(s), D::kMailbox, id, p, rel, &st);
+					if (want) {
+						CHECK(rc == D::kOk && s.writes == 3 && s.lastMsg == id && s.lastArg == p);
+						accepted++;
+					} else {
+						CHECK(rc == D::kErrRefused && s.writes == 0 && st.refused == 1);
+					}
+				}
+	CHECK(accepted > 0);
+	// 0x14 never, whatever the parameter / address / release
+	for (uint32_t p = 0; p < 0x20000u; p += 0x101u) {
+		DalSim s;
+		D::State st;
+		st.wmMc = wm;
+		CHECK(!D::allowed(0x14, p, false, wm) && !D::allowed(0x14, p, true, wm));
+		CHECK(D::send(io(s), D::kMailbox, 0x14, p, false, &st) == D::kErrRefused && s.writes == 0);
+	}
+	// a misaligned / zero address makes 0x05 / 0x06 unsendable
+	CHECK(!D::allowed(0x05, 0x80, false, 0x0000008000610004ull) && !D::allowed(0x06, 0x00610004u, false, 0x0000008000610004ull));
+	CHECK(!D::allowed(0x05, 0, false, 0) && !D::allowed(0x06, 0, false, 0));
+	CHECK(!D::wmAddrOk(0) && !D::wmAddrOk(0x1000ull + 8) && D::wmAddrOk(wm));
+
+	// the table: 28 dwords, rows A..D = 0x000, 0x001, 0x102, 0x203, the rest 0
+	uint32_t t[D::kWmTableDwords];
+	for (uint32_t &x : t) x = 0xa5a5a5a5u;
+	D::buildWmTable(t);
+	CHECK(t[0] == 0x00000000u && t[1] == 0x00000001u && t[2] == 0x00000102u && t[3] == 0x00000203u);
+	for (uint32_t i = 4; i < D::kWmTableDwords; i++) CHECK(t[i] == 0);
+	CHECK(D::kWmTableBytes == 112);
+
+	// sendWmTable: Linux order 0x05 hi, 0x06 lo, 0x08 2; 9 mailbox writes
+	{
+		DalSim s;
+		D::State st;
+		st.wmMc = wm;
+		int rc[3];
+		CHECK(D::sendWmTable(io(s), D::kMailbox, &st, rc) == D::kOk && rc[0] == D::kOk && rc[1] == D::kOk && rc[2] == D::kOk);
+		CHECK(s.msgs == 3 && s.writes == 9 && s.lastMsg == 0x08 && s.lastArg == 2 && st.sent == 3);
+	}
+	// order observed message by message
+	{
+		struct Rec {
+			DalSim s;
+			uint32_t m[4], a[4];
+			unsigned n = 0;
+		} rec;
+		RegIo x = io(rec.s);
+		x.ctx = &rec;
+		x.rreg = [](void *c, uint32_t dw) { return r(&static_cast<Rec *>(c)->s, dw); };
+		x.wreg = [](void *c, uint32_t dw, uint32_t v) {
+			Rec *q = static_cast<Rec *>(c);
+			w(&q->s, dw, v);
+			if (dw == D::kMsgDw && q->n < 4) {
+				q->m[q->n] = v;
+				q->a[q->n] = q->s.lastArg;
+				q->n++;
+			}
+		};
+		D::State st;
+		st.wmMc = wm;
+		CHECK(D::sendWmTable(x, D::kMailbox, &st, nullptr) == D::kOk && rec.n == 3);
+		CHECK(rec.m[0] == 0x05 && rec.a[0] == 0x80u && rec.m[1] == 0x06 && rec.a[1] == 0x00610000u && rec.m[2] == 0x08 &&
+		      rec.a[2] == 2u);
+	}
+	// no address: nothing sent; a rejected first message stops the rest; a dead latch refuses all with 0 writes
+	{
+		DalSim s;
+		D::State st;
+		int rc[3];
+		CHECK(D::sendWmTable(io(s), D::kMailbox, &st, rc) == D::kErrArgs && s.writes == 0);
+	}
+	{
+		DalSim s;
+		s.answer = 0xFE;
+		D::State st;
+		st.wmMc = wm;
+		int rc[3];
+		CHECK(D::sendWmTable(io(s), D::kMailbox, &st, rc) == D::kErrResp && s.msgs == 1 && rc[1] == D::kErrArgs);
+	}
+	{
+		DalSim s;
+		s.hang = true;
+		D::State st;
+		st.wmMc = wm;
+		CHECK(D::sendWmTable(io(s), D::kMailbox, &st, nullptr) == D::kErrTimeout && st.dead && s.msgs == 1);
+		DalSim s2;
+		CHECK(D::sendWmTable(io(s2), D::kMailbox, &st, nullptr) == D::kErrDead && s2.writes == 0);
+		CHECK(D::send(io(s2), D::kMailbox, 0x11, 0, false, &st) == D::kErrDead && s2.writes == 0);
+	}
+}

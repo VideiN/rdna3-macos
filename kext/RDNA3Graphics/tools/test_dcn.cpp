@@ -425,6 +425,7 @@ static void testVbios()
 #include "tools/test_dcn_dl.inc"
 #include "tools/test_dcn_so.inc"
 #include "tools/test_dcn_watch.inc"
+#include "tools/test_dcn_lowpower.inc"
 
 int main(int argc, char **argv)
 {
@@ -441,6 +442,7 @@ int main(int argc, char **argv)
 	testModelMap();
 	testFbActive();
 	testDcnWatch();
+	testLowPower();
 	std::printf("test_dcn: %d passed, %d failed\n", gPass, gFail);
 	return gFail ? 1 : 0;
 }

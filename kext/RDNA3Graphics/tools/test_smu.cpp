@@ -122,6 +122,41 @@ static void test_allowlist()
 	CHECK(sendMsg(io, kMb, kMsgEnableAllSmuFeatures, 0, 0, &r) == kErrNotAllowed && s.writes == 0);
 }
 
+// task 030: UCLK / FCLK unpin (hard min 0) and re-pin on the main mailbox
+static void test_unpin()
+{
+	// exhaustive over message ids x parameters: only SetHardMinByFreq (UCLK|FCLK << 16) | 0
+	unsigned ok = 0;
+	for (uint32_t m = 0; m < 0x60; m++)
+		for (uint32_t clk = 0; clk < 16; clk++)
+			for (uint32_t mhz : {0u, 1u, 96u, 1249u, 0xffffu}) {
+				const uint32_t p = (clk << 16) | mhz;
+				const bool want = m == kMsgSetHardMinByFreq && (clk == kClkUclk || clk == kClkFclk) && mhz == 0;
+				CHECK(isUnpinAllowed(m, p) == want);
+				ok += want;
+				// a pin never carries 0, an unpin never a frequency: the two rules never overlap
+				CHECK(!(isUnpinAllowed(m, p) && isPinAllowed(m, p)));
+			}
+	CHECK(ok == 2);
+	CHECK(!isUnpinAllowed(kMsgSetHardMinByFreq, 0x00080000u));   // DISPCLK is the DAL mailbox's, never here
+	MbSim s;
+	s.regs[2] = kRespOk;   // previous message finished
+	RegIo io = io_of(s);
+	MsgResult r{};
+	CHECK(sendUnpin(io, kMb, kClkUclk, 1000, &r) == kOk && s.sent.size() == 1);
+	if (s.sent.size() != 1)
+		return;
+	CHECK(s.sent[0].msg == kMsgSetHardMinByFreq && s.sent[0].param == 0x00020000u);
+	CHECK(sendUnpin(io, kMb, kClkFclk, 1000, &r) == kOk && s.sent.size() == 2 && s.sent[1].param == 0x00030000u);
+	CHECK(sendRepin(io, kMb, kClkUclk, 1249, 1000, &r) == kOk && s.sent[2].param == 0x000204E1u);
+	CHECK(sendRepin(io, kMb, kClkFclk, 2301, 1000, &r) == kOk && s.sent[3].param == 0x000308FDu);
+	const unsigned w = s.writes;
+	CHECK(sendUnpin(io, kMb, 8, 1000, &r) == kErrNotAllowed && s.writes == w);         // DISPCLK
+	CHECK(sendUnpin(io, kMb, 11, 1000, &r) == kErrNotAllowed && s.writes == w);        // DCFCLK
+	CHECK(sendRepin(io, kMb, kClkUclk, 0, 1000, &r) == kErrNotAllowed && s.writes == w);   // a re-pin is never 0
+	CHECK(sendRepin(io, kMb, 8, 521, 1000, &r) == kErrNotAllowed && s.writes == w);
+}
+
 static void test_happy()
 {
 	MbSim s;
@@ -395,6 +430,8 @@ int main()
 	test_pin();
 	test_dal();
 	test_dal_stale();
+	test_unpin();
+	test_dal_lowpower();
 	std::printf("test_smu: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }

@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.13.0
+VERSION  = 0.14.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -24,7 +24,7 @@ GEN      = $(BUILD)/gen
 
 SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp amd/smu13_dal.cpp amd/gfx11_recover.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
            amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/gfx11_cp.cpp amd/mes11.cpp amd/gpuvm.cpp \
-           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp iokit/RDNA3Dcn32.cpp \
+           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp amd/dcn32_lowpower.cpp iokit/RDNA3Dcn32.cpp iokit/RDNA3LowPower.cpp \
            iokit/RDNA3FBSquatter.cpp iokit/RDNA3SmuPin.cpp iokit/RDNA3GfxCg.cpp amd/gfx11_cg.cpp
 SRCS_C   = iokit/kmod_info.c
 OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
@@ -117,9 +117,9 @@ GC_OFFSET_H = $(LINUX_REF)/gc_11_0_0_offset.h
 SMUIO_OFFSET_H = $(LINUX_REF)/smuio_13_0_6_offset.h
 DCN_OFFSET_H = $(LINUX_REF)/dcn_3_2_0_offset.h
 NBIO_OFFSET_H = $(LINUX_REF)/nbio_4_3_0_offset.h
-DCN_SRCS = tools/test_dcn.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp
+DCN_SRCS = tools/test_dcn.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp amd/dcn32_lowpower.cpp
 DMCUB_BIN = $(FW)/dcn_3_2_0_dmcub.bin
-$(BUILD)/test_dcn: $(DCN_SRCS) amd/dcn32.hpp amd/dcn32_regs.inc amd/vbios_obj.hpp amd/hwio.hpp amd/dmub32.hpp amd/dcn32_ddc.hpp amd/dcn32_dplink.hpp amd/dcn32_scanout.hpp amd/dcn32_dpwatch.hpp tools/test_dcn_bc.inc tools/test_dcn_dl.inc tools/test_dcn_so.inc tools/test_dcn_watch.inc
+$(BUILD)/test_dcn: $(DCN_SRCS) amd/dcn32.hpp amd/dcn32_regs.inc amd/vbios_obj.hpp amd/hwio.hpp amd/dmub32.hpp amd/dcn32_ddc.hpp amd/dcn32_dplink.hpp amd/dcn32_scanout.hpp amd/dcn32_dpwatch.hpp amd/dcn32_lowpower.hpp tools/test_dcn_bc.inc tools/test_dcn_dl.inc tools/test_dcn_so.inc tools/test_dcn_watch.inc tools/test_dcn_lowpower.inc
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(DCN_SRCS) -o $@
 REC_SRCS = tools/test_recover.cpp amd/gfx11_recover.cpp
