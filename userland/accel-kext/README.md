@@ -149,3 +149,13 @@ checked). It keeps the bundle's dylibs and `Info.plist`, backs the executable up
 - **Roll back:** `sudo ROLLBACK=1 sh install_nvmtl_036.sh`.
 - **Tested** against a copy: install, idempotent re-run, `rdna3_unaligned_surface_test --bundle` on the installed copy
   (9/0), and rollback to the original bytes.
+
+**Metal plugin, task 037 (metal-plugin 0005):** [`install_nvmtl_037.sh`](install_nvmtl_037.sh) (MIT) does the same with
+`~/rdna3-staging/NVMTLDriver-037` (sha256 `4ceb6c40…`), backup `NVMTLDriver.bundle-NVMTLDriver.pre-037` (the 036
+executable). It deletes nothing: its two comparison copies stay in `/tmp/nvmtl037.*` for you to remove.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_nvmtl_037.sh`, then reopen Safari.
+- **Roll back:** `sudo ROLLBACK=1 sh install_nvmtl_037.sh` (back to 036).
+- **Tested** against a copy: install, re-run, `rdna3_unaligned_surface_test --bundle` (9/0),
+  `rdna3_fishbowl_bench --fetch --check` named `com.apple.WebKit.GPU` (whole draws, check PASS), rollback to the live
+  bytes.

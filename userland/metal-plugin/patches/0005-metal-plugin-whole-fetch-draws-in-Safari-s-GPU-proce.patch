@@ -1,0 +1,206 @@
+From 8eb5bc98d13e684adbbeef5a78b3eb0fc6189645 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Tue, 15 Dec 2026 05:45:23 +0900
+Subject: [PATCH] metal-plugin: whole fetch draws in Safari's GPU process, and
+ a fetch census
+
+In com.apple.WebKit.GPU, NVMTL_FETCH_SPLIT_MAX defaults to 0: a draw whose
+pipeline reads [[color(n)]] is drawn whole instead of one triangle at a
+time behind a barrier each. The barrier at every fetch bind stays, so the
+order between draws is unchanged; an explicit NVMTL_FETCH_SPLIT_MAX still
+wins, and every other process keeps 256. Core Animation draws a canvas
+sprite as one nine-part rect of 18 triangles, so splitting cost Fish
+Bowl 17 barriers per sprite: 14.4 ms of GPU per frame at 400 sprites
+against 1.5 ms drawn whole (rdna3_fishbowl_bench).
+
+Each submit census now also logs the window's fetch binds (barriers),
+fetch draws and their triangles, draws split, pieces and extra barriers,
+draws drawn whole, and the busiest fetch pipelines by tag (FNV-1a of the
+fragment SPIR-V); a pipeline's creation logs its tag with the fragment
+function's name.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ NVMTLDevice.m |  3 ++
+ nvmtl_vk.c    | 90 +++++++++++++++++++++++++++++++++++++++++++++++++--
+ nvmtl_vk.h    |  3 +-
+ 3 files changed, 93 insertions(+), 3 deletions(-)
+
+diff --git a/NVMTLDevice.m b/NVMTLDevice.m
+index aa816d8..d92b4b7 100644
+--- a/NVMTLDevice.m
++++ b/NVMTLDevice.m
+@@ -1879,6 +1879,9 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
+     if (prc) {
+         nvlog("pipeline FAILED: %s / %s — see the vk: line above for the VkResult", vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
+         return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: vkCreateGraphicsPipelines FAILED (%@ / %@)", vf->_fname, ff->_fname]); }
++    if (ps->_p.fetch_tag) { static _Atomic int told; if (atomic_fetch_add(&told, 1) < 64)
++        nvlog("fetch pipeline %08x: fragment \"%s\" reads [[color(n)]] mask 0x%x (the fetch census's tag; task 037)", ps->_p.fetch_tag,
++              ff->_fname.UTF8String ?: "?", ps->_p.fetch_mask); }
+     nvlog("newRenderPipelineStateWithDescriptor: -> %p (VkPipeline from %lu+%lu B of SPIR-V)",
+           (__bridge void *)ps, (unsigned long)vf->_spirv.length, (unsigned long)ff->_spirv.length); nvmtl_render_keep_linked(ps, vf, ff); return ps; }
+ 
+diff --git a/nvmtl_vk.c b/nvmtl_vk.c
+index 0ac4543..84c4c8f 100644
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -3391,6 +3391,58 @@ uint32_t nvmtl_spirv_fetch_mask(const void *code, size_t bytes)
+     }
+     return m;
+ }
++/* Fetch census (rdna3-macos task 037): what framebuffer fetch costs in barriers, logged with each submit census. A bind
++   of a fetch pipeline's set is one barrier (the draw-to-draw order); a split draw adds one barrier per extra piece. */
++static uint32_t nvmtl_fetch_tag_of(const void *code, size_t bytes)
++{
++    const uint8_t *b = (const uint8_t *)code; uint32_t h = 2166136261u;
++    for (size_t i = 0; i < bytes; i++) { h ^= b[i]; h *= 16777619u; }
++    return h ? h : 1u;
++}
++enum { NVMTL_FC_BINDS, NVMTL_FC_DRAWS, NVMTL_FC_TRIS, NVMTL_FC_SPLIT, NVMTL_FC_PIECES, NVMTL_FC_SPLIT_BARRIERS, NVMTL_FC_WHOLE,
++       NVMTL_FC_N };
++static _Atomic uint64_t g_fc[NVMTL_FC_N], g_fc_last[NVMTL_FC_N];
++#define NVMTL_FC_TAGS 32
++static _Atomic uint32_t g_fc_tag[NVMTL_FC_TAGS];
++static _Atomic uint64_t g_fc_tag_draws[NVMTL_FC_TAGS], g_fc_tag_tris[NVMTL_FC_TAGS];
++static void nvmtl_fc_note_tag(uint32_t tag, uint64_t tris)
++{
++    if (!tag) return;
++    for (unsigned i = 0; i < NVMTL_FC_TAGS; i++) {
++        uint32_t t = atomic_load_explicit(&g_fc_tag[i], memory_order_relaxed);
++        if (!t) { uint32_t zero = 0; if (!atomic_compare_exchange_strong(&g_fc_tag[i], &zero, tag) && zero != tag) continue; t = tag; }
++        if (t != tag) continue;
++        atomic_fetch_add_explicit(&g_fc_tag_draws[i], 1, memory_order_relaxed);
++        atomic_fetch_add_explicit(&g_fc_tag_tris[i], tris, memory_order_relaxed);
++        return;
++    }
++}
++static void nvmtl_fc_census_log(void)
++{
++    uint64_t d[NVMTL_FC_N];
++    for (unsigned k = 0; k < NVMTL_FC_N; k++) {
++        const uint64_t now = atomic_load_explicit(&g_fc[k], memory_order_relaxed);
++        d[k] = now - atomic_exchange_explicit(&g_fc_last[k], now, memory_order_relaxed);
++    }
++    if (!d[NVMTL_FC_BINDS] && !d[NVMTL_FC_DRAWS]) return;
++    char top[400] = ""; size_t off = 0;
++    uint64_t seen[NVMTL_FC_TAGS] = { 0 };
++    for (unsigned r = 0; r < 5; r++) {
++        unsigned best = NVMTL_FC_TAGS; uint64_t bd = 0;
++        for (unsigned i = 0; i < NVMTL_FC_TAGS; i++)
++            if (!seen[i] && atomic_load_explicit(&g_fc_tag[i], memory_order_relaxed) && g_fc_tag_draws[i] > bd) { bd = g_fc_tag_draws[i]; best = i; }
++        if (best == NVMTL_FC_TAGS) break;
++        seen[best] = 1;
++        int w = snprintf(top + off, sizeof top - off, " %08x:%llu/%llu", (unsigned)g_fc_tag[best], (unsigned long long)bd,
++                         (unsigned long long)g_fc_tag_tris[best]);
++        if (w > 0 && (size_t)w < sizeof top - off) off += (size_t)w;
++    }
++    nvlog("vk: fetch census (this window) - %llu fetch binds (one barrier each, draw-to-draw order), %llu fetch draws of %llu "
++          "triangles: %llu split into %llu pieces (+%llu barriers), %llu drawn whole | top pipelines, all time (tag:draws/tris):%s",
++          (unsigned long long)d[NVMTL_FC_BINDS], (unsigned long long)d[NVMTL_FC_DRAWS], (unsigned long long)d[NVMTL_FC_TRIS],
++          (unsigned long long)d[NVMTL_FC_SPLIT], (unsigned long long)d[NVMTL_FC_PIECES], (unsigned long long)d[NVMTL_FC_SPLIT_BARRIERS],
++          (unsigned long long)d[NVMTL_FC_WHOLE], top);
++}
+ static int nvmtl_fetch_layouts_locked(void)
+ {
+     if (g_fetchLayout) return 0;
+@@ -3544,7 +3596,8 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
+         if (!fs) { static int said; if (said++ < 4) nvlog("vk: framebuffer fetch set could not be made (mask 0x%x) - this draw is skipped", p->fetch_mask); c->nobind = 1; return; }
+         pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &fs, 0, NULL);
+         nvmtl_fetch_barrier(c);
+-        c->fetch_draw = 1;
++        c->fetch_draw = 1; c->fetch_tag = p->fetch_tag;
++        atomic_fetch_add_explicit(&g_fc[NVMTL_FC_BINDS], 1, memory_order_relaxed);
+     }
+ }
+ 
+@@ -4356,6 +4409,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+     out->tbany = 0; for (int k = 0; k < 4; k++) out->tbany |= (out->tbm[0][k] | out->tbm[1][k]) != 0;
+     (void)vkfmt;
+     out->fetch_mask = nvmtl_fbfetch_on() ? nvmtl_spirv_fetch_mask(fs, fn) : 0;   // the render pass below depends on it
++    out->fetch_tag = out->fetch_mask ? nvmtl_fetch_tag_of(fs, fn) : 0;
+     VkRenderPass pass = VK_NULL_HANDLE;
+     VKCK(nvmtl_make_render_pass(out, 0, &pass), "vkCreateRenderPass");
+     out->rp = pass;
+@@ -4391,6 +4445,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+     VkDescriptorSetLayout sl2[4] = { g_setLayout, g_setLayout, g_heapLayout, VK_NULL_HANDLE };
+     uint32_t nsl = g_heapSet ? 3 : 2;
+     out->fetch_mask = nvmtl_fbfetch_on() ? nvmtl_spirv_fetch_mask(fs, fn) : 0;
++    out->fetch_tag = out->fetch_mask ? nvmtl_fetch_tag_of(fs, fn) : 0;
+     out->fetch_zero = nvmtl_fbfetch_on() ? 0 : nvmtl_spirv_fetch_mask(fs, fn);
+     if (out->fetch_mask || out->fetch_zero) {
+         pthread_mutex_lock(&g_desc_lock); const int fl = nvmtl_fetch_layouts_locked(); pthread_mutex_unlock(&g_desc_lock);
+@@ -5690,11 +5745,41 @@ int nvmtl_vk_cmd_clear_image(nvk_cmdbuf *c, nvk_image *img, const float clear[4]
+  * NVMTL_FETCH_SPLIT_MAX triangles (default 256; a game's full-screen blend) stay whole: splitting them would cost far more
+  * than the ordering is worth there. NVMTL_FETCH_UNORDERED=1 draws every one whole.
+  */
++/* rdna3-macos task 037: in Safari's GPU process (com.apple.WebKit.GPU) the default limit is 0 - every fetch draw is drawn
++   whole, the barrier at each fetch bind (the order between draws) stays. Core Animation draws a canvas sprite as one
++   nine-part rect, 18 triangles: split, that was 17 more barriers per sprite (Fish Bowl at 400 fish: 14.4 ms of GPU per
++   frame against 1.5 ms whole, rdna3_fishbowl_bench). An explicit NVMTL_FETCH_SPLIT_MAX still wins. */
++static int nvmtl_fetch_split_default(void)
++{
++    const char *pn = getprogname();
++    const int gpu = pn && !strcmp(pn, "com.apple.WebKit.GPU");
++    nvlog("vk: framebuffer fetch draws split up to %d triangles by default%s", gpu ? 0 : 256,
++          gpu ? " - 0 in com.apple.WebKit.GPU: drawn whole, the barrier between draws stays (task 037)" : "");
++    return gpu ? 0 : 256;
++}
++static int nvmtl_fetch_split_decide(nvk_cmdbuf *c, uint32_t count, uint32_t instances);
+ static int nvmtl_fetch_split(nvk_cmdbuf *c, uint32_t count, uint32_t instances)
++{
++    const int r = nvmtl_fetch_split_decide(c, count, instances);
++    if (!c->fetch_draw) return r;
++    const uint64_t tris = c->topo == 3 ? (uint64_t)(count / 3) * instances : c->topo == 4 && count > 2 ? (uint64_t)(count - 2) * instances : 0;
++    atomic_fetch_add_explicit(&g_fc[NVMTL_FC_DRAWS], 1, memory_order_relaxed);
++    atomic_fetch_add_explicit(&g_fc[NVMTL_FC_TRIS], tris, memory_order_relaxed);
++    nvmtl_fc_note_tag(c->fetch_tag, tris);
++    if (r) {
++        const uint64_t pieces = r == 2 ? instances : (uint64_t)(count / 3) * instances;
++        atomic_fetch_add_explicit(&g_fc[NVMTL_FC_SPLIT], 1, memory_order_relaxed);
++        atomic_fetch_add_explicit(&g_fc[NVMTL_FC_PIECES], pieces, memory_order_relaxed);
++        atomic_fetch_add_explicit(&g_fc[NVMTL_FC_SPLIT_BARRIERS], pieces ? pieces - 1 : 0, memory_order_relaxed);
++    } else
++        atomic_fetch_add_explicit(&g_fc[NVMTL_FC_WHOLE], 1, memory_order_relaxed);
++    return r;
++}
++static int nvmtl_fetch_split_decide(nvk_cmdbuf *c, uint32_t count, uint32_t instances)
+ {
+     static int unordered = -1, maxTris = -1;
+     if (unordered < 0) { const char *e = getenv("NVMTL_FETCH_UNORDERED"); unordered = e && e[0] == '1'; }
+-    if (maxTris < 0) { const char *e = getenv("NVMTL_FETCH_SPLIT_MAX"); maxTris = e ? atoi(e) : 256; if (maxTris < 0) maxTris = 0; }
++    if (maxTris < 0) { const char *e = getenv("NVMTL_FETCH_SPLIT_MAX"); maxTris = e ? atoi(e) : nvmtl_fetch_split_default(); if (maxTris < 0) maxTris = 0; }
+     if (!c->fetch_draw || unordered) return 0;
+     /* NVMTL_FETCH_STRIP_INSTANCES=1: an instanced triangle-strip fetch draw goes one instance at a time (2 = per instance).
+        Core Animation draws text as one instance per glyph quad (buffer_image_blit, MTLPrimitiveType 4); neighbouring
+@@ -6036,6 +6121,7 @@ static void nvmtl_subwho_note(const char *who, uint64_t ns)
+             if (w > 0) off += (size_t)w;
+         }
+         nvlog("vk: submit census over %llu submissions - %s", (unsigned long long)total, line);
++        nvmtl_fc_census_log();
+     }
+ }
+ int nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who)
+diff --git a/nvmtl_vk.h b/nvmtl_vk.h
+index 4ae4589..c986016 100644
+--- a/nvmtl_vk.h
++++ b/nvmtl_vk.h
+@@ -39,6 +39,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
+     uint32_t fetch_zero;   /* framebuffer fetch is off but the fragment shader reads [[color(n)]]: set 3 holds the dummy image */
+     uint32_t stencil_emu;  /* the fragment shader's stencil export was lowered to a per-bit discard (push constant 160) */
+     uint32_t skip_draws;   /* NVMTL_SKIP_FS names this fragment shader: its draws are not recorded (hang bisection) */
++    uint32_t fetch_tag;    /* fetch_mask != 0: FNV-1a of the fragment SPIR-V, the fetch census's name for this pipeline */
+ } nvk_pipeline;
+ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
+ typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
+@@ -68,7 +69,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
+                  void *dcache[32]; void *dcachepool; unsigned ndcache;
+                  unsigned in_rp, occlusion_reset; uint32_t wseq;
+                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
+-                 unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
++                 unsigned fetch_draw, topo; uint32_t fetch_tag;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
+                  /* stencil export emulation (nvmtl_semu_draw): the bound pipeline's layout when it exports stencil, and the
+                     stencil reference / write masks / depth write last set, which each per-bit pass changes and restores */
+                  void *semu_layout; uint32_t st_ref[2], st_wmask[2]; int depth_write;
+-- 
+2.53.0
+
