@@ -52,6 +52,25 @@ bool isSetupAllowed(uint32_t msg, uint32_t param)
 	}
 }
 
+bool isPinAllowed(uint32_t msg, uint32_t param)
+{
+	const uint32_t clk = param >> 16, lo = param & 0xffffu;
+	switch (msg) {
+	case kMsgGetDpmFreqByIndex:
+		return (clk == kClkUclk || clk == kClkFclk) && (lo < 16 || lo == 0xff);
+	case kMsgSetHardMinByFreq:
+		return (clk == kClkUclk || clk == kClkFclk) && lo != 0;
+	case kMsgOverridePcieParameters: {
+		const uint32_t level = param >> 16, gen = (param >> 8) & 0xffu, lanes = param & 0xffu;
+		return level < kNumLinkLevels && gen <= 3 && lanes >= 1 && lanes <= 6;
+	}
+	case kMsgTransferTableSmu2Dram:
+		return param == kTableSmuMetrics;
+	default:
+		return false;
+	}
+}
+
 namespace {
 int sendCore(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r,
              bool skipPrePoll, bool allowed)
@@ -113,6 +132,11 @@ int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, ui
 int sendSetupMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r)
 {
 	return sendCore(io, mb, msg, param, timeoutUs, r, false, isSetupAllowed(msg, param));
+}
+
+int sendPinMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r)
+{
+	return sendCore(io, mb, msg, param, timeoutUs, r, false, isPinAllowed(msg, param));
 }
 
 FwStatus checkFwStatus(const RegIo &io, uint32_t smnAddr, uint32_t timeoutUs)

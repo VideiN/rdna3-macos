@@ -35,20 +35,25 @@
 #include <IOKit/pci/IOPCIDevice.h>
 
 #include "amd/dcn32.hpp"
+#include "amd/dcn32_scanout.hpp"
 #include "amd/vbios_obj.hpp"
+#include "amd/gfx11_cg.hpp"
 #include "amd/gfx11_cp.hpp"
 #include "amd/gfxhub3.hpp"
 #include "amd/gpuvm.hpp"
 #include "amd/hwio.hpp"
+#include "amd/navi31_regs.hpp"
 #include "amd/ih6.hpp"
 #include "amd/mes11.hpp"
 #include "amd/psp13.hpp"
 #include "amd/reg_base.hpp"
 #include "amd/sdma6.hpp"
+#include "amd/smu13_pin.hpp"
 #include "amd/smu13_setup.hpp"
 #include "amd/vm_tables.hpp"
 
 struct phxn_info;
+struct rdna3_smu_sample;
 
 class RDNA3Graphics : public IOService {
 	OSDeclareDefaultStructors(RDNA3Graphics)
@@ -58,6 +63,8 @@ public:
 	void stop(IOService *provider) override;
 	void free() override;
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+	void systemWillShutdown(IOOptionBits specifier) override;   // task 026: the live scanout torn down first
+	IOReturn setPowerState(unsigned long state, IOService *device) override;   // ack only (power plane membership)
 
 	// ---- Phase 2.6 services for IOAccelRDNA3NativeClient (thread-safe: gpuLock_ inside; lock order client -> gpuLock_) ----
 	bool uvmReady() const { return uvmOk_; }
@@ -88,6 +95,12 @@ public:
 	bool uvmFbReady() const { return fbOk_; }
 	uint64_t uvmFbSize() const { return fbOk_ ? rdna3::gpuvm::kFbSize : 0; }
 	IOReturn uvmFbRead(uint64_t off, uint64_t len, IOMemoryDescriptor *dst);
+	// task 026: selector 98, the live pipe-0 scanout status (reads only): [0] state (0 none, 1 live, 2 failed, 3 off)
+	// [1..13] the scanout::statusRegs values
+	IOReturn scanoutStatus(uint64_t out[1 + rdna3::scanout::kStatusRegs]);
+	// task 026 R-f: selector 97, one SMU metrics sample (TransferTableSmu2Dram(SMU_METRICS) on the main mailbox under
+	// smuLock_) + PCI PM / IOPM states + the Stage R pins + the scanout status; also logged (serial) once per call
+	IOReturn smuMetrics(struct rdna3_smu_sample *out);
 	void uvmClientEvent(int what);                            // 0 open, 1 close, 2 leak, 3 refused (stats)
 	void uvmPublish(const char *when);
 	void uvmDiag(const char *why);   // read-only stall dump, once per boot
@@ -136,7 +149,13 @@ private:
 	void runIh6();
 	void runPspAutoload();
 	bool runSmuSetup();
+	void runSmuPin();   // task 026 Stage R (answer 026-3 R-a / R-b): UCLK / FCLK hard min = max, PCIe freeze
 	void runSdma6();                                     // Phase 2.4 (answer 016): GFXHUB check + SDMA0 self-test
+	void runSdma1Idle();   // task 026 answer 5 R-CG1: SDMA1 queue 0 resumed empty -> RLC sees both SDMA engines idle
+	void runGfxCg();       // task 026 answer 5 R-CG2: GFX CGCG / CGLS / MGCG in RLC safe mode (-rdna3-nocg skips)
+	void gfxCgStop();      // stop(): CG off, SDMA1 halted
+	bool resolveGcTable(const rdna3::regs::RegDef *defs, unsigned n, uint32_t *out);
+	uint32_t rlcSdmaIntStat();
 	void runCp11();                                      // Phase 2.5 (answer 017): CP + doorbells + MES + KCQ/KGQ
 	const char *cpBringup(OSDictionary *cp, OSDictionary *db, OSDictionary *mes, OSDictionary *kcq, OSDictionary *kgq);
 	void cpTeardown(const char *why);
@@ -197,8 +216,8 @@ private:
 	static void ioMdelay(void *ctx, uint32_t ms);
 	static bool ioStage(void *ctx, const uint8_t *data, uint32_t len);
 
-	static constexpr unsigned kMaxWriteAllow = 384;   // answer 023: 224 (018) + the DCN sub-budget
-	static constexpr unsigned kDcnWriteBudget = 128;  // answer 023: DCN dwords (dcn32_regs.inc kW + SMUIO ROM_INDEX)
+	static constexpr unsigned kMaxWriteAllow = 512;   // answer 026 #8: 224 (018) + the 288 DCN sub-budget
+	static constexpr unsigned kDcnWriteBudget = 288;  // answer 023: DCN dwords (kW + SMUIO ROM_INDEX); 026: + Stage E
 	unsigned dcnAllowN_ = 0;
 	rdna3::dcn32::Regs *dcnRegs_ = nullptr;          // IOMalloc'd by runDcn32
 	rdna3::dcn32::Verdict dcnVerdict_{};
@@ -215,9 +234,24 @@ private:
 		uint8_t caps[16], ext[16];
 		bool extOk;
 		uint32_t pclkKhz;        // EDID DTD0
+		uint8_t edid[256];       // task 026 Stage E: the mode choice
+		uint16_t edidLen;
 	};
 	DpSink dpSink_[5] = {};
 	void dcnStageD(OSDictionary *top, const rdna3::vbios::Connector *conn, unsigned n, bool nodplink);
+	// task 026 Stage E: pipe 0 live scanout of the framebuffer slice on the first DP sink Stage C read
+	void dcnStageE(OSDictionary *top, const rdna3::vbios::Connector *conn, unsigned n, bool bars);
+	void dcnScanoutOff(const char *why);   // the teardown (stop / systemWillShutdown), once
+	rdna3::scanout::Report *scanRep_ = nullptr;   // IOMalloc'd by Stage E, freed in stop()
+	rdna3::scanout::Pre scanPre_{};
+	rdna3::dplink::Conn scanConn_{};
+	rdna3::dplink::State scanState_{};
+	uint32_t scanD0_[rdna3::dplink::kTrainRegs] = {};
+	unsigned scanAux_ = 0;
+	rdna3::vbios::Connector scanTable_[rdna3::vbios::kMaxConnectors] = {};
+	unsigned scanTableN_ = 0;
+	volatile bool scanLive_ = false;
+	bool pmJoined_ = false;
 	uint32_t wrAllow_[kMaxWriteAllow] = {};
 	unsigned wrAllowN_ = 0;
 	uint32_t refusedWrites_ = 0;
@@ -240,10 +274,21 @@ private:
 	rdna3::smu13::Mailbox smuMb_{};
 	bool smuMbOk_ = false;                // RDNA3Smu13 version queries succeeded on this mailbox
 	bool smuSetupOk_ = false;
+	// task 026 Stage R
+	IOLock *smuLock_ = nullptr;           // the MP1 main mailbox after start (Stage R pins, selector 97)
+	bool smuPinOk_ = false;               // R-a pins both OK: Stage E may run (fail closed)
+	const char *smuPinWhy_ = "not run";
+	uint32_t smuPinBits_ = 0, uclkPinMhz_ = 0, fclkPinMhz_ = 0, pcieGen_ = 0, pcieLanes_ = 0;
+	uint32_t smuMetricsCalls_ = 0;
 	bool rlcBootloadDone_ = false;
 
 	// Phase 2.4 state
 	rdna3::sdma6::Queue sdmaQ_{};
+	// task 026 answer 5 (RDNA3GfxCg.cpp)
+	rdna3::sdma6::Queue sdma1Q_{};
+	rdna3::gfx11cg::Regs cgRegs_{};
+	bool cgRegsOk_ = false, cgOn_ = false, sdmaIdleBoth_ = false;
+	OSDictionary *cgDict_ = nullptr;
 	volatile SInt32 sdmaTrapCount_ = 0;   // IVs client 0x0a src 0x31 (work loop, decodeIvs)
 	uint32_t sdmaTrapIv_[8] = {};         // first SDMA trap IV
 	// Phase 2.5 state

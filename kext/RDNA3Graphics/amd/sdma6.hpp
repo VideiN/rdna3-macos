@@ -20,6 +20,9 @@
 // Director answer 016: Q3(a) MMIO RB_WPTR/_HI + VRAM wptr-poll shadow (written + HDP flushed before the MMIO write),
 //   DOORBELL.ENABLE 0, no NBIO writes; SDMA1 untouched; CTXEMPTY_INT_ENABLE left 0; Q4(a) trap int_ctx 28-bit;
 //   Q5(a) queue stays enabled + idle after the self-test, stop() halts.
+// Task 026 answer 5 R-CG1 (Vermilion sdma_idle.sh, MIT): the RLC grants GFX CGCG only when BOTH engines report idle
+//   (RLC_RLCS_SDMA_INT_STAT == 0x3); a halted engine reads busy forever. SDMA1 queue 0 is now resumed too (empty ring,
+//   no work), and both engines get CNTL.CTXEMPTY_INT_ENABLE as upstream sdma_v6_0_ctxempty_int_enable(true).
 #pragma once
 
 #include <stdint.h>
@@ -133,6 +136,8 @@ struct Queue {
 	uint64_t wptr;        // dwords, monotonic (support_64bit_ptrs)
 	uint32_t writes;      // register writes issued
 	bool running;
+	bool ctxEmpty;        // resume(): set CNTL.CTXEMPTY_INT_ENABLE (sdma_v6_0_ctxempty_int_enable(true))
+	bool noTrap;          // resume(): leave CNTL.TRAP_ENABLE alone (SDMA1: no work, no trap IV)
 };
 
 struct ResumeResult {
@@ -143,7 +148,8 @@ struct ResumeResult {
 	uint32_t statusAfter;
 	uint32_t writes;
 };
-// Zero-fills ring / rptr wb / wptr shadow, then the start + gfx_resume sequence above, then TRAP_ENABLE 1.
+// Zero-fills ring / rptr wb / wptr shadow, then the start + gfx_resume sequence above, then TRAP_ENABLE 1
+// (unless q.noTrap). q.ctxEmpty also sets CTXEMPTY_INT_ENABLE right after HALT 0, as upstream.
 int resume(Queue &q, ResumeResult *res);
 
 struct SubmitInfo {

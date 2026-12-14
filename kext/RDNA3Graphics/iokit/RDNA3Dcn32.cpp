@@ -12,12 +12,18 @@
 //            passed; DMUB DIG1_TRANSMITTER_CONTROL ENABLE / SET_VOLTAGE_AND_PREEMPASIS / DISABLE only, the 8 DPn_DP_*
 //            training registers of that instance, DPCD 0x100..0x108 / 0x600; the link is off again at the end.
 //            -rdna3-nodplink skips it (state "disabled:-rdna3-nodplink").
+//   Stage E  (task 026 / Phase 5.2b) pipe 0 live scanout of the framebuffer slice on the first DP sink (amd/dcn32_scanout):
+//            DP_DTO0 -> OTG0 -> OPP0 / DPG0 -> DIGn -> DPn stream -> PHY (trained once by dplink keep-live), HUBP0 ->
+//            DPP0 -> MPCC0 at the slice's MC address. Normal boots run E and skip D; -rdna3-noscanout runs D, not E;
+//            -rdna3-scanbars leaves the DPG colour squares on. stop() / systemWillShutdown tear it down (dcnScanoutOff).
 // Every register resolves through IpRegTable against the golden DMU / SMUIO / NBIF bases (resolveExact); every write
 // goes through the allow-list, counted against the DCN sub-budget. Nothing here touches OTG / HUBP / DPP / OPP / DCCG
-// pixel clocks; DIG / PHY only through the DMUB transmitter commands of Stage D.
+// pixel clocks before Stage E; DIG / PHY only through the DMUB transmitter commands of Stage D / E.
 #include "RDNA3Graphics.hpp"
 
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -31,6 +37,7 @@
 #include "amd/dcn32.hpp"
 #include "amd/dcn32_ddc.hpp"
 #include "amd/dcn32_dplink.hpp"
+#include "amd/dcn32_scanout.hpp"
 #include "amd/dmub32.hpp"
 #include "amd/psp13.hpp"
 #include "amd/psp_ucode.hpp"
@@ -490,6 +497,8 @@ void RDNA3Graphics::dcnStageC(OSDictionary *top, const vbios::Connector *conn, u
 					memcpy(d.ext, ext, 16);
 					d.extOk = rcx == ddc::kOk;
 					d.pclkKhz = ei.pixelClockKhz;
+					d.edidLen = static_cast<uint16_t>(len > sizeof(d.edid) ? sizeof(d.edid) : len);
+					memcpy(d.edid, edid, d.edidLen);
 				}
 			}
 		} else {
@@ -581,6 +590,12 @@ int dlAuxWr(void *p, uint32_t a, const uint8_t *b, unsigned n)
 	               ddc::aux(*x->c, x->aux, 0x80, a, b, static_cast<uint8_t>(n), nullptr, 0, &got, &x->dg) == ddc::kOk
 	           ? 0
 	           : 1;
+}
+uint64_t monoUs(void *)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000u;
 }
 void dlDelay(void *, uint32_t us)
 {
@@ -848,8 +863,268 @@ void RDNA3Graphics::dcnStageD(OSDictionary *top, const vbios::Connector *conn, u
 	    traceW1);
 }
 
+namespace {
+const char *scanRefused(int rc)
+{
+	switch (rc) {
+	case scanout::kErrPre: return "refused:precondition";
+	case scanout::kErrMode: return "refused:mode";
+	case scanout::kErrPolicy: return "refused:policy";
+	case scanout::kErrLink: return "refused:link";
+	case scanout::kErrArg: return "refused:arguments";
+	case scanout::kErrDmubDead: return "refused:dmub-dead";
+	default: return nullptr;
+	}
+}
+}  // namespace
+
+void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, unsigned n, bool bars)
+{
+	OSDictionary *sd = OSDictionary::withCapacity(96);
+	if (!sd)
+		return;
+	const char *st = nullptr, *why = nullptr;
+	char stBuf[48];
+	int e = -1;
+	for (unsigned i = 0; i < 5 && e < 0; i++)
+		if (dpSink_[i].ok && dpSink_[i].conn < n)
+			e = static_cast<int>(i);
+	if (!scanRep_)
+		scanRep_ = static_cast<scanout::Report *>(IOMalloc(sizeof(scanout::Report)));
+	if (scanRep_)
+		memset(scanRep_, 0, sizeof(scanout::Report));
+	const dcn32::Regs &R = *dcnRegs_;
+	const RegIo io = makeIo();
+	if (!dmubBooted_) {
+		st = "skipped:dmub-not-up";
+	} else if (e < 0) {
+		st = "skipped:no-dp-sink";
+	} else if (!scanRep_) {
+		st = "no-memory";
+	} else {
+		const DpSink &d = dpSink_[e];
+		dplink::Conn k{};
+		dplink::InstRegs g{};
+		dplink::Sink sink{};
+		scanout::Mode m{};
+		if (!dplink::connFrom(conn[d.conn], &k) || k.aux != static_cast<unsigned>(e) || !dplink::instRegs(k.dig, &g)) {
+			st = "refused:connector";
+		} else if (!dplink::parseSink(d.caps, d.ext, d.extOk, &sink)) {
+			st = "refused:sink-caps";
+		} else if (!scanout::pickMode(d.edid, d.edidLen, &m, &why)) {
+			st = "refused:no-mode";
+		} else {
+			scanTableN_ = n > vbios::kMaxConnectors ? vbios::kMaxConnectors : n;
+			memcpy(scanTable_, conn, scanTableN_ * sizeof(vbios::Connector));
+			ddc::Ctx c{io, R, scanTable_, scanTableN_, 0};
+			DlCtx x{io, &R, &c, static_cast<unsigned>(e), dmub32::MemIo{this, ioVramWrite, ioVramRead}, {}, 0};
+			const dplink::Io dio{&x, dlRd, dlWr, dlDmub, dlAuxRd, dlAuxWr, dlDelay};
+			scanout::readPre(dio, R, k.dig, gpuvm::kFbLo, &scanPre_);
+			dcn32::Reg plan[256];
+			const unsigned np = scanout::planRegs(k.dig, plan, 256);
+			dcn32::Reg t[dplink::kTrainRegs];
+			dplink::trainRegs(g, t);
+			unsigned ok = 0;
+			for (unsigned i = 0; i < np && i < 256; i++)
+				ok += allowWriteDcn(R.dw[plan[i]]);
+			for (dcn32::Reg r : t)
+				ok += allowWriteDcn(R.dw[r]);
+			dNum(sd, "allow_listed", ok);
+			if (np > 256 || ok != np + dplink::kTrainRegs) {
+				st = "refused:allow-list-full";
+			} else {
+				for (unsigned i = 0; i < dplink::kTrainRegs; i++)
+					scanD0_[i] = io.rreg(io.ctx, R.dw[t[i]]);
+				scanout::Opts o{};
+				o.bars = bars;
+				o.nowUs = monoUs;
+				const int rc = scanout::enable(dio, R, k, sink, m, scanPre_, o, scanD0_, &scanState_, scanRep_);
+				if (rc == scanout::kOk) {
+					scanConn_ = k;
+					scanAux_ = static_cast<unsigned>(e);
+					scanLive_ = true;
+					st = "live";
+				} else if (const char *r = scanRefused(rc)) {
+					st = r;
+				} else {
+					snprintf(stBuf, sizeof(stBuf), "failed:%s", scanRep_->step ? scanRep_->step : "?");
+					st = stBuf;
+				}
+				why = scanRep_->why;
+				dNum(sd, "aux_defers", x.dg.retries);
+				dNum(sd, "aux_timeouts", x.dg.timeouts);
+				dStr(sd, "last_dmub", dmub32::statusName(x.lastDmub));
+			}
+			dNum(sd, "path", k.path, 8);
+			dNum(sd, "dig", k.dig, 8);
+			dNum(sd, "aux", static_cast<unsigned>(e), 8);
+		}
+		dStr(sd, "mode_source", scanout::sourceName(m.source));
+		dNum(sd, "mode_vic", m.vic, 8);
+		dNum(sd, "pclk_khz", m.pclkKhz);
+		dNum(sd, "h_active", m.hActive, 16);
+		dNum(sd, "h_total", m.hTotal, 16);
+		dNum(sd, "h_front", m.hFront, 16);
+		dNum(sd, "h_sync", m.hSync, 16);
+		dNum(sd, "v_active", m.vActive, 16);
+		dNum(sd, "v_total", m.vTotal, 16);
+		dNum(sd, "v_front", m.vFront, 16);
+		dNum(sd, "v_sync", m.vSync, 16);
+		dBool(sd, "h_neg", m.hNeg);
+		dBool(sd, "v_neg", m.vNeg);
+	}
+	dStr(sd, "state", st);
+	dStr(sd, "why", why ? why : "");
+	dBool(sd, "scanbars", bars);
+	if (scanRep_ && e >= 0) {
+		const scanout::Report &r = *scanRep_;
+		const scanout::Pre &p = scanPre_;
+		dStr(sd, "result", scanout::rcName(r.rc));
+		dStr(sd, "step", r.step ? r.step : "");
+		dNum(sd, "surf_mc", p.surfMc, 64);
+		dNum(sd, "surf_offset", gpuvm::kFbLo, 64);
+		dNum(sd, "refclk_khz", p.refKhz);
+		dNum(sd, "pre_pg0_status", p.pg0);
+		dNum(sd, "pre_global_timer", p.globalTimer);
+		dNum(sd, "pre_det0", p.det0);
+		dNum(sd, "pre_compbuf", p.compbuf);
+		dNum(sd, "pre_fb_base", p.fbBase);
+		dNum(sd, "pre_fb_top", p.fbTop);
+		dNum(sd, "pre_aperture_lo", p.apLo);
+		dNum(sd, "pre_aperture_hi", p.apHi);
+		dNum(sd, "pre_vm_fault", p.vmFault);
+		dNum(sd, "pre_pixel_rate_div", p.pixDiv);
+		dNum(sd, "pre_dram_state", p.dramState);
+		dNum(sd, "pre_dig_fe_cntl", p.feCntl);
+		dNum(sd, "pre_dig_be_cntl", p.beCntl);
+		dNum(sd, "pre_dig_fifo", p.fifo);
+		dStr(sd, "policy", r.policy ? r.policy->name : "");
+		dNum(sd, "dlg_vstartup", r.dlg.vstartup);
+		dNum(sd, "dlg_vupdate_offset", r.dlg.vupdateOffset);
+		dNum(sd, "dlg_vtg", r.dlg.vtg);
+		dNum(sd, "dlg_blank_offset_0", r.dlg.blankOffset0);
+		dNum(sd, "dlg_blank_offset_1", r.dlg.blankOffset1);
+		dNum(sd, "dlg_dst_dimensions", r.dlg.dstDimensions);
+		dNum(sd, "dlg_ref_freq_to_pix", r.dlg.refFreqToPix);
+		dNum(sd, "dlg_per_line_delivery", r.dlg.perLineDelivery);
+		dNum(sd, "dlg_ttu_qos_wm", r.dlg.ttuQosWm);
+		dNum(sd, "link_rate", r.link.rate, 8);
+		dNum(sd, "lanes", r.link.lanes, 8);
+		dNum(sd, "vid_m", r.vidM);
+		dStr(sd, "train_result", dplink::rcName(r.train.rc));
+		dBool(sd, "train_kept", r.train.kept);
+		dNum(sd, "train_cr_loops", r.train.crLoops, 8);
+		dNum(sd, "train_eq_loops", r.train.eqLoops, 8);
+		dNum(sd, "train_vs", r.train.vs, 8);
+		dNum(sd, "train_pe", r.train.pe, 8);
+		dNum(sd, "train_pattern", r.train.pattern, 8);
+		dData(sd, "train_dpcd_200_205_after", r.train.after, 6);
+		dNum(sd, "frames_before_link_50ms", r.framesBeforeLink);
+		dNum(sd, "frames_before_link_us", r.framesBeforeLinkUs);
+		dNum(sd, "m_elapsed_us", r.m.elapsedUs);
+		dBool(sd, "otg_started_before_link", r.otgStartedBeforeLink);
+		dNum(sd, "m_otg_control", r.m.otgCtl);
+		dNum(sd, "m_frames", r.m.frames);
+		dNum(sd, "m_hz_x100", r.m.hzX100);
+		dNum(sd, "m_underflow_samples", r.m.underflowSamples);
+		dNum(sd, "m_samples", r.m.samples);
+		dNum(sd, "m_odm_global_before_clear", r.m.odmGlobal);
+		dNum(sd, "m_hubp_cntl_before_clear", r.m.hubpCntl);
+		dNum(sd, "m_vid_stream_cntl", r.m.vidStream);
+		dNum(sd, "m_dig_fifo", r.m.digFifo);
+		dNum(sd, "m_pixel_rate_cntl", r.m.pixRate);
+		dNum(sd, "m_vm_fault", r.m.vmFault);
+		dNum(sd, "m_inuse", (static_cast<uint64_t>(r.m.inuseHi & 0xffff) << 32) | r.m.inuseLo, 64);
+		dNum(sd, "m_earliest_inuse", (static_cast<uint64_t>(r.m.earliestHi & 0xffff) << 32) | r.m.earliestLo, 64);
+		dNum(sd, "m_address", (static_cast<uint64_t>(r.m.addrHi & 0xffff) << 32) | r.m.addrLo, 64);
+		dNum(sd, "m_dpg_control", r.m.dpgCtl);
+		dData(sd, "m_dpcd_202_204", r.m.dpcd, 3);
+		dBool(sd, "m_dpcd_ok", r.m.dpcdOk);
+		dNum(sd, "m_bad", r.m.bad);
+		dNum(sd, "writes", r.writes);
+		dNum(sd, "refused", r.refused);
+		dNum(sd, "polls", r.polls);
+		dNum(sd, "poll_timeouts", r.pollTimeouts);
+		dNum(sd, "stage", r.stage);
+		dNum(sd, "down_stage", r.downStage);
+		dNum(sd, "down_writes", r.downWrites);
+		dNum(sd, "down_bad", r.downBad);
+		dNum(sd, "dmub_cmds", scanState_.dmubSent);
+		dNum(sd, "dmub_max_us", scanState_.dmubMaxUs);
+		dBool(sd, "dmub_dead", scanState_.dmubDead);
+		if (r.logN) {   // every MMIO write: (BAR5 dword, value) pairs
+			uint32_t *lg = static_cast<uint32_t *>(IOMalloc(r.logN * 8u));
+			if (lg) {
+				for (uint32_t i = 0; i < r.logN; i++) {
+					lg[2 * i] = R.dw[r.log[i].reg];
+					lg[2 * i + 1] = r.log[i].v;
+				}
+				dData(sd, "write_log", lg, r.logN * 8u);
+				IOFree(lg, r.logN * 8u);
+			}
+		}
+		LOG("dcn: Stage E: %s%s%s: %s %ux%u pclk %u kHz (VIC %u), MC 0x%llx, refclk %u kHz, link 0x%02x x%u VID_M 0x%x, "
+		    "train %s CR %u EQ %u vs %u pe %u, frames before link %u / 50 ms",
+		    st, why ? " / " : "", why ? why : "", scanout::sourceName(r.mode.source), r.mode.hActive,
+		    r.mode.vActive, r.mode.pclkKhz, r.mode.vic, static_cast<unsigned long long>(p.surfMc), p.refKhz,
+		    r.link.rate, r.link.lanes, r.vidM, dplink::rcName(r.train.rc), r.train.crLoops, r.train.eqLoops,
+		    r.train.vs, r.train.pe, r.framesBeforeLink);
+		LOG("dcn: Stage E E1: OTG0_CONTROL 0x%08x, %u frames in %u us (%u.%02u Hz), underflow %u / %u samples (ODM 0x%08x "
+		    "HUBP 0x%08x before clear), VID_STREAM 0x%08x, DIG_FIFO 0x%08x, PIXEL_RATE 0x%08x, VM_FAULT 0x%08x, "
+		    "EARLIEST_INUSE 0x%x_%08x (INUSE 0x%x_%08x), DPCD 0x202.. %02x %02x %02x, bad 0x%x; %u writes, %u refused, %u DMUB cmds",
+		    r.m.otgCtl, r.m.frames, r.m.elapsedUs, r.m.hzX100 / 100, r.m.hzX100 % 100, r.m.underflowSamples, r.m.samples,
+		    r.m.odmGlobal, r.m.hubpCntl, r.m.vidStream, r.m.digFifo, r.m.pixRate, r.m.vmFault,
+		    r.m.earliestHi & 0xffff, r.m.earliestLo, r.m.inuseHi & 0xffff, r.m.inuseLo, r.m.dpcd[0], r.m.dpcd[1], r.m.dpcd[2], r.m.bad, r.writes, r.refused, scanState_.dmubSent);
+	} else {
+		LOG("dcn: Stage E: %s", st);
+	}
+	top->setObject("scanout", sd);
+	sd->release();
+	dcnSurveyAgain(top, "survey_after_e");
+}
+
+void RDNA3Graphics::dcnScanoutOff(const char *why)
+{
+	if (!scanLive_ || !scanRep_ || !dcnRegs_)
+		return;
+	scanLive_ = false;
+	const dcn32::Regs &R = *dcnRegs_;
+	const RegIo io = makeIo();
+	ddc::Ctx c{io, R, scanTable_, scanTableN_, 0};
+	DlCtx x{io, &R, &c, scanAux_, dmub32::MemIo{this, ioVramWrite, ioVramRead}, {}, 0};
+	const dplink::Io dio{&x, dlRd, dlWr, dlDmub, dlAuxRd, dlAuxWr, dlDelay};
+	const int rc = scanout::teardown(dio, R, scanConn_, scanPre_, scanD0_, &scanState_, scanRep_);
+	LOG("dcn: Stage E teardown (%s): %s, stages 0x%x undone, %u writes, bad 0x%x, link off %s (DISABLE %d, 0x600 = "
+	    "0x%02x)",
+	    why, scanout::rcName(rc), scanRep_->downStage, scanRep_->downWrites, scanRep_->downBad,
+	    dplink::rcName(scanRep_->off.rc), scanRep_->off.disableSent, scanRep_->off.power);
+}
+
+IOReturn RDNA3Graphics::scanoutStatus(uint64_t out[1 + scanout::kStatusRegs])
+{
+	for (unsigned i = 0; i <= scanout::kStatusRegs; i++)
+		out[i] = 0;
+	if (!scanRep_ || !dcnRegs_ || !mmio_)
+		return kIOReturnNotReady;
+	out[0] = scanLive_ ? 1 : scanRep_->rc ? 2 : 3;
+	if (!scanLive_)
+		return kIOReturnSuccess;
+	dcn32::Reg r[scanout::kStatusRegs];
+	if (!scanout::statusRegs(scanConn_.dig, r))
+		return kIOReturnNotReady;
+	const RegIo io = makeIo();
+	for (unsigned i = 0; i < scanout::kStatusRegs; i++)
+		out[1 + i] = io.rreg(io.ctx, dcnRegs_->dw[r[i]]);
+	return kIOReturnSuccess;
+}
+
 void RDNA3Graphics::dcnStop()
 {
+	dcnScanoutOff("stop");   // before the DMCUB reset: the teardown sends TRANSMITTER DISABLE
+	if (scanRep_) {
+		IOFree(scanRep_, sizeof(scanout::Report));
+		scanRep_ = nullptr;
+	}
 	if (!dmubBooted_ || !dcnRegs_)
 		return;
 	bool halted = false;
@@ -867,6 +1142,8 @@ void RDNA3Graphics::runDcn32()
 	const char *st = "not-run";
 	const bool nodcn = bootArg("-rdna3-nodcn") || bootArg("-rdna3-nocp");
 	const bool nodplink = bootArg("-rdna3-nodplink");
+	const bool noscanout = bootArg("-rdna3-noscanout");
+	const bool scanbars = bootArg("-rdna3-scanbars");
 	uint8_t *img = nullptr;
 	if (!regsOk_ || !regs_) {
 		st = "no-discovery";
@@ -892,6 +1169,11 @@ void RDNA3Graphics::runDcn32()
 					top->setObject("dplink", dd);
 					dd->release();
 				}
+				if (OSDictionary *sd = OSDictionary::withCapacity(1)) {
+					dStr(sd, "state", "disabled:-rdna3-nodcn");
+					top->setObject("scanout", sd);
+					sd->release();
+				}
 			} else {
 				// Stage C': the VBIOS (kept for CW3 and the connector table)
 				img = static_cast<uint8_t *>(IOMalloc(dcn32::kRomMax));
@@ -913,8 +1195,27 @@ void RDNA3Graphics::runDcn32()
 					dcnStageC(top, conn, nconn);
 				else
 					LOG("dcn: Stage C skipped (%s)", nconn ? "pins dead" : "no VBIOS connector table");
-				// Stage D (task 024): train-only DP link check on the sinks Stage C read
-				dcnStageD(top, conn, nconn, nodplink);
+				// answer 026 #6: a normal boot runs Stage E (one live training) and skips the Stage D train-only runs;
+				// -rdna3-noscanout runs Stage D as in task 024 and no Stage E
+				// answer 026-3 #1: Stage E only when the Stage R pins (runSmuPin) answered OK; otherwise Stage D as
+				// with -rdna3-noscanout (fail closed)
+				if (noscanout || !smuPinOk_) {
+					dcnStageD(top, conn, nconn, nodplink);
+					if (OSDictionary *sd = OSDictionary::withCapacity(2)) {
+						dStr(sd, "state", noscanout ? "disabled:-rdna3-noscanout" : "disabled:smu-pin");
+						if (!noscanout)
+							dStr(sd, "why", smuPinWhy_);
+						top->setObject("scanout", sd);
+						sd->release();
+					}
+				} else {
+					if (OSDictionary *dd = OSDictionary::withCapacity(1)) {
+						dStr(dd, "state", "skipped:stage-e");
+						top->setObject("dplink", dd);
+						dd->release();
+					}
+					dcnStageE(top, conn, nconn, scanbars);
+				}
 				st = "done";
 			}
 		}

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -121,9 +122,13 @@ static void testTable(const char *hdr, const char *smuioHdr, const char *nbioHdr
 		auto o = def.find(n), b = def.find(n + "_BASE_IDX");
 		CHECK(o != def.end() && o->second == d.local, "%s local 0x%x vs header", d.name, d.local);
 		CHECK(b != def.end() && b->second == d.seg, "%s BASE_IDX %u vs header", d.name, d.seg);
-		CHECK(d.seg == 1 || d.seg == 2, "%s: only DMU seg1 / seg2 are used", d.name);
+		// task 026 Stage E0: the MPC block (MPCC*, MPC_OUT*) is DMU seg3 (0x9000); seg0 / seg4 stay unused
+		CHECK(d.seg >= 1 && d.seg <= 3, "%s: only DMU seg1..seg3 are used", d.name);
+		// task 026 Stage E: MPCC0 / MPC_OUT0 become kE (pipe 0 scanout); seg3 is never kW / kL
+		if (d.seg == 3)
+			CHECK(n.compare(0, 3, "MPC") == 0 && (d.flags & dcn32::kS) && !(d.flags & (dcn32::kW | dcn32::kL)), "%s: seg3 is MPC, survey / Stage E only", d.name);
 		CHECK(dcn32::goldenDw(static_cast<dcn32::Reg>(i)) == dcn32::kGoldenSeg[d.seg] + d.local, "%s golden", d.name);
-		CHECK(d.flags & (dcn32::kS | dcn32::kW | dcn32::kL | dcn32::kF), "%s has no flag", d.name);
+		CHECK(d.flags & (dcn32::kS | dcn32::kW | dcn32::kL | dcn32::kF | dcn32::kE), "%s has no flag", d.name);
 		// task 024: kL only on the DPn_DP_* training registers (never W too), kF alone and only on UNIPHY RESERVED13
 		if (d.flags & dcn32::kL)
 			CHECK(n.compare(0, 2, "DP") == 0 && n.find("_DP_") == 3 && !(d.flags & dcn32::kW), "%s: kL", d.name);
@@ -147,7 +152,7 @@ static void testTable(const char *hdr, const char *smuioHdr, const char *nbioHdr
 	}
 	// DPHY_* are AUX analog front-end controls (dcn32_dio_link_encoder.c aux init), not the PHY link
 	// task 024 Stage D allow-lists the 8 kL registers of one DP instance at run time
-	CHECK(writable + 1 + 8 <= 128, "writable DCN dwords %u + ROM_INDEX + 8 Stage D within the 128 sub-budget", writable);
+	CHECK(writable + 1 + 8 <= 288, "writable DCN dwords %u + ROM_INDEX + 8 Stage D within the 288 sub-budget (Stage E: test_dcn_so)", writable);
 	std::printf("table: %u writable DCN dwords (+1 SMUIO ROM_INDEX)\n", writable);
 	// strides used by the families
 	using namespace dcn32;
@@ -418,6 +423,7 @@ static void testVbios()
 
 #include "tools/test_dcn_bc.inc"
 #include "tools/test_dcn_dl.inc"
+#include "tools/test_dcn_so.inc"
 
 int main(int argc, char **argv)
 {
@@ -429,6 +435,7 @@ int main(int argc, char **argv)
 	testDdc();
 	testSubmit();
 	testDplink();
+	testScanout();
 	std::printf("test_dcn: %d passed, %d failed\n", gPass, gFail);
 	return gFail ? 1 : 0;
 }

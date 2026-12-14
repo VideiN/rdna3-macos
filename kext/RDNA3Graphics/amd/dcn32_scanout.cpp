@@ -1,0 +1,1071 @@
+// SPDX-License-Identifier: MIT
+// RDNA3Graphics — task 026 Stage E: DCN 3.2 pipe 0 live scanout. See amd/dcn32_scanout.hpp.
+#include "amd/dcn32_scanout.hpp"
+
+namespace rdna3 {
+namespace scanout {
+
+using namespace dcn32;
+
+static_assert(kSurfBytes == 8294400u, "1920 x 1080 x 4");
+
+// ---- mode ---------------------------------------------------------------------------------------------------------
+const char *sourceName(uint8_t s)
+{
+	switch (s) {
+	case kSrcVic: return "cta-vic";
+	case kSrcDtd: return "edid-dtd";
+	default: return "none";
+	}
+}
+
+namespace {
+struct VicDef {
+	uint8_t vic;
+	Mode m;
+};
+// CTA-861-G table 1 (progressive, 1:1 pixel repetition): the 1920x1080 VICs, preferred in this order.
+const VicDef kVics[] = {
+	{16, {148500, 2200, 1920, 88, 44, 1125, 1080, 4, 5, false, false, 16, kSrcVic}},
+	{31, {148500, 2640, 1920, 528, 44, 1125, 1080, 4, 5, false, false, 31, kSrcVic}},
+};
+}  // namespace
+
+bool vicMode(uint8_t vic, Mode *m)
+{
+	for (const VicDef &v : kVics)
+		if (v.vic == vic) {
+			if (m)
+				*m = v.m;
+			return true;
+		}
+	return false;
+}
+
+bool modeSane(const Mode &m)
+{
+	return m.pclkKhz >= 25000 && m.pclkKhz <= 600000 && m.hActive && m.vActive && m.hSync && m.vSync &&
+	       static_cast<uint32_t>(m.hActive) + m.hFront + m.hSync < m.hTotal &&
+	       static_cast<uint32_t>(m.vActive) + m.vFront + m.vSync < m.vTotal && m.hTotal <= 0x7fff && m.vTotal <= 0x7fff;
+}
+
+bool dtdMode(const uint8_t d[18], Mode *m)
+{
+	const uint32_t pclk = static_cast<uint32_t>(d[0] | (d[1] << 8)) * 10u;
+	if (!pclk)
+		return false;
+	Mode x{};
+	x.pclkKhz = pclk;
+	const uint32_t ha = d[2] | ((d[4] & 0xf0u) << 4), hb = d[3] | ((d[4] & 0x0fu) << 8);
+	const uint32_t va = d[5] | ((d[7] & 0xf0u) << 4), vb = d[6] | ((d[7] & 0x0fu) << 8);
+	const uint32_t hf = d[8] | ((d[11] & 0xc0u) << 2), hs = d[9] | ((d[11] & 0x30u) << 4);
+	const uint32_t vf = (d[10] >> 4) | ((d[11] & 0x0cu) << 2), vs = (d[10] & 0x0fu) | ((d[11] & 0x03u) << 4);
+	if (d[17] & 0x80)
+		return false;   // interlaced
+	x.hActive = static_cast<uint16_t>(ha);
+	x.hTotal = static_cast<uint16_t>(ha + hb);
+	x.hFront = static_cast<uint16_t>(hf);
+	x.hSync = static_cast<uint16_t>(hs);
+	x.vActive = static_cast<uint16_t>(va);
+	x.vTotal = static_cast<uint16_t>(va + vb);
+	x.vFront = static_cast<uint16_t>(vf);
+	x.vSync = static_cast<uint16_t>(vs);
+	const bool digitalSep = (d[17] & 0x18) == 0x18;
+	x.vNeg = digitalSep ? !(d[17] & 0x04) : false;
+	x.hNeg = digitalSep ? !(d[17] & 0x02) : false;
+	x.vic = 0;
+	x.source = kSrcDtd;
+	if (!modeSane(x))
+		return false;
+	if (m)
+		*m = x;
+	return true;
+}
+
+namespace {
+bool edidBlockOk(const uint8_t *b)
+{
+	uint8_t s = 0;
+	for (unsigned i = 0; i < 128; i++)
+		s = static_cast<uint8_t>(s + b[i]);
+	return s == 0;
+}
+bool fits(const Mode &m) { return m.hActive == kSurfW && m.vActive == kSurfH; }
+}  // namespace
+
+bool pickMode(const uint8_t *edid, unsigned len, Mode *m, const char **why)
+{
+	static const uint8_t kHdr[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+	const char *w = "no EDID";
+	if (why)
+		*why = nullptr;
+	if (!edid || len < 128) {
+		if (why)
+			*why = w;
+		return false;
+	}
+	for (unsigned i = 0; i < 8; i++)
+		if (edid[i] != kHdr[i]) {
+			if (why)
+				*why = "EDID header";
+			return false;
+		}
+	if (!edidBlockOk(edid)) {
+		if (why)
+			*why = "EDID base block checksum";
+		return false;
+	}
+	const unsigned blocks = len / 128;
+	const unsigned ext = edid[0x7e] < blocks ? edid[0x7e] : blocks - 1;
+	// 1. a CTA short video descriptor of a 1920x1080 VIC, in kVics preference order
+	bool seen[256] = {};
+	for (unsigned e = 1; e <= ext; e++) {
+		const uint8_t *b = edid + 128 * e;
+		if (b[0] != 0x02 || !edidBlockOk(b))
+			continue;
+		const unsigned dtdOff = b[2] >= 4 && b[2] <= 127 ? b[2] : 4;
+		for (unsigned p = 4; p < dtdOff;) {
+			const unsigned tag = b[p] >> 5, n = b[p] & 31u;
+			if (p + 1 + n > dtdOff)
+				break;
+			if (tag == 2)
+				for (unsigned i = 0; i < n; i++) {
+					uint8_t v = b[p + 1 + i];
+					if (v >= 129 && v <= 192)
+						v &= 0x7f;   // native flag
+					seen[v] = true;
+				}
+			p += 1 + n;
+		}
+	}
+	for (const VicDef &v : kVics)
+		if (seen[v.vic] && fits(v.m)) {
+			if (m)
+				*m = v.m;
+			return true;
+		}
+	// 2. a detailed timing of the slice's size: base block first, then the CTA blocks
+	for (unsigned i = 0; i < 4; i++) {
+		Mode x;
+		if (dtdMode(edid + 0x36 + 18 * i, &x) && fits(x)) {
+			if (m)
+				*m = x;
+			return true;
+		}
+	}
+	for (unsigned e = 1; e <= ext; e++) {
+		const uint8_t *b = edid + 128 * e;
+		if (b[0] != 0x02 || !edidBlockOk(b) || b[2] < 4 || b[2] > 127)
+			continue;
+		for (unsigned p = b[2]; p + 18 <= 127; p += 18) {
+			Mode x;
+			if (dtdMode(b + p, &x) && fits(x)) {
+				if (m)
+					*m = x;
+				return true;
+			}
+		}
+	}
+	if (why)
+		*why = "the sink offers no 1920x1080 progressive mode (CTA VIC 16 / 31 or a detailed timing)";
+	return false;
+}
+
+// ---- DLG / TTU ------------------------------------------------------------------------------------------------------
+uint32_t dchubRefKhz(uint32_t v)
+{
+	const uint32_t div = v & 0xfu;
+	return (v & 0x1000u) && div ? 100000u / div : 0;
+}
+
+bool computeDlg(const Mode &m, uint32_t refKhz, Dlg *d)
+{
+	if (!d || !modeSane(m) || !refKhz)
+		return false;
+	const uint64_t pclk = m.pclkKhz, ref = refKhz;
+	const uint32_t vblank = m.vTotal - m.vActive;
+	const uint32_t vBlankStart = m.vTotal - m.vFront, vBlankEnd = vBlankStart - m.vActive;
+	const uint32_t hBlankEnd = m.hTotal - m.hFront - m.hActive;
+	Dlg x{};
+	x.vstartup = vblank - 1u;
+	x.vupdateOffset = m.hTotal / 4u;
+	const uint32_t fp2 = x.vstartup > vBlankEnd + 1u ? x.vstartup - vBlankEnd - 1u : 0u;   // optc1_program_timing
+	x.vtg = (vBlankStart << 16) | fp2;                                                     // VCOUNT_INIT = blank start
+	const uint32_t hEnd = static_cast<uint32_t>(hBlankEnd * ref / pclk);                    // refcyc_h_blank_end
+	x.blankOffset0 = (vBlankEnd << 16) | hEnd;
+	x.blankOffset1 = (2u * m.vTotal - m.vFront - m.vActive - x.vstartup) * 4u;              // min_dst_y_next_start
+	x.dstDimensions = static_cast<uint32_t>(256u * m.hTotal * ref / pclk);                 // refcyc_per_htotal
+	x.refFreqToPix = static_cast<uint32_t>((ref << 19) / pclk);
+	x.perLineDelivery = static_cast<uint32_t>(m.hActive * ref / pclk);                     // luma only
+	x.ttuQosWm = static_cast<uint32_t>(4u * m.hTotal * ref / pclk) << 16;                  // QoS level high
+	if (hEnd > 0x1fff || vBlankEnd > 0x7fff || x.blankOffset1 > 0x3ffff || x.dstDimensions > 0x1fffff ||
+	    x.refFreqToPix > 0x1fffff || x.perLineDelivery > 0x1fff || (x.ttuQosWm >> 16) > 0x3fff || x.vstartup > 0x3ff ||
+	    fp2 > 0x7fff)
+		return false;
+	*d = x;
+	return true;
+}
+
+namespace {
+// The DML policy of Linux amdgpu for CEA 1080p60 at a 50 MHz DCHUB refclk: pipe-0 DP fields from the capture
+// phx_p0_plan_1080p60.inc; the fields that file does not carry (VBLANK_PARAMETERS_1..4, NOM_PARAMETERS_0..7,
+// PREFETCH_SETTINGS_C) from phx_s2_plan_1080p60.inc (pipe 1, the same timing). Vermilion, MIT.
+const Policy kPolicies[] = {
+	{148500, 2200, 1125, 50000, 0x6a, 0x95, 0x33, 0x13f, 0x2f092492, 0x00080000, {0x201, 0x1a4, 0, 0x1a4, 0},
+	 {0x200, 0xd249, 0, 0, 0x20, 0xd24, 0, 0}, 0xe0005c6c, 0x08005631, 0x2a88, "cea-1080p60@50MHz"},
+};
+}  // namespace
+
+const Policy *findPolicy(const Mode &m, uint32_t refKhz)
+{
+	for (const Policy &p : kPolicies)
+		if (p.pclkKhz == m.pclkKhz && p.hTotal == m.hTotal && p.vTotal == m.vTotal && p.refKhz == refKhz)
+			return &p;
+	return nullptr;
+}
+
+// ---- watermarks ----------------------------------------------------------------------------------------------------
+const uint8_t kWmOrder[kWmSets] = {1, 2, 3, 0};   // B, C, D, then A (wm144.sh)
+const WmSet kWmValues[kWmSets] = {
+	{0x281, 0x349, 0x18f, 0xac8, 0x96b, 0x50a1, 0x763, 0x3b, 0},   // A
+	{0x1c8, 0x290, 0x12c, 0xa73, 0x916, 0x4fe8, 0x6aa, 0x26, 0},   // B
+	{0x281, 0x349, 0x18f, 0xac8, 0x96b, 0xc45, 0xc45, 0x3b, 0},    // C (dummy p-state set)
+	{0x281, 0x349, 0x18f, 0xac8, 0x96b, 0x50a1, 0x763, 0x3b, 0},   // D
+};
+
+void wmRegs(unsigned set, Reg out[kWmRegsPerSet], uint32_t v[kWmRegsPerSet])
+{
+#define WMSET(S)                                                                                                       \
+	{DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_##S, DCHUBBUB_ARB_REFCYC_PER_TRIP_TO_MEMORY_##S,                             \
+	 DCHUBBUB_ARB_FRAC_URG_BW_NOM_##S, DCHUBBUB_ARB_FRAC_URG_BW_FLIP_##S, DCHUBBUB_ARB_ALLOW_SR_ENTER_WATERMARK_##S,     \
+	 DCHUBBUB_ARB_ALLOW_SR_EXIT_WATERMARK_##S, DCHUBBUB_ARB_UCLK_PSTATE_CHANGE_WATERMARK_##S,                           \
+	 DCHUBBUB_ARB_FCLK_PSTATE_CHANGE_WATERMARK_##S, DCHUBBUB_ARB_USR_RETRAINING_WATERMARK_##S}
+	static const Reg kR[kWmSets][kWmRegsPerSet] = {WMSET(A), WMSET(B), WMSET(C), WMSET(D)};
+#undef WMSET
+	const unsigned s = set < kWmSets ? set : 0;
+	const WmSet &w = kWmValues[s];
+	const uint32_t x[kWmRegsPerSet] = {w.urgency, w.refcycPerTrip, w.fracUrgBwNom, w.fracUrgBwFlip, w.srEnter,
+	                                   w.srExit, w.uclkPstate, w.fclkPstate, w.usrRetraining};
+	for (unsigned i = 0; i < kWmRegsPerSet; i++) {
+		out[i] = kR[s][i];
+		v[i] = x[i];
+	}
+}
+
+const char *wmSkipReason(uint32_t globalTimer, uint32_t dramState)
+{
+	if (globalTimer != kWmTimer)
+		return "DCHUBBUB_GLOBAL_TIMER_CNTL is not 0x1002 (50 MHz refclk): the values would need scaling";
+	if ((dramState & 3u) != 2u)
+		return "stutter is not forced off (ARB_DRAM_STATE_CNTL low bits != 2)";
+	return nullptr;
+}
+
+// ---- link / stream -------------------------------------------------------------------------------------------------
+bool pickScanLink(const dplink::Sink &s, uint32_t pclkKhz, dplink::Link *out)
+{
+	static const uint8_t kRates[] = {dplink::kRbr, dplink::kHbr, dplink::kHbr2};
+	if (!out || !pclkKhz || !(s.maxLanes == 1 || s.maxLanes == 2 || s.maxLanes == 4))
+		return false;
+	for (uint8_t rate : kRates) {
+		if (rate > s.maxRate)
+			break;
+		const dplink::Link l{rate, s.maxLanes};
+		if (dplink::linkKbps(l) * 2u >= static_cast<uint64_t>(pclkKhz) * 24u * 3u) {
+			*out = l;
+			return true;
+		}
+	}
+	return false;
+}
+
+uint32_t vidM(uint32_t pclkKhz, uint8_t rate)
+{
+	const uint64_t sym = static_cast<uint64_t>(dplink::symclk10k(rate)) * 10u;
+	return sym ? static_cast<uint32_t>(static_cast<uint64_t>(kVidN) * pclkKhz / sym) : 0;
+}
+
+void msa(const Mode &m, uint32_t out[4])
+{
+	const uint32_t hStart = m.hTotal - m.hActive - m.hFront, vStart = m.vTotal - m.vActive - m.vFront;
+	out[0] = (static_cast<uint32_t>(m.hTotal) << 16) | m.vTotal;
+	out[1] = (hStart << 16) | vStart;
+	out[2] = ((static_cast<uint32_t>(m.hSync) | (m.hNeg ? 0x8000u : 0u)) << 16) | m.vSync | (m.vNeg ? 0x8000u : 0u);
+	out[3] = (static_cast<uint32_t>(m.hActive) << 16) | m.vActive;
+}
+
+// ---- allow-list ----------------------------------------------------------------------------------------------------
+namespace {
+bool digit(char c) { return c >= '0' && c <= '9'; }
+// -1: not an instanced DIG / DP register; otherwise its instance
+int linkInst(const char *n)
+{
+	if (n[0] == 'D' && n[1] == 'I' && n[2] == 'G' && digit(n[3]) && n[4] == '_')
+		return n[3] - '0';
+	if (n[0] == 'D' && n[1] == 'P' && digit(n[2]) && n[3] == '_')
+		return n[2] - '0';
+	return -1;
+}
+}  // namespace
+
+bool regAllowed(Reg x, unsigned dig)
+{
+	if (static_cast<unsigned>(x) >= kNumRegs || !(kRegs[x].flags & kE) || dig >= dplink::kNumDig)
+		return false;
+	const int i = linkInst(kRegs[x].name);
+	return i < 0 || static_cast<unsigned>(i) == dig;
+}
+
+bool writeAllowed(const Regs &r, unsigned dig, uint32_t dw)
+{
+	if (!dw || (dw >= dplink::kMmvmSemLo && dw <= dplink::kMmvmSemHi))
+		return false;
+	for (unsigned i = 0; i < kNumRegs; i++)
+		if (r.dw[i] == dw && regAllowed(static_cast<Reg>(i), dig))
+			return true;
+	return false;
+}
+
+unsigned planRegs(unsigned dig, Reg *out, unsigned max)
+{
+	unsigned n = 0;
+	for (unsigned i = 0; i < kNumRegs; i++)
+		if (regAllowed(static_cast<Reg>(i), dig)) {
+			if (out && n < max)
+				out[n] = static_cast<Reg>(i);
+			n++;
+		}
+	return n;
+}
+
+const char *rcName(int rc)
+{
+	switch (rc) {
+	case kOk: return "ok";
+	case kErrPre: return "precondition";
+	case kErrMode: return "mode";
+	case kErrPolicy: return "policy";
+	case kErrLink: return "link-choice";
+	case kErrClock: return "clock";
+	case kErrOtg: return "otg";
+	case kErrTrain: return "training";
+	case kErrStream: return "stream";
+	case kErrPlane: return "plane";
+	case kErrVerify: return "verify";
+	case kErrRefused: return "refused";
+	case kErrDmubDead: return "dmub-dead";
+	case kErrArg: return "arg";
+	case kErrBudget: return "write-budget";
+	default: return "?";
+	}
+}
+
+// ---- E-a -----------------------------------------------------------------------------------------------------------
+namespace {
+struct Pipe {   // the DIG / DP stream registers of one instance
+	Reg fe, be, beEn, fifo, pixFmt, msaColor, msaMisc, msa[4], secCntl, secFraming4, vidTiming, vidN, vidM, steer,
+	    vidStream;
+};
+#define PIPE(n)                                                                                                        \
+	{DIG##n##_DIG_FE_CNTL, DIG##n##_DIG_BE_CNTL, DIG##n##_DIG_BE_EN_CNTL, DIG##n##_DIG_FIFO_CTRL0,                   \
+	 DP##n##_DP_PIXEL_FORMAT, DP##n##_DP_MSA_COLORIMETRY, DP##n##_DP_MSA_MISC,                                         \
+	 {DP##n##_DP_MSA_TIMING_PARAM1, DP##n##_DP_MSA_TIMING_PARAM2, DP##n##_DP_MSA_TIMING_PARAM3,                        \
+	  DP##n##_DP_MSA_TIMING_PARAM4},                                                                                   \
+	 DP##n##_DP_SEC_CNTL, DP##n##_DP_SEC_FRAMING4, DP##n##_DP_VID_TIMING, DP##n##_DP_VID_N, DP##n##_DP_VID_M,          \
+	 DP##n##_DP_STEER_FIFO, DP##n##_DP_VID_STREAM_CNTL}
+const Pipe kPipe[dplink::kNumDig] = {PIPE(0), PIPE(1), PIPE(2), PIPE(3), PIPE(4)};
+#undef PIPE
+}  // namespace
+
+bool statusRegs(unsigned dig, Reg out[kStatusRegs])
+{
+	if (dig >= dplink::kNumDig)
+		return false;
+	const Reg r[kStatusRegs] = {OTG0_OTG_STATUS_FRAME_COUNT, OTG0_OTG_CONTROL, ODM0_OPTC_INPUT_GLOBAL_CONTROL,
+	                            HUBP0_DCHUBP_CNTL, kPipe[dig].vidStream, kPipe[dig].fifo, OTG0_PIXEL_RATE_CNTL,
+	                            DCN_VM_FAULT_STATUS, HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE,
+	                            HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH,
+	                            HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH,
+	                            DPG0_DPG_CONTROL};
+	for (unsigned i = 0; i < kStatusRegs; i++)
+		out[i] = r[i];
+	return true;
+}
+
+void readPre(const dplink::Io &io, const Regs &r, unsigned dig, uint64_t surfOffset, Pre *p)
+{
+	auto rd = [&](Reg x) { return io.rd(io.ctx, r.dw[x]); };
+	Pre x{};
+	x.pg0 = rd(DOMAIN0_PG_STATUS);
+	x.globalTimer = rd(DCHUBBUB_GLOBAL_TIMER_CNTL);
+	x.det0 = rd(DCHUBBUB_DET0_CTRL);
+	x.compbuf = rd(DCHUBBUB_COMPBUF_CTRL);
+	x.fbBase = rd(DCN_VM_FB_LOCATION_BASE);
+	x.fbTop = rd(DCN_VM_FB_LOCATION_TOP);
+	x.apLo = rd(HUBPREQ0_DCN_VM_SYSTEM_APERTURE_LOW_ADDR);
+	x.apHi = rd(HUBPREQ0_DCN_VM_SYSTEM_APERTURE_HIGH_ADDR);
+	x.vmFault = rd(DCN_VM_FAULT_STATUS);
+	x.otgCtl[0] = rd(OTG0_OTG_CONTROL);
+	x.otgCtl[1] = rd(OTG1_OTG_CONTROL);
+	x.otgCtl[2] = rd(OTG2_OTG_CONTROL);
+	x.otgCtl[3] = rd(OTG3_OTG_CONTROL);
+	x.dramState = rd(DCHUBBUB_ARB_DRAM_STATE_CNTL);
+	x.pixDiv = rd(OTG_PIXEL_RATE_DIV);
+	if (dig < dplink::kNumDig) {
+		const Pipe &g = kPipe[dig];
+		x.beEn = rd(g.beEn);
+		x.vidStream = rd(g.vidStream);
+		x.feCntl = rd(g.fe);
+		x.beCntl = rd(g.be);
+		x.fifo = rd(g.fifo);
+	}
+	x.dig = dig;
+	x.refKhz = dchubRefKhz(x.globalTimer);
+	x.surfMc = (static_cast<uint64_t>(x.fbBase & 0xffffffu) << 24) + surfOffset;
+	*p = x;
+}
+
+const char *judgePre(const Pre &p)
+{
+	if (p.dig >= dplink::kNumDig)
+		return "no DIG instance";
+	if (p.pg0 & 0xc0000000u)
+		return "DOMAIN0 (HUBP0 / DPP0) is power-gated";
+	if (!p.refKhz)
+		return "DCHUBBUB global timer (DCHUB refclk) not enabled";
+	if ((p.det0 & 0x1fu) < 3)
+		return "DCHUBBUB DET0 below 3 segments";
+	if (p.compbuf & 0x80000000u)
+		return "DCHUBBUB COMPBUF CONFIG_ERROR";
+	if (p.surfMc & 0xffu)
+		return "the slice's MC address is not 256-byte aligned";
+	const uint64_t fbLo = static_cast<uint64_t>(p.fbBase & 0xffffffu) << 24;
+	const uint64_t fbHi = (static_cast<uint64_t>(p.fbTop & 0xffffffu) + 1u) << 24;
+	if (!(p.fbBase & 0xffffffu) || p.surfMc < fbLo || p.surfMc + kSurfBytes > fbHi)
+		return "the slice is outside DCN_VM_FB_LOCATION";
+	const uint64_t apLo = static_cast<uint64_t>(p.apLo & 0x3fffffffu) << 18;
+	const uint64_t apHi = (static_cast<uint64_t>(p.apHi & 0x3fffffffu) + 1u) << 18;
+	if (p.surfMc < apLo || p.surfMc + kSurfBytes > apHi)
+		return "the slice is outside the HUBPREQ0 system aperture";
+	if (p.vmFault)
+		return "DCN_VM_FAULT_STATUS is not 0";
+	for (uint32_t c : p.otgCtl)
+		if (c & 0x10001u)
+			return "an OTG is already running";
+	if ((p.pixDiv & 7u) != 6u)
+		return "OTG_PIXEL_RATE_DIV OTG0 is not K1 /1, K2 /4 (DP one pixel per clock)";
+	if (p.beEn & 1u)
+		return "the DIG BE is already enabled";
+	if (p.vidStream & 0x10001u)
+		return "the DP stream is already on";
+	return nullptr;
+}
+
+// ---- the run -------------------------------------------------------------------------------------------------------
+struct Ctx {
+	const dplink::Io &io;
+	const Regs &r;
+	const dplink::Conn &k;
+	dplink::State &st;
+	Report &rep;
+	const Pipe &g;
+	bool failed = false;
+
+	uint32_t rd(Reg x) { return io.rd(io.ctx, r.dw[x]); }
+	bool wr(Reg x, uint32_t v)
+	{
+		if (failed)
+			return false;
+		if (!regAllowed(x, k.dig) || !writeAllowed(r, k.dig, r.dw[x])) {
+			rep.refused++;
+			failed = true;
+			if (!rep.why)
+				rep.why = "mmio write off the allow-list";
+			return false;
+		}
+		if (rep.logN >= kMaxWrites) {
+			failed = true;
+			if (!rep.why)
+				rep.why = "write budget (kMaxWrites) exhausted";
+			return false;
+		}
+		io.wr(io.ctx, r.dw[x], v);
+		rep.log[rep.logN].reg = static_cast<uint16_t>(x);
+		rep.log[rep.logN].v = v;
+		rep.logN++;
+		rep.writes++;
+		return true;
+	}
+	bool rmw(Reg x, uint32_t v, uint32_t mask) { return wr(x, (rd(x) & ~mask) | (v & mask)); }
+	void delay(uint32_t us) { io.delayUs(io.ctx, us); }
+	const Opts *opts = nullptr;
+	uint64_t now() const { return opts && opts->nowUs ? opts->nowUs(opts->clockCtx) : 0; }
+	// poll until (reg & mask) == want, in 10 us steps up to `us`
+	bool poll(Reg x, uint32_t mask, uint32_t want, uint32_t us)
+	{
+		rep.polls++;
+		const uint32_t step = us >= 10000 ? 1000 : 10;
+		for (uint32_t t = 0;; t += step) {
+			if ((rd(x) & mask) == want)
+				return true;
+			if (t >= us)
+				break;
+			delay(step);
+		}
+		rep.pollTimeouts++;
+		return false;
+	}
+	bool budgetOrRefused() const { return failed; }
+};
+
+namespace {
+constexpr uint32_t kFifoBase = 0x1cu, kFifoEnable = 0x1u, kFifoReset = 0x2u, kFifoResetDone = 0x100000u;
+constexpr uint32_t kStreamKeepout = 0x100000u, kStreamEnable = 0x1u, kStreamDisDefer2 = 0x200u, kStreamStatus = 0x10000u;
+constexpr uint32_t kSteerTu = 0x3f000000u, kSteerReset = 0x1u;
+constexpr uint32_t kPixFmt8bpc1ppc = 0x01000000u, kMsaMisc0Rgb8 = 0x20000000u, kSecFraming4 = 0x20000000u;
+constexpr uint32_t kVidTimingGen = 0x100u;
+constexpr uint32_t kOtgCtlDp = 0x1200u, kOtgCtlMask = 0x00307301u, kOtgMasterEn = 0x1u, kOtgMasterState = 0x10000u;
+constexpr uint32_t kOtgBusy = 0x10000u, kVtgEnable = 0x80000000u;
+constexpr uint32_t kDpgCtlMask = 0x01ff3171u, kDpgBlack = 0x41u, kDpgBars = 0x01u;
+constexpr uint32_t kHubpCntlMask = 0x0b00f7f5u, kHubpBlank = 0x1u, kHubpUnderflow = 0x70000000u,
+                   kHubpUnderflowClear = 0x80000000u;
+constexpr uint32_t kOdmUnderflow = 0x400u, kOdmUnderflowClear = 0x1000u;
+constexpr uint32_t kFeMask = 0xd017f177u, kBeMask = 0x70077f07u;
+constexpr uint32_t kDigFifoErr = 0x30000000u, kDioFifoErr = 0xc000u;
+
+uint32_t beCntl(const dplink::Conn &k, bool feOn)   // DIG_MODE 0 (DP SST), DIG_HPD_SELECT, DIG_FE_SOURCE_SELECT
+{
+	return (static_cast<uint32_t>(k.hpd) << 28) | (feOn ? (0x100u << k.dig) : 0u);
+}
+
+bool fifoResetPulse(Ctx &x)   // Linux enc32_reset_fifo
+{
+	const Pipe &g = x.g;
+	x.wr(g.fifo, kFifoBase | kFifoEnable | kFifoReset);
+	if (!x.poll(g.fifo, kFifoResetDone, kFifoResetDone, 1000))
+		return false;
+	x.wr(g.fifo, kFifoBase | kFifoEnable | kFifoResetDone);
+	if (!x.poll(g.fifo, kFifoResetDone, 0, 1000))
+		return false;
+	return x.wr(g.fifo, kFifoBase | kFifoEnable);
+}
+
+int fail(Ctx &x, int rc, const char *why)
+{
+	if (!x.rep.why)
+		x.rep.why = why;
+	return x.rep.rc = rc;
+}
+
+// E-b: arbiter, OPTC / OTG clocks, DP_DTO0 -> OTG0
+int stageClocks(Ctx &x, const Mode &m, const Pre &pre)
+{
+	x.rep.step = "e-b-clocks";
+	if (!x.rmw(DCHUBBUB_ARB_DRAM_STATE_CNTL, 0x2u, 0x3u))   // ALLOW_SELF_REFRESH_FORCE_ENABLE 1, VALUE 0 (answer #1)
+		return fail(x, kErrRefused, "arbiter write refused");
+	x.rep.stage |= kStageArb;
+	// R-c: watermark sets B, C, D, A while stutter is forced off (re-read: the write above must have landed)
+	x.rep.wmSkip = wmSkipReason(pre.globalTimer, x.rd(DCHUBBUB_ARB_DRAM_STATE_CNTL));
+	if (!x.rep.wmSkip) {
+		for (unsigned i = 0; i < kWmSets; i++) {
+			Reg r[kWmRegsPerSet];
+			uint32_t v[kWmRegsPerSet];
+			wmRegs(kWmOrder[i], r, v);
+			for (unsigned j = 0; j < kWmRegsPerSet; j++)
+				x.wr(r[j], v[j]);
+		}
+		if (x.failed)
+			return fail(x, kErrRefused, "watermark write refused");
+		x.rep.wmWritten = true;
+	}
+	x.rep.stage |= kStageClk;
+	x.rmw(ODM0_OPTC_INPUT_CLOCK_CONTROL, 0x3u, 0x3u);
+	if (!x.failed && !x.poll(ODM0_OPTC_INPUT_CLOCK_CONTROL, 0x4u, 0x4u, 1000))
+		return fail(x, kErrClock, "ODM0 OPTC input clock never on");
+	x.rmw(OTG0_OTG_CLOCK_CONTROL, 0x3u, 0x13u);
+	if (!x.failed && !x.poll(OTG0_OTG_CLOCK_CONTROL, 0x100u, 0x100u, 1000))
+		return fail(x, kErrClock, "OTG0 clock never on");
+	x.wr(DP_DTO0_PHASE, m.pclkKhz * 1000u);
+	x.wr(DP_DTO0_MODULO, kDpRefClkHz);
+	x.rmw(OTG0_PIXEL_RATE_CNTL, 0x1010u, 0x333bu);   // DP_DTO0_ENABLE, PIPE0_DTO_SRC_SEL 1 (DIO FIFO errors W1C)
+	if (x.failed)
+		return fail(x, kErrRefused, "clock write refused");
+	if (!x.poll(OTG0_PIXEL_RATE_CNTL, 0x80u, 0x80u, 1000))
+		return fail(x, kErrClock, "DP_DTO0 enable status never set");
+	return kOk;
+}
+
+// E-c: OTG0 timing, VTG0, OPP0, DPG0 black (or bars), ODM0 source, master enable (optc1_program_timing order)
+int stageOtg(Ctx &x, const Mode &m, const Dlg &d, const Policy &p, const Opts &o)
+{
+	x.rep.step = "e-c-otg";
+	const uint32_t hBlankStart = m.hTotal - m.hFront, hBlankEnd = hBlankStart - m.hActive;
+	const uint32_t vBlankStart = m.vTotal - m.vFront, vBlankEnd = vBlankStart - m.vActive;
+	x.rep.stage |= kStageOtg;
+	x.rmw(OTG0_OTG_H_TOTAL, m.hTotal - 1u, 0x7fffu);
+	x.rmw(OTG0_OTG_H_SYNC_A, static_cast<uint32_t>(m.hSync) << 16, 0x7fff7fffu);
+	x.rmw(OTG0_OTG_H_BLANK_START_END, (hBlankEnd << 16) | hBlankStart, 0x7fff7fffu);
+	x.rmw(OTG0_OTG_H_SYNC_A_CNTL, m.hNeg ? 1u : 0u, 0x00030001u);
+	x.rmw(OTG0_OTG_V_TOTAL, m.vTotal - 1u, 0x7fffu);
+	x.rmw(OTG0_OTG_V_SYNC_A, static_cast<uint32_t>(m.vSync) << 16, 0x7fff7fffu);
+	x.rmw(OTG0_OTG_V_BLANK_START_END, (vBlankEnd << 16) | vBlankStart, 0x7fff7fffu);
+	x.rmw(OTG0_OTG_V_SYNC_A_CNTL, m.vNeg ? 1u : 0u, 0x101u);
+	x.rmw(OTG0_OTG_CONTROL, kOtgCtlDp, kOtgCtlMask);
+	x.rmw(OTG0_OTG_VSTARTUP_PARAM, d.vstartup, 0x3ffu);
+	x.rmw(OTG0_OTG_VUPDATE_PARAM, (p.vupdateWidth << 16) | d.vupdateOffset, 0x03ffffffu);
+	x.rmw(OTG0_OTG_VREADY_PARAM, p.vready, 0xffffu);
+	x.rmw(VTG0_CONTROL, d.vtg, 0xffff7fffu);
+	x.rmw(ODM0_OPTC_DATA_FORMAT_CONTROL, 0, 0x33u);
+	x.rmw(OTG0_OTG_H_TIMING_CNTL, 0, 0x103u);
+	x.rmw(OPP_PIPE0_OPP_PIPE_CONTROL, 0x1u, 0x11u);
+	if (!x.failed && !x.poll(OPP_PIPE0_OPP_PIPE_CONTROL, 0x2u, 0x2u, 1000))
+		return fail(x, kErrClock, "OPP0 pipe clock never on");
+	const uint32_t dim = (static_cast<uint32_t>(m.hActive) << 16) | m.vActive;
+	x.rmw(DPG0_DPG_DIMENSIONS, dim, 0x3fff3fffu);
+	x.rmw(DPG0_DPG_OFFSET_SEGMENT, 0, 0x3fff3fffu);
+	x.wr(DPG0_DPG_COLOUR_B_CB, 0);
+	x.wr(DPG0_DPG_COLOUR_G_Y, 0);
+	x.wr(DPG0_DPG_COLOUR_R_CR, 0);
+	x.rmw(DPG0_DPG_CONTROL, o.bars ? kDpgBars : kDpgBlack, kDpgCtlMask);
+	x.rmw(DPG0_DPG_DIMENSIONS, dim, 0x3fff3fffu);
+	x.rmw(ODM0_OPTC_DATA_SOURCE_SELECT, 0xfff00000u, 0xffff0303u);   // one segment, seg0 = OPP0
+	x.rmw(VTG0_CONTROL, d.vtg | kVtgEnable, 0xffff7fffu);
+	x.rmw(OTG0_OTG_CONTROL, kOtgCtlDp | kOtgMasterEn, kOtgCtlMask);
+	if (x.failed)
+		return fail(x, kErrRefused, "OTG write refused");
+	// DP: OTG_START_POINT_CNTL 1 may hold the OTG until the DP stream starts (optc1_program_timing), so neither the
+	// master state nor the frame count is a pass / fail here: both are recorded, and E-g judges the running pipe
+	x.rep.otgStartedBeforeLink = x.poll(OTG0_OTG_CONTROL, kOtgMasterState, kOtgMasterState, 20000);
+	const uint64_t t0 = x.now();
+	const uint32_t f0 = x.rd(OTG0_OTG_STATUS_FRAME_COUNT);
+	x.delay(50000);
+	x.rep.framesBeforeLink = (x.rd(OTG0_OTG_STATUS_FRAME_COUNT) - f0) & 0xffffffu;
+	x.rep.framesBeforeLinkUs = o.nowUs ? static_cast<uint32_t>(x.now() - t0) : 50000u;
+	return kOk;
+}
+
+// E-d (before the link): DIG FE from OTG0, BE DP SST, stream attributes, FIFO (setup_dio_stream_attribute order)
+int stageDig(Ctx &x, const Mode &m)
+{
+	x.rep.step = "e-d-dig";
+	const Pipe &g = x.g;
+	uint32_t ms[4];
+	msa(m, ms);
+	x.rep.stage |= kStageDig;
+	x.rmw(g.fe, 0x100u, kFeMask);   // DIG_STEREOSYNC_GATE_EN, SOURCE_SELECT = OTG0
+	x.rmw(g.be, beCntl(x.k, false), kBeMask);
+	x.rmw(g.fe, 0x100u, kFeMask);
+	x.wr(g.pixFmt, kPixFmt8bpc1ppc);
+	x.wr(g.msaColor, kMsaMisc0Rgb8);
+	x.wr(g.msaMisc, 0);
+	for (int i = 0; i < 4; i++)
+		x.wr(g.msa[i], ms[i]);
+	x.wr(g.secFraming4, kSecFraming4);
+	x.wr(g.secCntl, 0);
+	x.rmw(g.be, beCntl(x.k, true), kBeMask);
+	x.wr(g.fifo, kFifoBase);
+	x.wr(g.fifo, kFifoBase | kFifoReset);
+	x.wr(g.fifo, kFifoBase);
+	x.wr(g.fifo, kFifoBase | kFifoEnable);
+	return x.failed ? fail(x, kErrRefused, "DIG write refused") : kOk;
+}
+
+// E-e: after training: BE re-setup, FIFO pulse, M/N, steer FIFO, stream on (enc32_stream_encoder_dp_unblank order)
+int stageStream(Ctx &x, const Mode &m, dplink::Link l)
+{
+	x.rep.step = "e-e-stream";
+	const Pipe &g = x.g;
+	x.rep.stage |= kStageStream;
+	x.rmw(g.be, beCntl(x.k, false), kBeMask);
+	x.rmw(g.be, beCntl(x.k, true), kBeMask);
+	x.wr(g.fifo, kFifoBase | kFifoEnable);
+	if (!x.failed && !fifoResetPulse(x))
+		return fail(x, kErrStream, "DIG FIFO reset never completed");
+	x.wr(g.secCntl, 0);
+	x.wr(g.fifo, kFifoBase | kFifoEnable);
+	x.wr(g.pixFmt, kPixFmt8bpc1ppc);
+	x.wr(g.vidTiming, 0);   // DP_VID_N_MUL 0 (one pixel per clock)
+	x.wr(g.vidN, kVidN);
+	x.rep.vidM = vidM(m.pclkKhz, l.rate);
+	x.wr(g.vidM, x.rep.vidM);
+	x.wr(g.vidTiming, kVidTimingGen);
+	x.wr(g.pixFmt, kPixFmt8bpc1ppc);
+	x.wr(g.vidStream, kStreamKeepout);
+	x.wr(g.steer, kSteerTu | kSteerReset);
+	x.wr(g.steer, kSteerTu);
+	x.wr(g.fifo, kFifoBase | kFifoEnable);
+	if (!x.failed && !fifoResetPulse(x))
+		return fail(x, kErrStream, "DIG FIFO reset never completed");
+	x.wr(g.vidStream, kStreamKeepout | kStreamEnable);
+	if (x.failed)
+		return fail(x, kErrRefused, "stream write refused");
+	if (!x.poll(g.vidStream, kStreamStatus, kStreamStatus, 100000))
+		return fail(x, kErrStream, "DP_VID_STREAM_STATUS never rose (100 ms)");
+	return kOk;
+}
+
+bool lock(Ctx &x, bool on)
+{
+	if (!x.rmw(OTG0_OTG_MASTER_UPDATE_LOCK, on ? 1u : 0u, 1u))
+		return false;
+	if (on)
+		x.poll(OTG0_OTG_MASTER_UPDATE_LOCK, 0x100u, 0x100u, 2000);   // optc1_lock: UPDATE_LOCK_STATUS (recorded only)
+	return true;
+}
+
+// E-f: HUBP0 / DPP0 / MPCC0 under the OTG0 master update lock (dcn20_program_pipe order), then DPG off.
+int stagePlane(Ctx &x, const Mode &m, const Dlg &d, const Policy &p, uint64_t mc, const Opts &o)
+{
+	x.rep.step = "e-f-plane";
+	const uint32_t hBlankStart = m.hTotal - m.hFront, hBlankEnd = hBlankStart - m.hActive;
+	const uint32_t vBlankStart = m.vTotal - m.vFront, vBlankEnd = vBlankStart - m.vActive;
+	const uint32_t surf = (kSurfH << 16) | kSurfW;
+	x.rep.stage |= kStagePlane;
+	lock(x, true);
+	x.rmw(HUBP0_HUBP_CLK_CNTL, 0x11111u, 0xf1011111u);
+	x.rmw(DPP_TOP0_DPP_CONTROL, 0x70000010u, 0x71055510u);
+	x.rmw(HUBP0_DCHUBP_CNTL, kHubpBlank, kHubpCntlMask);   // blank, VTG_SEL 0 (OTG0), TTU enabled
+	x.rmw(HUBP0_DCHUBP_REQ_SIZE_CONFIG, 0x055d0300u, 0x077f1f77u);
+	x.rmw(HUBP0_DCHUBP_REQ_SIZE_CONFIG_C, 0, 0x007f1f77u);
+	x.rmw(HUBP0_DCSURF_ADDR_CONFIG, 0, 0x000730c7u);
+	x.rmw(HUBP0_DCSURF_TILING_CONFIG, 0x80u, 0x00000b9fu);   // linear
+	x.rmw(HUBP0_DCSURF_SURFACE_CONFIG, 8u, 0x00000f7fu);     // ARGB8888 (BGRA8 in memory)
+	x.rmw(HUBPRET0_HUBPRET_CONTROL, 0x00e40000u, 0xfffffff0u);
+	x.rmw(HUBPREQ0_DCN_EXPANSION_MODE, 0x55u, 0xffu);
+	x.rmw(HUBPREQ0_DCSURF_FLIP_CONTROL, 0x04100000u, 0x3ff730f3u);
+	x.rmw(HUBPREQ0_DCSURF_FLIP_CONTROL2, 0x40u, 0x17ffu);
+	x.rmw(HUBPREQ0_VMID_SETTINGS_0, 0, 0xfu);
+	x.rmw(HUBPREQ0_BLANK_OFFSET_0, d.blankOffset0, 0x7fff1fffu);
+	x.rmw(HUBPREQ0_BLANK_OFFSET_1, d.blankOffset1, 0x0003ffffu);
+	x.rmw(HUBPREQ0_DST_DIMENSIONS, d.dstDimensions, 0x001fffffu);
+	x.rmw(HUBPREQ0_DST_AFTER_SCALER, p.dstAfterScaler, 0x00071fffu);
+	x.rmw(HUBPREQ0_REF_FREQ_TO_PIX_FREQ, d.refFreqToPix, 0x001fffffu);
+	static const Reg kVb[5] = {HUBPREQ0_VBLANK_PARAMETERS_0, HUBPREQ0_VBLANK_PARAMETERS_1, HUBPREQ0_VBLANK_PARAMETERS_2,
+	                           HUBPREQ0_VBLANK_PARAMETERS_3, HUBPREQ0_VBLANK_PARAMETERS_4};
+	for (int i = 0; i < 5; i++)
+		x.rmw(kVb[i], p.vblank[i], i ? 0x007fffffu : 0x00003f7fu);
+	static const Reg kNom[8] = {HUBPREQ0_NOM_PARAMETERS_0, HUBPREQ0_NOM_PARAMETERS_1, HUBPREQ0_NOM_PARAMETERS_2,
+	                            HUBPREQ0_NOM_PARAMETERS_3, HUBPREQ0_NOM_PARAMETERS_4, HUBPREQ0_NOM_PARAMETERS_5,
+	                            HUBPREQ0_NOM_PARAMETERS_6, HUBPREQ0_NOM_PARAMETERS_7};
+	for (int i = 0; i < 8; i++)
+		x.rmw(kNom[i], p.nom[i], (i & 1) ? 0x007fffffu : 0x0001ffffu);
+	x.rmw(HUBPREQ0_PER_LINE_DELIVERY, d.perLineDelivery, 0x1fff1fffu);
+	x.rmw(HUBPREQ0_PER_LINE_DELIVERY_PRE, p.perLineDeliveryPre, 0x1fff1fffu);
+	x.rmw(HUBPREQ0_PREFETCH_SETTINGS, p.prefetch, 0xff3fffffu);
+	x.rmw(HUBPREQ0_PREFETCH_SETTINGS_C, p.prefetchC, 0x003fffffu);
+	x.rmw(HUBPREQ0_DCN_TTU_QOS_WM, d.ttuQosWm, 0x3fff3fffu);
+	x.rmw(HUBPREQ0_DCN_GLOBAL_TTU_CNTL, p.globalTtu, 0xfbffffffu);
+	x.rmw(HUBPREQ0_DCN_SURF0_TTU_CNTL0, p.surf0Ttu0, 0x1f7fffffu);
+	x.rmw(HUBPREQ0_DCN_SURF0_TTU_CNTL1, p.surf0Ttu1, 0x007fffffu);
+	x.rmw(HUBPREQ0_DCN_SURF1_TTU_CNTL0, 0, 0x1f7fffffu);
+	x.rmw(HUBPREQ0_DCN_SURF1_TTU_CNTL1, 0, 0x007fffffu);
+	x.rmw(HUBPREQ0_DCN_CUR0_TTU_CNTL0, 0, 0x1f7fffffu);
+	x.rmw(HUBPREQ0_DCN_CUR0_TTU_CNTL1, 0, 0x007fffffu);
+	x.rmw(HUBPREQ0_DCN_CUR1_TTU_CNTL1, 0, 0x007fffffu);
+	x.rmw(HUBPREQ0_FLIP_PARAMETERS_0, 0, 0x00003f7fu);
+	x.rmw(HUBPREQ0_FLIP_PARAMETERS_1, 0, 0x007fffffu);
+	x.rmw(HUBPREQ0_FLIP_PARAMETERS_2, 0, 0x007fffffu);
+	x.rmw(HUBPREQ0_DCSURF_SURFACE_PITCH, kSurfPitchPx - 1u, 0x3fff3fffu);
+	x.rmw(HUBP0_DCSURF_PRI_VIEWPORT_START, 0, 0x3fff3fffu);
+	x.rmw(HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION, surf, 0x3fff3fffu);
+	x.rmw(HUBP0_DCSURF_SEC_VIEWPORT_START, 0, 0x3fff3fffu);
+	x.rmw(HUBP0_DCSURF_SEC_VIEWPORT_DIMENSION, surf, 0x3fff3fffu);
+	x.rmw(CNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT, 8u, 0x7fu);   // ARGB8888
+	x.rmw(CM0_CM_CONTROL, 1u, 1u);                           // colour management bypass
+	x.rmw(DSCL0_SCL_MODE, 1u, 0x00110107u);
+	x.rmw(DSCL0_SCL_TAP_CONTROL, 0, 0x7777u);
+	x.rmw(DSCL0_DSCL_CONTROL, 1u, 1u);
+	x.rmw(DSCL0_DSCL_2TAP_CONTROL, 0x01110111u, 0x07110711u);
+	x.rmw(DSCL0_SCL_HORZ_FILTER_SCALE_RATIO, 0x01000000u, 0x07ffffffu);
+	x.rmw(DSCL0_SCL_HORZ_FILTER_INIT, 0x01000000u, 0x0fffffffu);
+	x.rmw(DSCL0_SCL_VERT_FILTER_SCALE_RATIO, 0x01000000u, 0x07ffffffu);
+	x.rmw(DSCL0_SCL_VERT_FILTER_INIT, 0x01000000u, 0x0fffffffu);
+	x.wr(DSCL0_SCL_BLACK_COLOR, 0);
+	x.rmw(DSCL0_DSCL_AUTOCAL, 0x100u, 0x3303u);
+	x.rmw(DSCL0_LB_MEMORY_CTRL, 0x3f00u, 0x3f03u);
+	x.rmw(DSCL0_OBUF_MEM_PWR_CTRL, 0, 0x107u);
+	x.rmw(DSCL0_OTG_H_BLANK, (hBlankEnd << 16) | hBlankStart, 0x3fff3fffu);
+	x.rmw(DSCL0_OTG_V_BLANK, (vBlankEnd << 16) | vBlankStart, 0x3fff3fffu);
+	x.rmw(DSCL0_RECOUT_START, 0, 0x1fff1fffu);
+	x.rmw(DSCL0_RECOUT_SIZE, surf, 0x3fff3fffu);
+	x.rmw(DSCL0_MPC_SIZE, (static_cast<uint32_t>(m.vActive) << 16) | m.hActive, 0x3fff3fffu);
+	x.rmw(MPCC0_MPCC_BOT_SEL, 0xfu, 0xfu);
+	x.rmw(MPCC0_MPCC_CONTROL, 0xffff0461u, 0xffff0ff3u);
+	x.rmw(MPCC0_MPCC_TOP_SEL, 0, 0xfu);   // DPP0
+	x.rmw(MPCC0_MPCC_OPP_ID, 0, 0xfu);    // OPP0
+	x.rmw(MPC_OUT0_MUX, 0x100u, 0x70fu);   // MPCC0, rate control
+	x.rmw(HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, static_cast<uint32_t>(mc >> 32), 0xffffu);
+	x.rmw(HUBPREQ0_DCSURF_SECONDARY_SURFACE_ADDRESS_HIGH, static_cast<uint32_t>(mc >> 32), 0xffffu);
+	x.wr(HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS, static_cast<uint32_t>(mc));
+	x.rmw(HUBP0_DCHUBP_CNTL, 0, kHubpCntlMask);   // unblank
+	lock(x, false);
+	if (x.failed)
+		return fail(x, kErrRefused, "plane write refused");
+	x.delay(o.latchUs);
+	if (!x.poll(HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE, 0xffffffffu, static_cast<uint32_t>(mc), 100000) ||
+	    (x.rd(HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH) & 0xffffu) != static_cast<uint32_t>(mc >> 32))
+		return fail(x, kErrPlane, "HUBP0 never fetched the slice (SURFACE_EARLIEST_INUSE)");
+	if (!o.bars) {   // the plane is up: DPG off (the pattern generator was the source until now)
+		lock(x, true);
+		x.rmw(DPG0_DPG_CONTROL, 0, kDpgCtlMask);
+		lock(x, false);
+		if (x.failed)
+			return fail(x, kErrRefused, "DPG write refused");
+	}
+	return kOk;
+}
+
+// E-g: the E1 metrics
+int stageVerify(Ctx &x, uint64_t mc, dplink::Link l, const Opts &o)
+{
+	x.rep.step = "e-g-verify";
+	Metrics &t = x.rep.m;
+	const Pipe &g = x.g;
+	// underflow sticky bits from the bring-up (before the plane latched): recorded, then cleared
+	t.odmGlobal = x.rd(ODM0_OPTC_INPUT_GLOBAL_CONTROL);
+	t.hubpCntl = x.rd(HUBP0_DCHUBP_CNTL);
+	x.wr(ODM0_OPTC_INPUT_GLOBAL_CONTROL, t.odmGlobal | kOdmUnderflowClear);
+	x.wr(HUBP0_DCHUBP_CNTL, t.hubpCntl | kHubpUnderflowClear);
+	x.wr(ODM0_OPTC_INPUT_GLOBAL_CONTROL, t.odmGlobal & ~kOdmUnderflowClear);
+	x.wr(HUBP0_DCHUBP_CNTL, t.hubpCntl & ~kHubpUnderflowClear);
+	if (x.failed)
+		return fail(x, kErrRefused, "underflow clear refused");
+	const uint64_t t0 = x.now();
+	const uint32_t f0 = x.rd(OTG0_OTG_STATUS_FRAME_COUNT);
+	const uint32_t step = o.sampleUs ? o.sampleUs : 10000;
+	for (uint32_t us = 0; us < o.measureUs; us += step) {
+		x.delay(step);
+		t.samples++;
+		if ((x.rd(ODM0_OPTC_INPUT_GLOBAL_CONTROL) & kOdmUnderflow) || (x.rd(HUBP0_DCHUBP_CNTL) & kHubpUnderflow))
+			t.underflowSamples++;
+	}
+	t.frames = (x.rd(OTG0_OTG_STATUS_FRAME_COUNT) - f0) & 0xffffffu;
+	t.elapsedUs = o.nowUs ? static_cast<uint32_t>(x.now() - t0) : o.measureUs;
+	t.hzX100 = t.elapsedUs ? static_cast<uint32_t>(static_cast<uint64_t>(t.frames) * 100000000u / t.elapsedUs) : 0;
+	t.otgCtl = x.rd(OTG0_OTG_CONTROL);
+	t.vidStream = x.rd(g.vidStream);
+	t.digFifo = x.rd(g.fifo);
+	t.pixRate = x.rd(OTG0_PIXEL_RATE_CNTL);
+	t.vmFault = x.rd(DCN_VM_FAULT_STATUS);
+	t.inuseLo = x.rd(HUBPREQ0_DCSURF_SURFACE_INUSE);
+	t.inuseHi = x.rd(HUBPREQ0_DCSURF_SURFACE_INUSE_HIGH);
+	t.earliestLo = x.rd(HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE);
+	t.earliestHi = x.rd(HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH);
+	t.addrLo = x.rd(HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS);
+	t.addrHi = x.rd(HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH);
+	t.dpgCtl = x.rd(DPG0_DPG_CONTROL);
+	uint8_t s[3] = {};
+	t.dpcdOk = x.io.auxRd(x.io.ctx, 0x202, s, 3) == 0;
+	for (int i = 0; i < 3; i++)
+		t.dpcd[i] = s[i];
+	x.st.dpcdRd++;
+	if (!(t.otgCtl & kOtgMasterEn) || !(t.otgCtl & kOtgMasterState))
+		t.bad |= kBadMaster;
+	const uint32_t hz = t.hzX100 / 100u;
+	if (hz < 55 || hz > 65)
+		t.bad |= kBadRate;
+	if (t.underflowSamples)
+		t.bad |= kBadUnderflow;
+	if (!(t.vidStream & kStreamStatus))
+		t.bad |= kBadStream;
+	if (t.digFifo & kDigFifoErr)
+		t.bad |= kBadDigFifo;
+	if (t.pixRate & kDioFifoErr)
+		t.bad |= kBadDioFifo;
+	if (t.vmFault)
+		t.bad |= kBadVmFault;
+	// the fetched surface: SURFACE_EARLIEST_INUSE (Linux hubp's flip-pending check; SURFACE_INUSE stays 0 here, s1a)
+	const uint32_t lo = static_cast<uint32_t>(mc), hi = static_cast<uint32_t>(mc >> 32);
+	if (t.earliestLo != lo || (t.earliestHi & 0xffffu) != hi || t.addrLo != lo || (t.addrHi & 0xffffu) != hi)
+		t.bad |= kBadInuse;
+	if (!t.dpcdOk) {
+		t.bad |= kBadDpcdRead;
+	} else {
+		for (uint8_t i = 0; i < l.lanes; i++)
+			if (((t.dpcd[i / 2] >> (4 * (i & 1))) & 0x7u) != 0x7u)
+				t.bad |= kBadLock;
+		if (!(t.dpcd[2] & 1u))
+			t.bad |= kBadLock;
+	}
+	if (t.bad)
+		return fail(x, kErrVerify, t.bad & kBadUnderflow ? "underflow while scanning out" : "an E1 metric failed");
+	return kOk;
+}
+}  // namespace
+
+int enable(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const dplink::Sink &s, const Mode &m,
+           const Pre &pre, const Opts &o, const uint32_t d0[dplink::kTrainRegs], dplink::State *st, Report *rep)
+{
+	if (!rep)
+		return kErrArg;
+	*rep = Report{};
+	rep->mode = m;
+	rep->step = "e-a-pre";
+	dplink::State stDummy{};
+	dplink::State &sx = st ? *st : stDummy;
+	if (!io.valid() || !r.ok || !d0 || k.dig >= dplink::kNumDig || pre.dig != k.dig) {
+		rep->why = "arguments";
+		return rep->rc = kErrArg;
+	}
+	if (const char *w = judgePre(pre)) {
+		rep->why = w;
+		return rep->rc = kErrPre;
+	}
+	if (!modeSane(m) || m.hActive != kSurfW || m.vActive != kSurfH) {
+		rep->why = "the mode does not match the slice";
+		return rep->rc = kErrMode;
+	}
+	if (!(rep->policy = findPolicy(m, pre.refKhz))) {
+		rep->why = "no validated DLG / TTU policy for (pclk, htotal, vtotal, refclk)";
+		return rep->rc = kErrPolicy;
+	}
+	if (!computeDlg(m, pre.refKhz, &rep->dlg)) {
+		rep->why = "DLG out of range";
+		return rep->rc = kErrPolicy;
+	}
+	if (!pickScanLink(s, m.pclkKhz, &rep->link)) {
+		rep->why = "no link rate with 1.5x headroom";
+		return rep->rc = kErrLink;
+	}
+	if (sx.dmubDead) {
+		rep->why = "dmub dead before Stage E";
+		return rep->rc = kErrDmubDead;
+	}
+	Ctx x{io, r, k, sx, *rep, kPipe[k.dig]};
+	x.opts = &o;
+	int rc = stageClocks(x, m, pre);
+	if (!rc)
+		rc = stageOtg(x, m, rep->dlg, *rep->policy, o);
+	if (!rc)
+		rc = stageDig(x, m);
+	if (!rc) {
+		rep->step = "e-d-train";
+		dplink::Opts lo = o.link;
+		lo.keepLive = true;
+		const int t = dplink::verifyLink(io, r, k, s, rep->link, lo, d0, &sx, &rep->train);
+		if (rep->train.kept)
+			rep->stage |= kStageLink;
+		if (sx.dmubDead)
+			rc = fail(x, kErrDmubDead, "a TRANSMITTER_CONTROL timed out (dmub_dead latched)");
+		else if (t != dplink::kOk || !rep->train.kept)
+			rc = fail(x, kErrTrain, dplink::rcName(t));
+	}
+	if (!rc)
+		rc = stageStream(x, m, rep->link);
+	if (!rc)
+		rc = stagePlane(x, m, rep->dlg, *rep->policy, pre.surfMc, o);
+	if (!rc)
+		rc = stageVerify(x, pre.surfMc, rep->link, o);
+	if (rc) {
+		const char *step = rep->step, *why = rep->why;
+		teardown(io, r, k, pre, d0, &sx, rep);
+		rep->step = step;
+		rep->why = why;
+		return rep->rc = rc;
+	}
+	rep->step = "live";
+	return rep->rc = kOk;
+}
+
+int teardown(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const Pre &pre,
+             const uint32_t d0[dplink::kTrainRegs], dplink::State *st, Report *rep)
+{
+	if (!rep || !io.valid() || !r.ok || k.dig >= dplink::kNumDig)
+		return kErrArg;
+	dplink::State stDummy{};
+	dplink::State &sx = st ? *st : stDummy;
+	Ctx x{io, r, k, sx, *rep, kPipe[k.dig]};
+	const uint32_t was = rep->stage;
+	rep->downStage = was;
+	rep->downWrites = 0;
+	rep->downBad = 0;
+	int rc = kOk;
+	// teardown writes are never refused for the budget's sake: the log stops but the writes go on
+	auto w = [&](Reg reg, uint32_t v) {
+		if (!regAllowed(reg, k.dig) || !writeAllowed(r, k.dig, r.dw[reg])) {
+			rep->refused++;
+			rc = kErrRefused;
+			return;
+		}
+		io.wr(io.ctx, r.dw[reg], v);
+		rep->writes++;
+		rep->downWrites++;
+		if (rep->logN < kMaxWrites) {
+			rep->log[rep->logN].reg = static_cast<uint16_t>(reg);
+			rep->log[rep->logN].v = v;
+			rep->logN++;
+		}
+	};
+	auto rmw = [&](Reg reg, uint32_t v, uint32_t mask) { w(reg, (x.rd(reg) & ~mask) | (v & mask)); };
+	auto pollClear = [&](Reg reg, uint32_t mask, uint32_t us) {
+		for (uint32_t t = 0; t < us && (x.rd(reg) & mask); t += 100)
+			x.delay(100);
+		return !(x.rd(reg) & mask);
+	};
+	const Pipe &g = x.g;
+	// 1. DPG black
+	if (was & kStageOtg) {
+		rmw(OTG0_OTG_MASTER_UPDATE_LOCK, 1u, 1u);
+		w(DPG0_DPG_COLOUR_B_CB, 0);
+		w(DPG0_DPG_COLOUR_G_Y, 0);
+		w(DPG0_DPG_COLOUR_R_CR, 0);
+		rmw(DPG0_DPG_CONTROL, kDpgBlack, kDpgCtlMask);
+		rmw(OTG0_OTG_MASTER_UPDATE_LOCK, 0, 1u);
+	}
+	// 2. stream off (DIS_DEFER 2, disable, wait STATUS 0), 3. steer FIFO reset
+	if (was & kStageStream) {
+		w(g.vidStream, kStreamKeepout | kStreamDisDefer2 | kStreamEnable);
+		w(g.vidStream, kStreamKeepout | kStreamDisDefer2);
+		if (!pollClear(g.vidStream, kStreamStatus, 50000))   // DIS_DEFER 2: off at the next vblank (> 1 frame)
+			rep->downBad |= 1u;
+		w(g.steer, kSteerTu | kSteerReset);
+	}
+	// 4. HUBP blank, 5. MPCC disconnect (under the lock), then let it latch
+	if (was & kStagePlane) {
+		rmw(OTG0_OTG_MASTER_UPDATE_LOCK, 1u, 1u);
+		rmw(HUBP0_DCHUBP_CNTL, kHubpBlank, kHubpCntlMask);
+		rmw(MPC_OUT0_MUX, 0xfu, 0x70fu);
+		rmw(MPCC0_MPCC_TOP_SEL, 0xfu, 0xfu);
+		rmw(MPCC0_MPCC_BOT_SEL, 0xfu, 0xfu);
+		rmw(MPCC0_MPCC_OPP_ID, 0xfu, 0xfu);
+		rmw(OTG0_OTG_MASTER_UPDATE_LOCK, 0, 1u);
+		x.delay(50000);
+	}
+	// 6. OTG off: ODM source off, master off, VTG off, wait OTG_BUSY clear
+	if (was & kStageOtg) {
+		rmw(ODM0_OPTC_DATA_SOURCE_SELECT, 0xffff0000u, 0xffff0303u);
+		rmw(OTG0_OTG_CONTROL, 0, kOtgMasterEn);
+		rmw(VTG0_CONTROL, 0, kVtgEnable);
+		if (!pollClear(OTG0_OTG_CLOCK_CONTROL, kOtgBusy, 100000))
+			rep->downBad |= 2u;
+	}
+	// 7. DTO off
+	if (was & kStageClk) {
+		rmw(OTG0_PIXEL_RATE_CNTL, 0, 0x333bu);
+		w(DP_DTO0_PHASE, 0);
+	}
+	// 8. DPCD 0x600 = 2, 9. TRANSMITTER DISABLE (+ the training registers back to D0)
+	if (was & kStageLink) {
+		const int l = dplink::linkOff(io, r, k, d0, &sx, &rep->off);
+		if (l != dplink::kOk) {
+			rep->downBad |= 4u;
+			if (!rc)
+				rc = kErrTrain;
+		}
+	}
+	// the DIG FE / BE / FIFO back to their values before Stage E
+	if (was & kStageDig) {
+		rmw(g.be, beCntl(k, false), kBeMask);
+		w(g.fifo, kFifoBase);
+		rmw(g.fe, pre.feCntl, kFeMask);
+	}
+	if (was & kStageArb)
+		rmw(DCHUBBUB_ARB_DRAM_STATE_CNTL, pre.dramState, 0x3u);
+	rep->stage = 0;
+	if (rep->downBad && !rc)
+		rc = kErrStream;
+	return rc;
+}
+
+}  // namespace scanout
+}  // namespace rdna3

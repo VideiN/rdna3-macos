@@ -582,8 +582,33 @@ int verifyLink(const Io &io, const Regs &r, const Conn &k, const Sink &s, Link l
 	} else if (!rc) {
 		rc = x.refused ? kErrRefused : kErrDmubDead;
 	}
+	if (!rc && o.keepLive) {   // task 026 Stage E: the link stays up for the stream; linkOff() tears it down later
+		rp.kept = true;
+		return rp.rc = kOk;
+	}
 	const int off = teardown(x, d0);
 	rp.rc = rc ? rc : off;
+	if (!rp.why && rp.rc)
+		rp.why = rcName(rp.rc);
+	return rp.rc;
+}
+
+int linkOff(const Io &io, const Regs &r, const Conn &k, const uint32_t d0[kTrainRegs], State *st, Report *rep)
+{
+	Report dummy{};
+	State stDummy{};
+	Report &rp = rep ? *rep : dummy;
+	State &sx = st ? *st : stDummy;
+	rp = Report{};
+	InstRegs g{};
+	if (!io.valid() || !r.ok || !d0 || !instRegs(k.dig, &g)) {
+		rp.why = "arguments";
+		return rp.rc = kErrArg;
+	}
+	const Opts o{};
+	Ctx x{io, r, k, g, o, sx, rp};
+	x.enableTried = true;   // the link was enabled (verifyLink keepLive)
+	rp.rc = teardown(x, d0);
 	if (!rp.why && rp.rc)
 		rp.why = rcName(rp.rc);
 	return rp.rc;

@@ -11,6 +11,16 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <kern/clock.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+
+namespace {
+// task 026: off / on, for power-plane membership only (systemWillShutdown)
+IOPMPowerState kPowerStates[2] = {
+	{kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+	{kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+};
+}  // namespace
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -104,6 +114,7 @@ bool RDNA3Graphics::start(IOService *provider)
 		LOG("warning: unexpected PCI id, continuing read-only");
 
 	mmioIdxLock_ = IOLockAlloc();
+	smuLock_ = IOLockAlloc();
 
 	opened_ = pci_->open(this);
 	LOG("provider->open(this) = %s", opened_ ? "true" : "false (shared with other clients; continuing)");
@@ -136,18 +147,44 @@ bool RDNA3Graphics::start(IOService *provider)
 		runIh6();       // MSI event source + IH 6.0 ring 0 (VRAM, MC_SPACE 4) if the MMHUB aperture covers it
 		runPspAutoload();  // non-PSP FW -> AUTOLOAD_RLC -> wait for RLC bootload -> RDNA3PostProbe
 		runSdma6();        // GFXHUB VMID0 aperture check -> SDMA0 queue 0 -> NOP+FENCE, COPY+FENCE+TRAP self-test
+		runSdma1Idle();    // task 026 answer 5 R-CG1: SDMA1 resumed empty, RLC_RLCS_SDMA_INT_STAT == 0x3
 		runCp11();         // RS64 CP + doorbells + MES 11 + KIQ / KCQ / KGQ ring tests
 		runUserVm();       // GFXHUB VMIDs 1..7, PT / BO pools, KCQ0 / KGQ0 handed to the N48N user client
+		runGfxCg();        // task 026 answer 5 R-CG2: GFX clock gating (GC idle after CP / MES / user VM init)
+		runSmuPin();       // task 026 Stage R: UCLK / FCLK hard min = max, PCIe freeze (Stage E needs it)
 		runDcn32();        // task 023: DCN 3.2 survey (read-only) -> VBIOS -> DMUB -> HPD / AUX / DDC
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
 
+	// task 026 (answer #7): join the power plane so systemWillShutdown reaches us (the live scanout's teardown); one
+	// always-on power state, setPowerState acks without touching the GPU
+	PMinit();
+	provider->joinPMtree(this);
+	pmJoined_ = registerPowerDriver(this, kPowerStates, 2) == kIOReturnSuccess;
+	// answer 026-3 #6: our desire is explicitly the on state (never lets the PCI parent drop to D3 on our behalf)
+	if (pmJoined_) {
+		const IOReturn pr = changePowerStateTo(1);
+		LOG("pm: registered (2 states), changePowerStateTo(1) = 0x%x, current %u", pr, (unsigned)getPowerState());
+	}
 	registerService();
 	runFbSlice();      // before the claim: PhxAMDFB (NMX_FB) reads rdna3-fb-* when NMXAccel publishes its nub
 	runAccelClaim();   // after our own registration: NMXAccel attaches only to a fully initialized GPU
 	LOG("start done");
 	return true;
+}
+
+IOReturn RDNA3Graphics::setPowerState(unsigned long state, IOService *)
+{
+	LOG("pm: setPowerState(%lu) (PCI parent state %lu)", state, pci_ ? pci_->getPowerState() : 0ul);
+	return kIOPMAckImplied;
+}
+
+void RDNA3Graphics::systemWillShutdown(IOOptionBits specifier)
+{
+	LOG("systemWillShutdown 0x%x", (unsigned)specifier);
+	dcnScanoutOff(specifier == kIOMessageSystemWillRestart ? "restart" : "shutdown");
+	IOService::systemWillShutdown(specifier);
 }
 
 void RDNA3Graphics::stop(IOService *provider)
@@ -175,6 +212,7 @@ void RDNA3Graphics::stop(IOService *provider)
 		faultPage_->release();
 		faultPage_ = nullptr;
 	}
+	gfxCgStop();          // task 026 answer 5: CG off + SDMA1 halted before SDMA0 and the IH
 	if (sdmaQ_.running && mmio_) {
 		// sdma_v6_0_hw_fini(): trap / ctxempty off, RB_ENABLE 0, IB_ENABLE 0, F32 HALT 1 (before the IH goes away)
 		const uint32_t w = rdna3::sdma6::stop(sdmaQ_);
@@ -194,6 +232,10 @@ void RDNA3Graphics::stop(IOService *provider)
 	if (opened_ && pci_) {
 		pci_->close(this);
 		opened_ = false;
+	}
+	if (pmJoined_) {
+		PMstop();
+		pmJoined_ = false;
 	}
 	IOService::stop(provider);
 }
@@ -228,6 +270,10 @@ void RDNA3Graphics::free()
 		regs_ = nullptr;
 		regsOk_ = false;
 	}
+	if (smuLock_) {
+		IOLockFree(smuLock_);
+		smuLock_ = nullptr;
+	}
 	if (mmioIdxLock_) {
 		IOLockFree(mmioIdxLock_);
 		mmioIdxLock_ = nullptr;
@@ -235,6 +281,10 @@ void RDNA3Graphics::free()
 	if (pci_) {
 		pci_->release();
 		pci_ = nullptr;
+	}
+	if (cgDict_) {
+		cgDict_->release();
+		cgDict_ = nullptr;
 	}
 	IOService::free();
 }
@@ -2262,6 +2312,7 @@ void RDNA3Graphics::runSdma6()
 	sdmaQ_.l.tmrLo = regs::kTmrVramOffset;
 	sdmaQ_.l.tmrHi = regs::kTmrVramOffset + regs::kTmrMax;
 	sdmaQ_.m = sdma6::Mem{this, ioVramWrite, ioVramRead, ioVramZero};
+	sdmaQ_.ctxEmpty = true;   // task 026 answer 5 R-CG1: sdma_v6_0_ctxempty_int_enable(true) on both engines
 	if (!vramZero(regs::kSdmaFenceVramOffset, 0x1000) || !vramZero(regs::kSdmaScratchVramOffset, 0x1000)) {
 		err = "fence / scratch zero-fill failed";
 		goto publish;

@@ -341,6 +341,61 @@ constexpr RegDef kSdma0RegDefs[] = {
 };
 constexpr unsigned kSdma0RegCount = sizeof(kSdma0RegDefs) / sizeof(kSdma0RegDefs[0]);
 constexpr unsigned kSdma0ReadOnlyIdx = 21;   // SDMA0_STATUS_REG
+// task 026 answer 5 R-CG1 (Vermilion sdma_idle.sh, MIT; Linux sdma_v6_0_gfx_resume): SDMA1 queue 0, same order as
+// sdma6::Regs (gc_11_0_0_offset.h: SDMA1 = SDMA0 + 0x600 in GC base[0], F32_CNTL + 0x20 in GC base[1]).
+constexpr RegDef kSdma1RegDefs[] = {
+	{"SDMA1_QUEUE0_RB_CNTL", 11, 0, 0x0680, 0x018E0},
+	{"SDMA1_QUEUE0_RB_BASE", 11, 0, 0x0681, 0x018E1},
+	{"SDMA1_QUEUE0_RB_BASE_HI", 11, 0, 0x0682, 0x018E2},
+	{"SDMA1_QUEUE0_RB_RPTR", 11, 0, 0x0683, 0x018E3},
+	{"SDMA1_QUEUE0_RB_RPTR_HI", 11, 0, 0x0684, 0x018E4},
+	{"SDMA1_QUEUE0_RB_WPTR", 11, 0, 0x0685, 0x018E5},
+	{"SDMA1_QUEUE0_RB_WPTR_HI", 11, 0, 0x0686, 0x018E6},
+	{"SDMA1_QUEUE0_RB_RPTR_ADDR_HI", 11, 0, 0x0688, 0x018E8},
+	{"SDMA1_QUEUE0_RB_RPTR_ADDR_LO", 11, 0, 0x0689, 0x018E9},
+	{"SDMA1_QUEUE0_RB_WPTR_POLL_ADDR_HI", 11, 0, 0x06b2, 0x01912},
+	{"SDMA1_QUEUE0_RB_WPTR_POLL_ADDR_LO", 11, 0, 0x06b3, 0x01913},
+	{"SDMA1_QUEUE0_IB_CNTL", 11, 0, 0x068a, 0x018EA},
+	{"SDMA1_QUEUE0_DOORBELL", 11, 0, 0x0692, 0x018F2},
+	{"SDMA1_QUEUE0_DOORBELL_OFFSET", 11, 0, 0x06ab, 0x0190B},
+	{"SDMA1_QUEUE0_MINOR_PTR_UPDATE", 11, 0, 0x06b5, 0x01915},
+	{"SDMA1_SEM_WAIT_FAIL_TIMER_CNTL", 11, 0, 0x0622, 0x01882},
+	{"SDMA1_WATCHDOG_CNTL", 11, 0, 0x062e, 0x0188E},
+	{"SDMA1_UTCL1_CNTL", 11, 0, 0x063c, 0x0189C},
+	{"SDMA1_UTCL1_PAGE", 11, 0, 0x063f, 0x0189F},
+	{"SDMA1_F32_CNTL", 11, 1, 0x58ba, 0x0F8BA},
+	{"SDMA1_CNTL", 11, 0, 0x061c, 0x0187C},
+	{"SDMA1_STATUS_REG", 11, 0, 0x0625, 0x01885},
+};
+constexpr unsigned kSdma1RegCount = sizeof(kSdma1RegDefs) / sizeof(kSdma1RegDefs[0]);
+static_assert(kSdma1RegCount == kSdma0RegCount, "SDMA1 table mirrors SDMA0");
+// SDMA1: empty 4 KiB ring, rptr write-back and wptr poll pages in the CP arena (cp_layout.hpp [64, 80) MiB, free
+// between kSysDefaultPage and the DMUB windows); no work is ever queued, the engine only has to report idle.
+constexpr uint64_t kSdma1RegionVramOffset = 0x04070000ull, kSdma1RegionEnd = 0x04080000ull;
+constexpr uint64_t kSdma1RingVramOffset = 0x04070000ull;
+constexpr uint32_t kSdma1RingSize = 0x1000u;
+constexpr uint64_t kSdma1RptrWbVramOffset = 0x04071000ull;
+constexpr uint64_t kSdma1WptrShadowVramOffset = 0x04072000ull;
+// RLC_RLCS_SDMA_INT_STAT: 0x003 = both engines idle (sdma_idle.sh); a halted engine reads busy (0x300)
+constexpr uint32_t kRlcSdmaIdleBoth = 0x00000003u;
+
+// task 026 answer 5 R-CG2 (Linux gfx_v11_0_update_gfx_clock_gating; Vermilion gfx_cg.sh, MIT). Order == gfx11cg::Regs.
+// Note: gfx_cg.sh labels 0x3049 "CP_INT_CNTL_RING0" and 0x306a "CP_INT_CNTL"; the header names are the reverse
+// (both get the same |= 0x003c0000, so the result is identical).
+constexpr RegDef kGfxCgRegDefs[] = {
+	{"RLC_SAFE_MODE", 11, 1, 0x0980, 0x0A980},
+	{"RLC_CGTT_MGCG_OVERRIDE", 11, 1, 0x4c48, 0x0EC48},
+	{"RLC_CGCG_CGLS_CTRL", 11, 1, 0x4c49, 0x0EC49},
+	{"CP_RB_WPTR_POLL_CNTL", 11, 0, 0x0f62, 0x021C2},
+	{"CP_INT_CNTL_RING0", 11, 0, 0x1e0a, 0x0306A},
+	{"CP_INT_CNTL", 11, 0, 0x1de9, 0x03049},
+	{"SDMA0_RLC_CGCG_CTRL", 11, 0, 0x005c, 0x012BC},
+	{"SDMA1_RLC_CGCG_CTRL", 11, 0, 0x065c, 0x018BC},
+	{"RLC_RLCS_SDMA_INT_STAT", 11, 1, 0x4ef5, 0x0EEF5},
+};
+constexpr unsigned kGfxCgRegCount = sizeof(kGfxCgRegDefs) / sizeof(kGfxCgRegDefs[0]);
+constexpr unsigned kGfxCgReadOnlyIdx = 8;   // RLC_RLCS_SDMA_INT_STAT
+
 // VRAM layout (Director answer 016): SDMA0 region [0x700000, 0x740000)
 constexpr uint64_t kSdmaRegionVramOffset = 0x00700000ull, kSdmaRegionEnd = 0x00740000ull;
 constexpr uint64_t kSdmaRingVramOffset = 0x00700000ull;

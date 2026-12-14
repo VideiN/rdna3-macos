@@ -36,8 +36,16 @@ constexpr uint32_t kMsgSetToolsDramAddrLow = 0x11;
 constexpr uint32_t kMsgTransferTableSmu2Dram = 0x12;
 constexpr uint32_t kMsgDisallowGfxOff = 0x29;
 constexpr uint32_t kMsgRunDcBtc = 0x36;
+// Task 026 Stage R (answer 026-3 R-a / R-b / R-f): clock pins, the PCIe freeze and the metrics read, main mailbox
+// only (smu_v13_0_0_ppsmc.h). sendPinMsg() only.
+constexpr uint32_t kMsgSetHardMinByFreq = 0x1B;
+constexpr uint32_t kMsgGetDpmFreqByIndex = 0x1F;
+constexpr uint32_t kMsgOverridePcieParameters = 0x20;
 // smu13_driver_if_v13_0_0.h
-constexpr uint32_t kTableComboPptable = 1;   // TABLE_COMBO_PPTABLE (the only table that may be transferred)
+constexpr uint32_t kTableComboPptable = 1;   // TABLE_COMBO_PPTABLE (the only table the setup transfers)
+constexpr uint32_t kTableSmuMetrics = 5;     // TABLE_SMU_METRICS (R-f, SMU -> DRAM read)
+constexpr uint32_t kClkUclk = 2, kClkFclk = 3;   // PPCLK_UCLK, PPCLK_FCLK
+constexpr uint32_t kNumLinkLevels = 3;           // NUM_LINK_LEVELS
 
 // smu_cmn.c SMU_RESP_*
 constexpr uint32_t kRespNone = 0x00;
@@ -82,6 +90,11 @@ bool isAllowed(uint32_t msg);
 // DisableAllSmuFeatures, PrepareMp1ForUnload.
 bool isSetupAllowed(uint32_t msg, uint32_t param);
 int sendSetupMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r);
+// Stage R set, with parameter rules: GetDpmFreqByIndex / SetHardMinByFreq of PPCLK_UCLK / PPCLK_FCLK only (level 0..15
+// or 0xff; a frequency 1..0xffff MHz), OverridePcieParameters (level < 3, gen 0..3, lanes 1..6, nothing else set),
+// TransferTableSmu2Dram(TABLE_SMU_METRICS). Never anything else (no DAL mailbox: this is the MP1 main mailbox).
+bool isPinAllowed(uint32_t msg, uint32_t param);
+int sendPinMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r);
 // skipPrePoll: only for the first message after the PSP loaded the PMFW (SMU_FW_INIT).
 int sendMsg(const RegIo &io, const Mailbox &mb, uint32_t msg, uint32_t param, uint32_t timeoutUs, MsgResult *r,
             bool skipPrePoll = false);

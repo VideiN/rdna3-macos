@@ -125,6 +125,7 @@ struct Opts {
 	uint32_t probeTimeoutUs = 1000;
 	uint32_t probeSetBelowUs = 250;              // a wait shorter than this = the bit was already set
 	uint32_t postDelayUs = 5000;                 // after the PHY goes to video idle, before the 0x200 re-read
+	bool keepLive = false;                       // task 026 Stage E: a trained link stays up (no teardown on kOk)
 };
 // Across runs (one Stage D): the dead latch and the totals.
 struct State {
@@ -164,11 +165,15 @@ struct Report {
 	uint32_t postTrain[kTrainRegs];
 	uint32_t postBad;              // kBad* (0 = clean)
 	uint32_t dmubSent, dmubMaxUs, mmioWr, dpcdWr, dpcdRd, refused;   // this run
+	bool kept;                     // Opts.keepLive and the link trained: the teardown did not run (linkOff later)
 };
 // Train-only check of link l (Linux dp_verify_link_cap shape). d0 = the 8 training registers' values before Stage D
 // (trainRegs order); the teardown writes them back. Returns Report.rc; the teardown always runs.
 int verifyLink(const Io &io, const dcn32::Regs &r, const Conn &k, const Sink &s, Link l, const Opts &o,
                const uint32_t d0[kTrainRegs], State *st, Report *rep);
+// Task 026: the teardown of a link verifyLink kept live (D3, TRANSMITTER DISABLE unless the ring is dead, the training
+// registers back to d0, then the post checks in rep).
+int linkOff(const Io &io, const dcn32::Regs &r, const Conn &k, const uint32_t d0[kTrainRegs], State *st, Report *rep);
 
 }  // namespace dplink
 }  // namespace rdna3

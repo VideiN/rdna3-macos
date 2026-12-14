@@ -147,7 +147,9 @@ int resume(Queue &q, ResumeResult *res)
 
 	// sdma_v6_0_start(): sdma_v6_0_enable(adev, true) -> HALT 0 (instance 0 only, Director 016)
 	wr(q, r.f32Cntl, rd(q, r.f32Cntl) & ~kF32Halt);
-	// ctxempty_int_enable(true) skipped (Director 016: CTXEMPTY_INT_ENABLE stays 0)
+	// ctxempty_int_enable(true): task 026 answer 5 R-CG1 (was skipped per Director 016)
+	if (q.ctxEmpty)
+		wr(q, r.cntl, rd(q, r.cntl) | kCntlCtxEmptyIntEnable);
 
 	// sdma_v6_0_gfx_resume_instance(adev, 0, false)
 	wr(q, r.semWaitFailTimerCntl, 0);
@@ -192,7 +194,8 @@ int resume(Queue &q, ResumeResult *res)
 	q.rbCntl = rb;
 	wr(q, r.ibCntl, rd(q, r.ibCntl) | kIbCntlIbEnable);
 	// amdgpu_irq_get(trap_irq) -> sdma_v6_0_set_trap_irq_state(ENABLE)
-	wr(q, r.cntl, rd(q, r.cntl) | kCntlTrapEnable);
+	if (!q.noTrap)
+		wr(q, r.cntl, rd(q, r.cntl) | kCntlTrapEnable);
 
 	res->rbCntlAfter = rd(q, r.rbCntl);
 	res->rbBaseAfter = rd(q, r.rbBase);
@@ -216,7 +219,8 @@ int resume(Queue &q, ResumeResult *res)
 	                res->rptrAddrHiAfter == (uint32_t)(rptrMc >> 32) && res->pollLoAfter == (uint32_t)pollMc &&
 	                res->pollHiAfter == (uint32_t)(pollMc >> 32) && (res->ibCntlAfter & kIbCntlIbEnable) &&
 	                !(res->doorbellAfter & kDoorbellEnable) && !(res->f32After & kF32Halt) &&
-	                (res->cntlAfter & kCntlTrapEnable);
+	                (q.noTrap || (res->cntlAfter & kCntlTrapEnable)) &&
+	                (!q.ctxEmpty || (res->cntlAfter & kCntlCtxEmptyIntEnable));
 	res->status = ok ? kOk : kErrReadback;
 	q.running = ok;
 	return res->status;

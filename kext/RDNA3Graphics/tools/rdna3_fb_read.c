@@ -4,7 +4,7 @@
 // rdna3_fb_read: read the RDNA3Graphics 48 MiB framebuffer slice back through the private selector 99
 // (RDNA3_SEL_FB_READ, task 022) and write it as a PPM. This proves that pixels reached our VRAM framebuffer
 // (BAR0 + 976 MiB), independent of WindowServer's own capture path. Administrator only: run it with sudo.
-//   rdna3_fb_read [--w 1920] [--h 1080] [--pitch 7680] [--out fb.ppm] [--twice MS] [--selftest]
+//   rdna3_fb_read [--w 1920] [--h 1080] [--pitch 7680] [--out fb.ppm] [--twice MS] [--selftest] [--scanout MS]
 // The format is 32 bpp BGRA (PhxAMDFB, IOFramebuffer kIO32BGRAPixelFormat).
 // --twice MS     reads twice, MS ms apart, and prints both SHA-256s and the number of changed pixels
 //                (live frames change, a frozen framebuffer does not).
@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "amd/n48n_abi.h"
@@ -85,6 +86,57 @@ static kern_return_t read_all(uint8_t *buf, uint64_t len)
 	return 0;
 }
 
+// task 026: --scanout MS samples the live pipe-0 scanout (RDNA3_SEL_SCANOUT, register reads in the kext) every
+// 10 ms for MS ms: frame rate, underflow, stream, FIFO / DIO errors, VM faults, the surface in use.
+static int scanout_watch(uint32_t ms)
+{
+	enum { N = 14 };
+	uint64_t o[N], first[N];
+	uint32_t n = N;
+	kern_return_t kr = IOConnectCallScalarMethod(c, RDNA3_SEL_SCANOUT, NULL, 0, first, &n);
+	if (kr) {
+		printf("scanout: SCANOUT kr 0x%x%s\n", kr, kr == kIOReturnNotPrivileged ? " (not administrator)" : "");
+		return 1;
+	}
+	static const char *const kState[] = {"none", "live", "failed", "torn-down"};
+	printf("scanout: state %s\n", first[0] < 4 ? kState[first[0]] : "?");
+	if (first[0] != 1)
+		return 1;
+	uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC), samples = 0, under = 0, notStream = 0, fifoErr = 0, dioErr = 0,
+	         vmFault = 0, notInuse = 0;
+	memcpy(o, first, sizeof(o));
+	const uint32_t steps = ms / 10 ? ms / 10 : 1;
+	for (uint32_t i = 0; i < steps; i++) {
+		usleep(10000);
+		n = N;
+		kr = IOConnectCallScalarMethod(c, RDNA3_SEL_SCANOUT, NULL, 0, o, &n);
+		if (kr || o[0] != 1) {
+			printf("scanout: sample %u kr 0x%x state %llu\n", i, kr, (unsigned long long)o[0]);
+			return 1;
+		}
+		samples++;
+		under += (o[3] & 0x400) || (o[4] & 0x70000000);
+		notStream += !(o[5] & 0x10000);
+		fifoErr += (o[6] & 0x30000000) != 0;
+		dioErr += (o[7] & 0xc000) != 0;
+		vmFault += o[8] != 0;
+		notInuse += o[9] != o[11] || (o[10] & 0xffff) != (o[12] & 0xffff);
+	}
+	const uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+	const uint64_t frames = (o[1] - first[1]) & 0xffffff;
+	const double hz = dt ? (double)frames * 1e9 / (double)dt : 0;
+	printf("scanout: OTG0_CONTROL 0x%08llx, %llu frames in %.3f s = %.2f Hz, %llu samples: underflow %llu, stream off %llu, "
+	       "DIG FIFO err %llu, DIO err %llu, VM fault %llu, EARLIEST_INUSE != address %llu; EARLIEST_INUSE 0x%llx_%08llx DPG 0x%08llx\n",
+	       (unsigned long long)o[2], (unsigned long long)frames, dt / 1e9, hz, (unsigned long long)samples,
+	       (unsigned long long)under, (unsigned long long)notStream, (unsigned long long)fifoErr,
+	       (unsigned long long)dioErr, (unsigned long long)vmFault, (unsigned long long)notInuse,
+	       (unsigned long long)(o[10] & 0xffff), (unsigned long long)o[9], (unsigned long long)o[13]);
+	const int ok = (o[2] & 0x10001) == 0x10001 && hz >= 55 && hz <= 65 && !under && !notStream && !fifoErr && !dioErr &&
+	               !vmFault && !notInuse;
+	printf("scanout: %s\n", ok ? "PASS" : "FAIL");
+	return ok ? 0 : 1;
+}
+
 static void sha(const uint8_t *p, uint64_t len, char out[65])
 {
 	unsigned char h[CC_SHA256_DIGEST_LENGTH];
@@ -98,6 +150,7 @@ int main(int argc, char **argv)
 	uint32_t w = 1920, h = 1080, pitch = 7680, twice = 0;
 	const char *out = NULL;
 	int selftest = 0;
+	int scan = -1;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--w") && i + 1 < argc) w = (uint32_t)atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--h") && i + 1 < argc) h = (uint32_t)atoi(argv[++i]);
@@ -105,8 +158,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
 		else if (!strcmp(argv[i], "--twice") && i + 1 < argc) twice = (uint32_t)atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--selftest")) selftest = 1;
+		else if (!strcmp(argv[i], "--scanout") && i + 1 < argc) scan = atoi(argv[++i]);
 		else {
-			fprintf(stderr, "usage: %s [--w W] [--h H] [--pitch P] [--out fb.ppm] [--twice MS] [--selftest]\n", argv[0]);
+			fprintf(stderr, "usage: %s [--w W] [--h H] [--pitch P] [--out fb.ppm] [--twice MS] [--selftest] [--scanout MS]\n", argv[0]);
 			return 2;
 		}
 	}
@@ -119,6 +173,8 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (open_conn())
 		return 1;
+	if (scan >= 0)
+		return scanout_watch((uint32_t)scan);
 	uint8_t *a = malloc(len), *b = twice ? malloc(len) : NULL;
 	if (!a || (twice && !b))
 		return 1;

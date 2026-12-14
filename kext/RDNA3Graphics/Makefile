@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.10.1
+VERSION  = 0.11.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -22,10 +22,10 @@ GFX_OBJS = $(GFX_FW:%=$(BUILD)/obj/gen/%_fw.o)
 GEN      = $(BUILD)/gen
 .DEFAULT_GOAL := all
 
-SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
+SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
            amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/gfx11_cp.cpp amd/mes11.cpp amd/gpuvm.cpp \
-           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp iokit/RDNA3Dcn32.cpp \
-           iokit/RDNA3FBSquatter.cpp
+           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp iokit/RDNA3Dcn32.cpp \
+           iokit/RDNA3FBSquatter.cpp iokit/RDNA3SmuPin.cpp iokit/RDNA3GfxCg.cpp amd/gfx11_cg.cpp
 SRCS_C   = iokit/kmod_info.c
 OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
            $(BUILD)/obj/gen/smu_13_0_0_fw.o $(GFX_OBJS)
@@ -91,14 +91,18 @@ $(BUILD)/test_gfx: $(GFX_SRCS) amd/gfx_ucode.hpp amd/ih6.hpp amd/psp13.hpp amd/h
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(GFX_SRCS) -o $@
 
-SMU_SRCS = tools/test_smu.cpp amd/smu13.cpp amd/smu13_setup.cpp
-$(BUILD)/test_smu: $(SMU_SRCS) amd/smu13.hpp amd/smu13_setup.hpp amd/hwio.hpp
+SMU_SRCS = tools/test_smu.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp
+$(BUILD)/test_smu: $(SMU_SRCS) tools/test_smu_pin.inc amd/smu13.hpp amd/smu13_setup.hpp amd/smu13_pin.hpp amd/n48n_abi.h amd/hwio.hpp
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(SMU_SRCS) -o $@
 SDMA_SRCS = tools/test_sdma.cpp amd/sdma6.cpp amd/gfxhub3.cpp amd/psp_ucode.cpp
 $(BUILD)/test_sdma: $(SDMA_SRCS) amd/sdma6.hpp amd/gfxhub3.hpp amd/navi31_regs.hpp amd/psp_ucode.hpp amd/hwio.hpp
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(SDMA_SRCS) -o $@
+CG_SRCS = tools/test_cg.cpp amd/sdma6.cpp amd/gfx11_cg.cpp
+$(BUILD)/test_cg: $(CG_SRCS) amd/sdma6.hpp amd/gfx11_cg.hpp amd/cp_layout.hpp amd/navi31_regs.hpp amd/hwio.hpp
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(HOSTFLAGS) $(CG_SRCS) -o $@
 CP_SRCS = tools/test_cp.cpp amd/gfx11_cp.cpp
 CP_HDRS = amd/gfx11_cp.hpp amd/cp_layout.hpp amd/nbio43_db.hpp amd/csb_gfx11_data.hpp amd/navi31_regs.hpp amd/hwio.hpp
 $(BUILD)/test_cp: $(CP_SRCS) $(CP_HDRS)
@@ -113,9 +117,9 @@ GC_OFFSET_H = $(LINUX_REF)/gc_11_0_0_offset.h
 SMUIO_OFFSET_H = $(LINUX_REF)/smuio_13_0_6_offset.h
 DCN_OFFSET_H = $(LINUX_REF)/dcn_3_2_0_offset.h
 NBIO_OFFSET_H = $(LINUX_REF)/nbio_4_3_0_offset.h
-DCN_SRCS = tools/test_dcn.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp
+DCN_SRCS = tools/test_dcn.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp
 DMCUB_BIN = $(FW)/dcn_3_2_0_dmcub.bin
-$(BUILD)/test_dcn: $(DCN_SRCS) amd/dcn32.hpp amd/dcn32_regs.inc amd/vbios_obj.hpp amd/hwio.hpp amd/dmub32.hpp amd/dcn32_ddc.hpp amd/dcn32_dplink.hpp tools/test_dcn_bc.inc tools/test_dcn_dl.inc
+$(BUILD)/test_dcn: $(DCN_SRCS) amd/dcn32.hpp amd/dcn32_regs.inc amd/vbios_obj.hpp amd/hwio.hpp amd/dmub32.hpp amd/dcn32_ddc.hpp amd/dcn32_dplink.hpp amd/dcn32_scanout.hpp tools/test_dcn_bc.inc tools/test_dcn_dl.inc tools/test_dcn_so.inc
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(DCN_SRCS) -o $@
 VM_SRCS = tools/test_vm.cpp amd/gpuvm.cpp amd/gfx11_cp.cpp
@@ -136,8 +140,13 @@ $(BUILD)/rdna3_iosurface_test: tools/rdna3_iosurface_test.m
 	@mkdir -p $(BUILD)
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_iosurface_test.m -framework Foundation -framework Metal \
 	    -framework IOSurface -o $@
+# task 026 R-f: selector 97 telemetry (run with sudo)
+$(BUILD)/rdna3_telemetry: tools/rdna3_telemetry.c amd/n48n_abi.h
+	@mkdir -p $(BUILD)
+	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_telemetry.c -framework IOKit -framework CoreFoundation -o $@
 fb_read: $(BUILD)/rdna3_fb_read
-.PHONY: submit_test fb_read
+telemetry: $(BUILD)/rdna3_telemetry
+.PHONY: submit_test fb_read telemetry
 # Phase 3.1 (task 019): SPIR-V headers (glslangValidator, committed) and the loader-free Vulkan test (macOS).
 # MESA_DIR provides include/vulkan only; the ICD is passed at run time (--icd).
 GLSLANG ?= glslangValidator
@@ -180,13 +189,14 @@ msl_test: $(BUILD)/rdna3_msl_test
 mtl_probe: $(BUILD)/rdna3_mtl_probe
 metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosurface_test
 .PHONY: msl_test mtl_probe metal_tests
-test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma \
+test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma $(BUILD)/test_cg \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn
 	python3 tools/check_infoplist.py Info.plist
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
 	./$(BUILD)/test_gfx $(FW)
 	./$(BUILD)/test_smu
 	./$(BUILD)/test_sdma
+	./$(BUILD)/test_cg $(GC_OFFSET_H)
 	./$(BUILD)/test_cp $(FW)
 	./$(BUILD)/test_mes
 	./$(BUILD)/test_vm $(GC_OFFSET_H) $(SMUIO_OFFSET_H)

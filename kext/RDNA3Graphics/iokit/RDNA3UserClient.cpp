@@ -24,7 +24,7 @@ OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 1001;   // 0.10.1
+constexpr uint32_t kKextBuild = 1100;   // 0.11.0
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 
 uint64_t nowNs()
@@ -210,6 +210,8 @@ IOReturn IOAccelRDNA3NativeClient::externalMethod(uint32_t selector, IOExternalM
 		case PHXN_SEL_SUBMIT:    r = doSubmit(a); break;
 		case PHXN_SEL_BOIMPORTHOST: r = doBoImportHost(a); break;
 		case RDNA3_SEL_FB_READ:  r = doFbRead(a); break;
+		case RDNA3_SEL_SCANOUT:  r = doScanout(a); break;
+		case RDNA3_SEL_SMU_METRICS: r = doSmuMetrics(a); break;
 		default:                 r = kIOReturnBadArgument; break;
 		}
 	}
@@ -267,6 +269,25 @@ IOReturn IOAccelRDNA3NativeClient::doReadRegs(IOExternalMethodArguments *a)
 
 // Task 022 (answer D7): selector 99 FB_READ. Administrator only, read-only, bounded to the published framebuffer slice;
 // the bytes go straight from the BAR0 mapping into the caller's buffer (prepared for the copy, released before return).
+IOReturn IOAccelRDNA3NativeClient::doScanout(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 0, 1 + rdna3::scanout::kStatusRegs, 0, 0))
+		return kIOReturnBadArgument;
+	if (!privileged_)
+		return kIOReturnNotPrivileged;
+	return owner_->scanoutStatus(a->scalarOutput);
+}
+
+// Task 026 R-f: selector 97 SMU_METRICS. Administrator only, read-only (one SMU table read into the driver table).
+IOReturn IOAccelRDNA3NativeClient::doSmuMetrics(IOExternalMethodArguments *a)
+{
+	if (!shape(a, 0, 0, 0, sizeof(rdna3_smu_sample)))
+		return kIOReturnBadArgument;
+	if (!privileged_)
+		return kIOReturnNotPrivileged;
+	return owner_->smuMetrics(static_cast<rdna3_smu_sample *>(a->structureOutput));
+}
+
 IOReturn IOAccelRDNA3NativeClient::doFbRead(IOExternalMethodArguments *a)
 {
 	if (!shape(a, 3, 1, 0, 0))

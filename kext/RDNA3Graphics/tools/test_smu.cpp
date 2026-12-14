@@ -4,6 +4,8 @@
 #include <cstring>
 #include <vector>
 
+#include "amd/n48n_abi.h"
+#include "amd/smu13_pin.hpp"
 #include "amd/smu13_setup.hpp"
 
 using namespace rdna3;
@@ -27,7 +29,11 @@ struct MbSim {
 	uint32_t hangMsg = 0;        // never respond to this message
 	uint32_t featLo = 0, featHi = 0;   // GetRunning* output; changes after EnableAll
 	uint32_t afterLo = 0x71ffffff, afterHi = 0x0003ebb8;
-	unsigned writes = 0;
+	unsigned writes = 0, strayWrites = 0;   // strayWrites: a dword other than the main mailbox
+	// Stage R: GetDpmFreqByIndex answers (clk -> levels); 0xff -> the count
+	uint32_t dpm[4][16] = {{}, {}, {96, 456, 772, 1249}, {800, 1000, 1200, 1400}};
+	uint32_t dpmN[4] = {0, 0, 4, 4};
+	uint32_t dpmFlag = 0x80000000u;   // PMFW's bit 31 on the frequency answer (Linux masks it)
 	static int idx(uint32_t dw) { return dw == kMsg ? 0 : dw == kArg ? 1 : dw == kResp ? 2 : 3; }
 };
 static uint32_t sim_r(void *c, uint32_t dw) { return static_cast<MbSim *>(c)->regs[MbSim::idx(dw)]; }
@@ -35,6 +41,8 @@ static void sim_w(void *c, uint32_t dw, uint32_t v)
 {
 	MbSim *s = static_cast<MbSim *>(c);
 	s->writes++;
+	if (MbSim::idx(dw) == 3)
+		s->strayWrites++;
 	s->regs[MbSim::idx(dw)] = v;
 	if (dw != kMsg)
 		return;
@@ -50,6 +58,12 @@ static void sim_w(void *c, uint32_t dw, uint32_t v)
 	if (v == kMsgGetRunningSmuFeaturesLow) out = s->featLo;
 	if (v == kMsgGetRunningSmuFeaturesHigh) out = s->featHi;
 	if (v == kMsgEnableAllSmuFeatures) { s->featLo = s->afterLo; s->featHi = s->afterHi; }
+	if (v == kMsgGetDpmFreqByIndex) {
+		const uint32_t clk = (param >> 16) & 3, l = param & 0xffff;
+		out = l == 0xff ? s->dpmN[clk] : (l < 16 ? (s->dpm[clk][l] | s->dpmFlag) : 0);
+	}
+	if (v == kMsgSetHardMinByFreq || v == kMsgOverridePcieParameters || v == kMsgTransferTableSmu2Dram)
+		out = 0;
 	s->regs[1] = out;
 	s->regs[2] = kRespOk;
 }
@@ -366,6 +380,8 @@ static void test_gate()
 	}
 }
 
+#include "test_smu_pin.inc"
+
 int main()
 {
 	test_allowlist();
@@ -373,6 +389,7 @@ int main()
 	test_failures();
 	test_runtime_db();
 	test_gate();
+	test_pin();
 	std::printf("test_smu: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }

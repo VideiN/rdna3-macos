@@ -813,6 +813,9 @@ static void testFbSlice()
 	// selector 99 sits outside N48N's numbering (0..30, SCANX 22..26)
 	CHECK_EQ((int)RDNA3_SEL_FB_READ, 99);
 	CHECK(RDNA3_SEL_FB_READ > 30 && RDNA3_SEL_FB_READ != PHXN_SEL_BOIMPORTHOST);
+	// task 026: selector 98 (scanout status), beside it
+	CHECK_EQ((int)RDNA3_SEL_SCANOUT, 98);
+	CHECK(RDNA3_SEL_SCANOUT > 30 && RDNA3_SEL_SCANOUT != RDNA3_SEL_FB_READ);
 }
 
 static void testHostImport()

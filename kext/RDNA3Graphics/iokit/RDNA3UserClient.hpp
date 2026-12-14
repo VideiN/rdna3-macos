@@ -87,4 +87,6 @@ private:
 	IOReturn doWaitSeq(IOExternalMethodArguments *a);
 	IOReturn doBoImportHost(IOExternalMethodArguments *a);
 	IOReturn doFbRead(IOExternalMethodArguments *a);
+	IOReturn doScanout(IOExternalMethodArguments *a);   // task 026: selector 98
+	IOReturn doSmuMetrics(IOExternalMethodArguments *a);   // task 026 R-f: selector 97
 };

@@ -58,9 +58,59 @@ enum {
     PHXN_SEL_BOIMPORTHOST = 21, /* in [0] host VA [1] size [2] flags 0 [3] GPU VA 0   out [0] handle [1] size [2] GPU VA 0
                                    [3] placement bits (HOST_IMPORT). Pins the caller's pages (task 021) */
     /* rdna3-macos private extension, outside the N48N numbering (0..30 are N48N's; 22..26 = SCANX): */
+    RDNA3_SEL_SMU_METRICS = 97, /* struct out: rdna3_smu_sample (RDNA3_SMU_SAMPLE_SIZE B). Administrator only, read-only:
+                                 one TransferTableSmu2Dram(TABLE_SMU_METRICS) on the MP1 main mailbox, the raw SmuMetrics_t
+                                 bytes, PCI PMCSR / IOPM states, the Stage R pins and the scanout status (task 026 R-f) */
+    RDNA3_SEL_SCANOUT  = 98,  /* out [0] state (0 none, 1 live, 2 failed, 3 torn down) [1..13] OTG0 FRAME_COUNT, OTG0_CONTROL,
+                                 ODM0 INPUT_GLOBAL_CONTROL, HUBP0 DCHUBP_CNTL, DPn VID_STREAM_CNTL, DIGn FIFO_CTRL0,
+                                 OTG0_PIXEL_RATE_CNTL, DCN_VM_FAULT_STATUS, SURFACE_EARLIEST_INUSE, _HIGH, PRIMARY_SURFACE_ADDRESS,
+                                 _HIGH, DPG0_CONTROL. Administrator only, register reads only (task 026) */
     RDNA3_SEL_FB_READ  = 99,  /* in [0] offset [1] length [2] user VA   out [0] bytes copied. Administrator only, read-only:
                                  copies [offset, offset + length) of the 48 MiB framebuffer slice (task 022) to the caller */
 };
+
+/* RDNA3_SEL_SMU_METRICS (task 026 R-f). smu[] = SmuMetrics_t from Linux smu13_driver_if_v13_0_0.h (368c8aaaef5e,
+ * driver-if 0x3D), byte offsets below (checked against the Linux header by tools/test_smu). */
+#define RDNA3_SMU_METRICS_BYTES       248u   /* sizeof(SmuMetrics_t) = 244, rounded up to dwords */
+#define RDNA3_SMU_M_CURR_CLOCK        0u     /* uint32_t[13], PPCLK order: GFX SOC UCLK FCLK DCLK0 VCLK0 DCLK1 VCLK1 DISP
+                                                DPP DPREF DCF DTB (MHz) */
+#define RDNA3_SMU_M_FCLK_POSTDS       60u    /* uint16_t AverageFclkFrequencyPostDs */
+#define RDNA3_SMU_M_MEMCLK_POSTDS     64u    /* uint16_t AverageMemclkFrequencyPostDs */
+#define RDNA3_SMU_M_PCIE_BUSY         74u    /* uint16_t PCIeBusy */
+#define RDNA3_SMU_M_COUNTER           80u    /* uint32_t MetricsCounter */
+#define RDNA3_SMU_M_GFX_ACTIVITY      104u   /* uint16_t AverageGfxActivity */
+#define RDNA3_SMU_M_UCLK_ACTIVITY     106u   /* uint16_t AverageUclkActivity */
+#define RDNA3_SMU_M_SOCKET_POWER      116u   /* uint16_t AverageSocketPower (W) */
+#define RDNA3_SMU_M_TEMPERATURE       120u   /* uint16_t[13] AvgTemperature: EDGE HOTSPOT HOTSPOT_G HOTSPOT_M MEM ... (C) */
+#define RDNA3_SMU_M_PCIE_RATE         148u   /* uint8_t PcieRate */
+#define RDNA3_SMU_M_PCIE_WIDTH        149u   /* uint8_t PcieWidth */
+#define RDNA3_SMU_M_FAN_PWM           150u   /* uint8_t AvgFanPwm (%) */
+#define RDNA3_SMU_M_FAN_RPM           152u   /* uint16_t AvgFanRpm */
+#define RDNA3_SMU_M_THROTTLING        154u   /* uint8_t[22] ThrottlingPercentage */
+#define RDNA3_SMU_M_D3HOT_ENTRY       180u   /* uint32_t[4] D3HotEntryCountPerMode (BACO MSR BAMACO ULPS) */
+#define RDNA3_SMU_M_D3HOT_EXIT        196u   /* uint32_t[4] D3HotExitCountPerMode */
+#define RDNA3_SMU_SAMPLE_VERSION      1u
+#define RDNA3_SMU_PIN_UCLK            (1u << 0)   /* rdna3_smu_sample.pin bits: R-a UCLK hard min = max sent OK */
+#define RDNA3_SMU_PIN_FCLK            (1u << 1)   /* R-a FCLK */
+#define RDNA3_SMU_PIN_PCIE            (1u << 2)   /* R-b every LCLK level overridden to one gen / width */
+#define RDNA3_SMU_PIN_SKIPPED         (1u << 3)   /* -rdna3-nosmupin */
+struct rdna3_smu_sample {
+    uint32_t version;          /* RDNA3_SMU_SAMPLE_VERSION; struct size RDNA3_SMU_SAMPLE_SIZE (416 B) */
+    int32_t  status;           /* smu13 status of the TransferTableSmu2Dram (0 = ok; smu[] valid only then) */
+    uint32_t resp;             /* MP1 RESP */
+    uint32_t poll_us;
+    uint64_t uptime_us;        /* kext monotonic clock */
+    uint8_t  smu[RDNA3_SMU_METRICS_BYTES];
+    uint32_t pmcsr;            /* PCI PM capability PMCSR as the guest sees it (bits 1:0 = D-state), 0xFFFFFFFF = none */
+    uint32_t pci_pm_state;     /* IOPCIDevice getPowerState() */
+    uint32_t drv_pm_state;     /* RDNA3Graphics getPowerState() */
+    uint32_t pin;              /* RDNA3_SMU_PIN_* */
+    uint32_t uclk_pin_mhz, fclk_pin_mhz;
+    uint32_t pcie_gen, pcie_lanes;   /* the R-b frozen level (PPTable encoding: gen 0..3, lanes 1..6) */
+    uint64_t scan[14];         /* RDNA3_SEL_SCANOUT's outputs, sampled in the same call */
+};
+#define RDNA3_SMU_SAMPLE_SIZE 416u
+N48N_STATIC_ASSERT(sizeof(struct rdna3_smu_sample) == RDNA3_SMU_SAMPLE_SIZE, "smu sample is 416 B");
 
 /* n48n_info.flags */
 #define PHXN_INFO_HUNG         (1u << 0)
