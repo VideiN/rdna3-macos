@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "amd/dcn32_scanout.hpp"
+#include "amd/navi31_ids.hpp"
 
 // The Samsung Odyssey G93SC EDID as Stage C read it (026_e0_ioreg.plist, connector path 1).
 static const uint8_t kG93Edid[256] = {
@@ -41,6 +42,7 @@ struct So {
 	Lk lk;
 	bool noInuse = false;
 	bool underflow = false, fifoStuck = false, streamStuck = false, noFetch = false, otgStuck = false, dtoStuck = false;
+	bool detStuck = false, segAlloc = false;   // task 027: DET0_SIZE_CURRENT never follows / HUBP0 SEG_ALLOC_ERR
 	uint64_t masterOnUs = 0;
 	bool masterOn = false;
 	int failWriteAt = -1;   // drop a write (as a refused write would): count of So writes
@@ -62,11 +64,15 @@ static uint32_t soR(void *c, uint32_t d)
 		if (!mod || !(lkR(&s.lk, soDw(OTG0_PIXEL_RATE_CNTL)) & 0x10))
 			return 0;
 		const double pclk = static_cast<double>(phase) / static_cast<double>(mod) * scanout::kDpRefClkHz;
-		const double fps = pclk / static_cast<double>(ht * vt);
+		// two pixels per clock (OTG0 field K2 /2, task 027): the DTO runs at pclk / 2, the OTG still counts every pixel
+		const double ppc = (lkR(&s.lk, soDw(OTG_PIXEL_RATE_DIV)) & 7) == 2 ? 2.0 : 1.0;
+		const double fps = pclk * ppc / static_cast<double>(ht * vt);
 		return static_cast<uint32_t>(static_cast<double>(s.lk.us - s.masterOnUs) * fps / 1e6) & 0xffffff;
 	}
 	if (d == soDw(ODM0_OPTC_INPUT_GLOBAL_CONTROL) && s.underflow && s.masterOn)
 		v |= 0x400;
+	if (d == soDw(HUBP0_DCHUBP_CNTL) && s.segAlloc && s.masterOn)
+		v |= 0x800;
 	return v;
 }
 static void soW(void *c, uint32_t d, uint32_t v)
@@ -118,6 +124,12 @@ static void soW(void *c, uint32_t d, uint32_t v)
 		// an injected underflow is an ongoing condition: the clear does not stop it
 	} else if (d == soDw(HUBP0_DCHUBP_CNTL)) {
 		set(HUBP0_DCHUBP_CNTL, v & ~0xf0000000u);
+		const uint32_t det = lkR(&s.lk, soDw(DCHUBBUB_DET0_CTRL));
+		if (!(v & 1) && !s.detStuck)   // HUBP0 fetching: SIZE_CURRENT takes SIZE
+			set(DCHUBBUB_DET0_CTRL, (det & 0x1f) | ((det & 0x1f) << 8));
+	} else if (d == soDw(DCHUBBUB_DET0_CTRL)) {   // SIZE (4:0); SIZE_CURRENT (12:8) follows only while HUBP0 fetches
+		const bool fetching = !(lkR(&s.lk, soDw(HUBP0_DCHUBP_CNTL)) & 1);
+		set(DCHUBBUB_DET0_CTRL, (v & 0x1f) | (fetching && !s.detStuck ? (v & 0x1f) << 8 : (old & 0x1f00)));
 	}
 }
 static void soUs(void *c, uint32_t us)
@@ -141,7 +153,10 @@ static void soInit(So &s)
 	auto set = [&](dcn32::Reg r, uint32_t x) { s.lk.reg[soDw(r)] = x; };
 	set(DOMAIN0_PG_STATUS, 0x10000000);
 	set(DCHUBBUB_GLOBAL_TIMER_CNTL, 0x1002);
-	set(DCHUBBUB_DET0_CTRL, 3);
+	set(DCHUBBUB_DET0_CTRL, 0x3);     // 027 q1a: size 3, current 0 (pipe 0 never fetched; DET1..3 3 each, COMPBUF 2)
+	set(DCHUBBUB_DET1_CTRL, 3);
+	set(DCHUBBUB_DET2_CTRL, 3);
+	set(DCHUBBUB_DET3_CTRL, 3);
 	set(DCHUBBUB_COMPBUF_CTRL, 0x00040202);
 	set(DCHUBBUB_ARB_DRAM_STATE_CNTL, 0x1000);
 	set(DCN_VM_FB_LOCATION_BASE, 0x8000);
@@ -195,7 +210,9 @@ static void testScanout()
 		// pipe 0 only: an instanced block name carries instance 0
 		static const char *const kInst[] = {"OTG", "ODM", "VTG", "OPP_PIPE", "DPG", "HUBPREQ", "HUBPRET", "HUBP",
 		                                    "DPP_TOP", "CNVC_CFG", "CM", "DSCL", "MPCC", "MPC_OUT", "DP_DTO"};
-		bool known = n == "DCHUBBUB_ARB_DRAM_STATE_CNTL";
+		// task 027: OTG0's field of the shared OTG_PIXEL_RATE_DIV and DET0 (both restored by the teardown)
+		const bool t027 = n == "OTG_PIXEL_RATE_DIV" || n == "DCHUBBUB_DET0_CTRL";
+		bool known = n == "DCHUBBUB_ARB_DRAM_STATE_CNTL" || t027;
 		bool wm = false;   // R-c: exactly the 36 registers of the four watermark sets
 		for (unsigned st = 0; st < kWmSets && !wm; st++) {
 			Reg wr_[kWmRegsPerSet];
@@ -215,7 +232,9 @@ static void testScanout()
 		                                     "DPPCLK", "GLOBAL_TIMER", "WATERMARK_CHANGE", "APERTURE", "PIXEL_RATE_DIV",
 		                                     "OTG1", "OTG2", "OTG3", "HUBP1", "MMVM"};
 		for (const char *f : kNever)
-			CHECK(wm || n.find(f) == std::string::npos, "%s: kE but matches never-written %s", d.name, f);
+			CHECK(wm || (t027 && (!std::strcmp(f, "DET") || !std::strcmp(f, "PIXEL_RATE_DIV"))) ||
+			          n.find(f) == std::string::npos,
+			      "%s: kE but matches never-written %s", d.name, f);
 	}
 	for (unsigned i = 0; i < 5; i++)
 		CHECK(perDig[i] == 17, "DIG%u / DP%u: %u kE stream registers (17)", i, i, perDig[i]);
@@ -228,8 +247,9 @@ static void testScanout()
 	CHECK(!others, "planRegs(4) holds no other DIG instance");
 	CHECK(regAllowed(DP4_DP_VID_M, 4) && !regAllowed(DP3_DP_VID_M, 4) && !regAllowed(DP4_DP_VID_M, 3),
 	      "a DP stream register only for its instance");
-	CHECK(!regAllowed(DP4_DP_LINK_CNTL, 4) && !regAllowed(OTG1_OTG_CONTROL, 4) && !regAllowed(DCHUBBUB_DET0_CTRL, 4),
-	      "kL / other OTG / DET are not Stage E's");
+	CHECK(!regAllowed(DP4_DP_LINK_CNTL, 4) && !regAllowed(OTG1_OTG_CONTROL, 4) && !regAllowed(DCHUBBUB_DET1_CTRL, 4) &&
+	          !regAllowed(DCHUBBUB_COMPBUF_CTRL, 4) && regAllowed(DCHUBBUB_DET0_CTRL, 4) && regAllowed(OTG_PIXEL_RATE_DIV, 4),
+	      "kL / other OTG / DET1..3 / COMPBUF are not Stage E's; DET0 and OTG_PIXEL_RATE_DIV are (task 027)");
 	CHECK(!regAllowed(OTG0_OTG_CONTROL, 5), "DIG 5 refused");
 	CHECK(writeAllowed(gR, 4, dw(OTG0_OTG_H_TOTAL)) && !writeAllowed(gR, 4, dw(OTG1_OTG_CONTROL)) &&
 	          !writeAllowed(gR, 4, 0x1A751) && !writeAllowed(gR, 4, 0),
@@ -326,8 +346,9 @@ static void testScanout()
 	const Policy *pol = findPolicy(m, 50000);
 	CHECK(pol && pol->vupdateWidth == 0x6a && pol->vready == 0x95 && pol->dstAfterScaler == 0x33 &&
 	          pol->perLineDeliveryPre == 0x13f && pol->prefetch == 0x2f092492 && pol->vblank[0] == 0x201 &&
-	          pol->globalTtu == 0xe0005c6c && pol->surf0Ttu0 == 0x08005631 && pol->surf0Ttu1 == 0x2a88,
-	      "VIC 16 policy = phx_p0_plan_1080p60.inc");
+	          pol->globalTtu == 0xe0005c6c && d.surf0Ttu0 == 0x08005631 && pol->surf0Ttu1 == 0x2a88 && pol->det0 == 3 &&
+	          pol->ppc == 1,
+	      "VIC 16 policy = phx_p0_plan_1080p60.inc (SURF0_TTU_CNTL0 now closed-form)");
 	CHECK(!findPolicy(m, 100000), "another refclk refused");
 	CHECK(computeDlg(m, 50000, &d), "dlg again");
 
@@ -335,11 +356,12 @@ static void testScanout()
 	dplink::Sink sink{};
 	CHECK(dplink::parseSink(kG93Caps, kG93Ext, true, &sink), "G93 sink");
 	dplink::Link l{};
-	CHECK(pickScanLink(sink, 148500, &l) && l.rate == dplink::kHbr && l.lanes == 4, "1.5x rule: HBR x4");
+	CHECK(pickScanLink(sink, 148500, &l) && l.rate == dplink::kHbr && l.lanes == 4,
+	      "1.25x-and-at-least-HBR rule: 1080p60 HBR x4 (as 0.11.0)");
 	{
 		dplink::Sink r = sink;
 		r.maxRate = dplink::kRbr;
-		CHECK(!pickScanLink(r, 148500, &l), "RBR x4 (1.45x) refused");
+		CHECK(!pickScanLink(r, 148500, &l), "RBR-only sink refused (never below HBR)");
 		r = sink;
 		r.maxLanes = 2;
 		CHECK(pickScanLink(r, 148500, &l) && l.rate == dplink::kHbr2 && l.lanes == 2, "x2 sink: HBR2 x2");
@@ -685,4 +707,382 @@ static void testScanout()
 		dplink::State st{};
 		CHECK(run(s, o, *rep, st) == kErrClock, "dropped clock write -> clock failure");
 	}
+}
+
+// ---- task 027: native QHD 120 Hz / qhd60, two pixels per clock, DET0 9 -------------------------------------------
+// The default 1080p60 run's write log under RDNA3Graphics 0.11.0 (commit 5be84ee) on this simulator: computed once by
+// building that commit's test_dcn with the same FNV-1a over (dword, value) — 196 writes.
+constexpr uint64_t kDefaultLogFnv = 0xbfd55d2528b44c5eull;
+constexpr uint32_t kDefaultLogN = 196;
+static void testScanoutQhd()
+{
+	using namespace scanout;
+	using namespace dcn32;
+	std::printf("scanout qhd (task 027)\n");
+	dplink::Sink sink{};
+	CHECK(dplink::parseSink(kG93Caps, kG93Ext, true, &sink), "G93 sink");
+	// ---- the EDID's detailed timings ----
+	Mode all[8];
+	CHECK(listDtds(kG93Edid, 256, all, 8) == 2, "G93SC: 2 detailed timings (base DTD0 + CTA DTD0)");
+	CHECK(all[0].pclkKhz == 241500 && all[0].vTotal == 1481 && all[1].pclkKhz == 497750 && all[1].hTotal == 2720 &&
+	          all[1].vTotal == 1525 && all[1].hFront == 48 && all[1].hSync == 32 && all[1].vFront == 3 && all[1].vSync == 5 &&
+	          !all[1].hNeg && all[1].vNeg,
+	      "CTA DTD0 = 2560x1440 497.75 MHz 2720 x 1525, +H -V");
+	CHECK(refreshMhz(all[1]) == 119998 && refreshMhz(all[0]) == 59951, "refresh 119.998 / 59.951 Hz");
+	CHECK(evenH(all[0]) && evenH(all[1]), "even H timings");
+	CHECK(listDtds(kG93Edid, 128, all, 8) == 1 && listDtds(nullptr, 256, all, 8) == 0, "base block only: 1");
+	// ---- pickWant ----
+	Mode m{};
+	const char *why = nullptr;
+	CHECK(pickWant(kWantNative, kG93Edid, 256, sink, &m, &why) && m.pclkKhz == 497750 && m.ppc == 2 &&
+	          m.hActive == 2560 && m.vActive == 1440,
+	      "native = 2560x1440 @ 119.998, 2 ppc (%s)", why ? why : "");
+	Mode q{};
+	CHECK(pickWant(kWantQhd60, kG93Edid, 256, sink, &q, &why) && q.pclkKhz == 241500 && q.ppc == 2, "qhd60");
+	Mode d0{};
+	CHECK(pickWant(kWantDefault, kG93Edid, 256, sink, &d0, &why) && d0.vic == 16 && d0.ppc == 1, "default = VIC 16, 1 ppc");
+	CHECK(!pickWant(7, kG93Edid, 256, sink, &d0, &why) && why, "unknown want refused");
+	CHECK(!std::strcmp(wantName(kWantNative), "native") && !std::strcmp(wantName(kWantQhd60), "qhd60"), "names");
+	{
+		dplink::Sink hbr = sink;
+		hbr.maxRate = dplink::kHbr;   // HBR x4 = 8.64 Gbps: 120 Hz (11.95) does not fit, 60 Hz (5.80, 1.49x) does
+		Mode x{};
+		CHECK(pickWant(kWantNative, kG93Edid, 256, hbr, &x, &why) && x.pclkKhz == 241500, "HBR-only sink: native = 60 Hz");
+		dplink::Sink rbr = sink;
+		rbr.maxRate = dplink::kRbr;
+		CHECK(!pickWant(kWantNative, kG93Edid, 256, rbr, &x, &why) && why && std::strstr(why, "link"),
+		      "RBR-only sink: no native mode (%s)", why ? why : "");
+		uint8_t e[256];
+		std::memcpy(e, kG93Edid, 256);
+		e[128 + 17 + 8] = 49;   // CTA DTD0 H front porch 48 -> 49 (odd)
+		fixSum(e + 128);
+		CHECK(pickWant(kWantNative, e, 256, sink, &x, &why) && x.pclkKhz == 241500, "odd-H 120 Hz DTD skipped -> 60 Hz");
+		std::memcpy(e, kG93Edid, 256);
+		e[0x36 + 8] = 49;
+		fixSum(e);
+		CHECK(!pickWant(kWantQhd60, e, 256, sink, &x, &why), "odd-H 60 Hz: no qhd60");
+	}
+	// ---- DLG / policy (answer 027 Q3) ----
+	Dlg g{};
+	CHECK(computeDlg(m, 50000, &g), "dlg 1440p120");
+	CHECK(g.vstartup == 84 && g.vupdateOffset == 680 && g.vtg == 0x05f20001 && g.blankOffset0 == 0x0052000b &&
+	          g.blankOffset1 == 0x17cc && g.dstDimensions == 0x1113a && g.refFreqToPix == 0xcdb9 &&
+	          g.perLineDelivery == 0x101 && g.ttuQosWm == 0x04440000 && g.surf0Ttu0 == 0x080019b7,
+	      "1440p120 closed form (027_question §3)");
+	Dlg g6{};
+	CHECK(computeDlg(q, 50000, &g6) && g6.vstartup == 40 && g6.vtg == 0x05c60001 && g6.blankOffset0 == 0x00260017 &&
+	          g6.blankOffset1 == 0x171c && g6.dstDimensions == 0x23325 && g6.refFreqToPix == 0x1a804 &&
+	          g6.perLineDelivery == 0x212 && g6.ttuQosWm == 0x08cc0000 && g6.surf0Ttu0 == 0x08003500,
+	      "1440p60 closed form");
+	{   // SURF0_TTU_CNTL0 closed form = the Linux 1080p144 capture (Vermilion hubp_dlg.sh)
+		const Mode m144{325080, 2056, 1920, 48, 32, 1098, 1080, 3, 6, false, false, 0, kSrcDtd};
+		Dlg e{};
+		CHECK(computeDlg(m144, 50000, &e) && e.surf0Ttu0 == 0x0800275f && e.blankOffset1 == 0x1120 &&
+		          e.dstDimensions == 0x13c3a && e.refFreqToPix == 0x13aff && e.perLineDelivery == 0x127 &&
+		          e.ttuQosWm == 0x04f00000,
+		      "1080p144 (325.08 MHz) = hubp_dlg.sh's Linux values");
+	}
+	const Policy *p120 = findPolicy(m, 50000), *p60 = findPolicy(q, 50000);
+	CHECK(p120 && p60 && p120->ppc == 2 && p60->ppc == 2 && p120->det0 == 9 && p60->det0 == 9, "QHD policies: 2 ppc, DET 9");
+	for (const Policy *pp : {p120, p60}) {
+		if (!pp)
+			continue;
+		const Mode &x = pp == p120 ? m : q;
+		const Dlg &dd = pp == p120 ? g : g6;
+		const uint32_t ds = dmlDeepSleepKhz(x.pclkKhz);
+		const uint32_t w = dmlVupdateWidth(x.pclkKhz, pp->dppKhz, ds), r = dmlVready(x.pclkKhz, pp->dppKhz, ds);
+		const uint32_t xs = dmlRefcycAfterScaler(x.pclkKhz, pp->dppKhz, pp->dppKhz, 50000);
+		const uint32_t xpx = dmlXAfterScalerPx(x.pclkKhz, pp->dppKhz, pp->dppKhz);
+		CHECK(pp->vupdateWidth == w && pp->vready == r && pp->dstAfterScaler == xs,
+		      "%s: VUPDATE_WIDTH %u / VREADY %u / DST_AFTER_SCALER 0x%x = DML32 (%u / %u / 0x%x; DS %u kHz, DPP %u kHz)",
+		      pp->name, pp->vupdateWidth, pp->vready, pp->dstAfterScaler, w, r, xs, ds, pp->dppKhz);
+		// the Director's checks: VUPDATE offset + width + VREADY inside one line; DST_Y_AFTER_SCALER 0 (x < htotal)
+		CHECK(dd.vupdateOffset + pp->vupdateWidth + pp->vready < x.hTotal && xpx < x.hTotal && pp->dstAfterScaler < 0x2000,
+		      "%s: %u + %u + %u < %u, x_after_scaler %u px < htotal", pp->name, dd.vupdateOffset, pp->vupdateWidth,
+		      pp->vready, x.hTotal, xpx);
+		// conservative against the DCFCLK 661 MHz variant (answer 027 Q3): the deep-sleep formula asks for more
+		CHECK(pp->vupdateWidth >= dmlVupdateWidth(x.pclkKhz, pp->dppKhz, 661000) &&
+		          pp->vready >= dmlVready(x.pclkKhz, pp->dppKhz, 661000),
+		      "%s: >= the DCFCLK-661 MHz values", pp->name);
+		CHECK(pp->perLineDeliveryPre == dd.perLineDelivery && pp->surf0Ttu1 == (dd.surf0Ttu0 & 0x7fffffu) &&
+		          pp->prefetch == 0x29080000 && pp->globalTtu == 0xe0005400 && pp->vblank[0] == 0x201 && pp->nom[4] == 0x80 &&
+		          pp->vblank[1] == 0 && pp->nom[1] == 0 && pp->nom[5] == 0,
+		      "%s: the 1080p144 shape (GLOBAL_TTU 0xe0005400, answer 027-4), pre = nominal", pp->name);
+		CHECK(x.vTotal - x.vActive - 1u == dd.vstartup && dd.vstartup >= 40, "%s: VSTARTUP = vblank - 1", pp->name);
+	}
+	CHECK(p120 && p120->dppKhz == 521212 && p60 && p60->dppKhz == 268750, "planned clocks: 521.21 / 268.75 MHz");
+	{   // a QHD timing with one pixel per clock, or 1080p60 with two, has no policy (no silent mixing)
+		Mode x = m;
+		x.ppc = 1;
+		CHECK(findPolicy(x, 50000) == p120, "findPolicy keys on timing only; enable() checks ppc");
+	}
+	// ---- link / M ----
+	dplink::Link l{};
+	CHECK(pickScanLink(sink, 497750, &l) && l.rate == dplink::kHbr2 && l.lanes == 4, "1440p120: HBR2 x4 (1.447x)");
+	CHECK(pickScanLink(sink, 241500, &l) && l.rate == dplink::kHbr && l.lanes == 4, "1440p60: HBR x4 (1.49x)");
+	CHECK(vidM(497750, dplink::kHbr2, 2) == 0x3afe && vidM(241500, dplink::kHbr, 2) == 0x393e &&
+	          vidM(148500, dplink::kRbr, 2) == 0x3aaa && vidM(148500, dplink::kHbr, 1) == 0x4666 && vidM(148500, dplink::kHbr) == 0x4666,
+	      "DP_VID_M: 2 ppc = N (pclk / 2) / symclk (Linux trace 148.5 RBR 0x3aaa)");
+	CHECK(rateOk(m, 12000) && rateOk(m, 11100) && !rateOk(m, 6000) && !rateOk(m, 13000) && rateOk(d0, 6000) &&
+	          !rateOk(d0, 12000) && rateOk(d0, 5550) && !rateOk(d0, 5500),
+	      "rate window +-8 %% of the mode");
+	// ---- DET0 preconditions ----
+	dplink::Conn k{};
+	{
+		const vbios::Connector c{1, vbios::kDP, 4, 4, 4, 0x94, 5, 0x3213, 0x2121};
+		CHECK(dplink::connFrom(c, &k) && k.dig == 4, "DP E");
+	}
+	constexpr uint64_t kOff = 0x3D000000ull;
+	{
+		So s;
+		soInit(s);
+		Pre p{};
+		readPre(soIo(s), gR, 4, kOff, &p);
+		CHECK(p.det0 == 0x3 && !detReason(p, 9) && !detReason(p, 3) && detReason(p, 10) && detReason(p, 0) &&
+		          detReason(p, 21),
+		      "cold DET0 0x3 (current 0): 9 fits (9 + 3 + 3 + 3 + 2 = 20), 10 does not");
+		Pre live = p;
+		live.det0 = 0x303;
+		CHECK(!detReason(live, 9), "a fetching pipe's 0x303 (Vermilion det.sh / the GOP) is settled too");
+		Pre x = p;
+		x.compbuf |= 0x80000000u;
+		CHECK(detReason(x, 9) && std::strstr(detReason(x, 9), "CONFIG_ERROR"), "CONFIG_ERROR refused");
+		x = p;
+		x.det0 = 0x0503;
+		CHECK(detReason(x, 9) && std::strstr(detReason(x, 9), "flight"), "size != current refused");
+		CHECK(!judgePre(p, surfBytes(m)) && judgePre(p, kSliceBytes + 256) && judgePre(p, 0), "slice bound by mode");
+	}
+	// ---- full runs ----
+	auto run = [&](So &s, const Mode &mm, const Opts &op, Report &rep, dplink::State &st, const dplink::Sink &sk) {
+		Pre p{};
+		readPre(soIo(s), gR, 4, kOff, &p);
+		Opts oc = op;
+		oc.nowUs = soNow;
+		oc.clockCtx = &s;
+		return enable(soIo(s), gR, k, sk, mm, p, oc, kD0, &st, &rep);
+	};
+	const Opts o{};
+	for (int which = 0; which < 2; which++) {
+		const Mode &mm = which ? q : m;
+		const char *nm = which ? "qhd60" : "native";
+		So s;
+		soInit(s);
+		auto rep = std::make_unique<Report>();
+		dplink::State st{};
+		const int rc = run(s, mm, o, *rep, st, sink);
+		CHECK(rc == kOk && !std::strcmp(rep->step, "live"), "%s: %s at %s (%s)", nm, rcName(rc), rep->step,
+		      rep->why ? rep->why : "");
+		const uint32_t want = refreshMhz(mm) / 10u;
+		CHECK(rep->m.bad == 0 && rep->m.hzX100 + 100u >= want && rep->m.hzX100 <= want + 100u, "%s: %u.%02u Hz, bad 0x%x", nm,
+		      rep->m.hzX100 / 100, rep->m.hzX100 % 100, rep->m.bad);
+		CHECK(rep->link.rate == (which ? dplink::kHbr : dplink::kHbr2) && rep->link.lanes == 4 &&
+		          rep->vidM == (which ? 0x393eu : 0x3afeu),
+		      "%s: link 0x%x x%u, VID_M 0x%x", nm, rep->link.rate, rep->link.lanes, rep->vidM);
+		CHECK(rep->stage == (kStageArb | kStageClk | kStageOtg | kStageDig | kStageLink | kStageStream | kStagePlane |
+		                     kStagePixDiv | kStageDet),
+		      "%s: stages 0x%x (+ PIXDIV + DET)", nm, rep->stage);
+		CHECK(soReg(s, OTG_PIXEL_RATE_DIV) == 0xdb2 && rep->pixDivAfter == 0xdb2, "%s: OTG_PIXEL_RATE_DIV 0xdb6 -> 0xdb2", nm);
+		CHECK(soReg(s, DP_DTO0_PHASE) == mm.pclkKhz * 500u && soReg(s, DP_DTO0_MODULO) == kDpRefClkHz,
+		      "%s: DTO = pclk / 2 (%u)", nm, soReg(s, DP_DTO0_PHASE));
+		CHECK(soReg(s, DP4_DP_PIXEL_FORMAT) == 0x41000000 && soReg(s, DIG4_DIG_FIFO_CTRL0) == 0x11d &&
+		          soReg(s, DP4_DP_VID_TIMING) == 0x500 && soReg(s, DP4_DP_VID_N) == 0x8000,
+		      "%s: 2 ppc DP side: PIXEL_FORMAT 0x41000000, FIFO 0x11d, VID_TIMING 0x500", nm);
+		CHECK(soReg(s, DCHUBBUB_DET0_CTRL) == 0x909 && rep->detAfter == 0x909 && rep->m.detEnd == 0x909 &&
+		          soReg(s, DCHUBBUB_DET1_CTRL) == 3 &&
+		          soReg(s, DCHUBBUB_COMPBUF_CTRL) == 0x00040202,
+		      "%s: DET0 9 / current 9, DET1 and COMPBUF untouched", nm);
+		CHECK(soReg(s, HUBPREQ0_DCSURF_SURFACE_PITCH) == 0x9ff && soReg(s, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION) == 0x05a00a00 &&
+		          soReg(s, DSCL0_RECOUT_SIZE) == 0x05a00a00 && soReg(s, DSCL0_MPC_SIZE) == 0x05a00a00 &&
+		          soReg(s, DPG0_DPG_DIMENSIONS) == 0x0a0005a0,
+		      "%s: pitch 2559 (10240 B), viewport / recout / MPC 2560x1440", nm);
+		const Policy &pp = *rep->policy;
+		CHECK((soReg(s, OTG0_OTG_VUPDATE_PARAM) & 0x03ffffff) == ((pp.vupdateWidth << 16) | 680) &&
+		          soReg(s, OTG0_OTG_VREADY_PARAM) == pp.vready && soReg(s, HUBPREQ0_DST_AFTER_SCALER) == pp.dstAfterScaler &&
+		          soReg(s, HUBPREQ0_DCN_SURF0_TTU_CNTL0) == rep->dlg.surf0Ttu0 &&
+		          soReg(s, HUBPREQ0_PREFETCH_SETTINGS) == 0x29080000 && soReg(s, HUBPREQ0_DCN_GLOBAL_TTU_CNTL) == 0xe0005400,
+		      "%s: the policy reached HUBPREQ0 / OTG0", nm);
+		// every OTG_PIXEL_RATE_DIV write kept OTG1..3's bits (mask 0x7 invariant)
+		unsigned divW = 0;
+		bool keep = true;
+		for (uint32_t i = 0; i < rep->logN; i++)
+			if (rep->log[i].reg == OTG_PIXEL_RATE_DIV) {
+				divW++;
+				keep &= (rep->log[i].v & ~7u) == (0xdb6u & ~7u);
+			}
+		CHECK(divW == 1 && keep, "%s: one OTG_PIXEL_RATE_DIV write, OTG1..3 bits unchanged", nm);
+		// teardown restores DIV, DET0, FIFO
+		Pre p{};
+		readPre(soIo(s), gR, 4, kOff, &p);
+		p.feCntl = 0;
+		p.dramState = 0x1000;
+		p.pixDiv = 0xdb6;
+		p.det0 = 0x3;
+		const int td = teardown(soIo(s), gR, k, p, kD0, &st, rep.get());
+		CHECK(td == kOk && rep->downBad == 0 && soReg(s, OTG_PIXEL_RATE_DIV) == 0xdb6 &&
+		          (soReg(s, DCHUBBUB_DET0_CTRL) & 0x1f) == 3 && soReg(s, DIG4_DIG_FIFO_CTRL0) == 0x1c,
+		      "%s: teardown restores OTG_PIXEL_RATE_DIV 0xdb6, DET0 size 3, FIFO 0x1c (%s, bad 0x%x)", nm, rcName(td),
+		      rep->downBad);
+		bool divKeep = true;
+		for (uint32_t i = 0; i < rep->logN; i++)
+			if (rep->log[i].reg == OTG_PIXEL_RATE_DIV)
+				divKeep &= (rep->log[i].v & ~7u) == (0xdb6u & ~7u);
+		CHECK(divKeep, "%s: the teardown's DIV write kept OTG1..3 too", nm);
+	}
+	{   // the 1080p60 default run: no DET / DIV write at all
+		So s;
+		soInit(s);
+		auto rep = std::make_unique<Report>();
+		dplink::State st{};
+		CHECK(run(s, d0, o, *rep, st, sink) == kOk && !(rep->stage & (kStagePixDiv | kStageDet)) && !rep->pixDivAfter &&
+		          !rep->detAfter,
+		      "default: no PIXDIV / DET stage");
+		bool none = true;
+		for (auto &wv : s.lk.writes)
+			none &= wv.first != dw(OTG_PIXEL_RATE_DIV) && wv.first != dw(DCHUBBUB_DET0_CTRL);
+		CHECK(none && soReg(s, DCHUBBUB_DET0_CTRL) == 0x303 && soReg(s, OTG_PIXEL_RATE_DIV) == 0xdb6 && !rep->m.detEnd,
+		      "default: OTG_PIXEL_RATE_DIV / DET0 never written (current follows the boot's 3 once HUBP0 fetches)");
+		uint64_t h = 1469598103934665603ull;   // FNV-1a over the (dword, value) write log
+		for (uint32_t i = 0; i < rep->logN; i++) {
+			const uint32_t a[2] = {dw(static_cast<Reg>(rep->log[i].reg)), rep->log[i].v};
+			for (uint32_t x : a)
+				for (int b = 0; b < 4; b++) {
+					h ^= (x >> (8 * b)) & 0xff;
+					h *= 1099511628211ull;
+				}
+		}
+		std::printf("scanout: default 1080p60 write log %u writes, fnv 0x%016llx\n", rep->logN, (unsigned long long)h);
+		CHECK(h == kDefaultLogFnv && rep->logN == kDefaultLogN,
+		      "default 1080p60 write log identical to RDNA3Graphics 0.11.0's (%u writes)", rep->logN);
+	}
+	// ---- answer 027-4: MIN_TTU_VBLANK above every UCLK p-state watermark, inside VSTARTUP (b2 wedge / b3_ttu clean) ----
+	{
+		uint32_t maxUclk = 0;
+		for (unsigned st_ = 0; st_ < kWmSets; st_++)
+			maxUclk = kWmValues[st_].uclkPstate > maxUclk ? kWmValues[st_].uclkPstate : maxUclk;
+		CHECK(maxUclk == 0x50a1 && kWmValues[1].uclkPstate == 0x4fe8, "UCLK p-state watermarks: max A / D 0x50a1 (412.82 us), B 0x4fe8");
+		const Mode d1080 = d0;
+		const Mode *modes[kNumPolicies] = {};
+		for (unsigned i = 0; i < kNumPolicies; i++)
+			for (const Mode *mm : {static_cast<const Mode *>(&d1080), static_cast<const Mode *>(&m), static_cast<const Mode *>(&q)})
+				if (findPolicy(*mm, 50000) == &kPolicies[i])
+					modes[i] = mm;
+		for (unsigned i = 0; i < kNumPolicies; i++) {
+			const Policy &pp = kPolicies[i];
+			CHECK(modes[i] != nullptr, "%s: a test mode", pp.name);
+			if (!modes[i])
+				continue;
+			Dlg dd{};
+			computeDlg(*modes[i], 50000, &dd);
+			const double us = (pp.globalTtu & kMinTtuVblankMask) / 50.0;
+			const double vsUs = dd.vstartup * static_cast<double>(modes[i]->hTotal) * 1000.0 / modes[i]->pclkKhz;
+			bool above = true;
+			for (unsigned st_ = 0; st_ < kWmSets; st_++)
+				above &= us > kWmValues[st_].uclkPstate / 50.0;
+			CHECK(above && us <= vsUs && !ttuReason(pp.globalTtu, dd.vstartup, modes[i]->hTotal, modes[i]->pclkKhz, 50000),
+			      "%s: MIN_TTU_VBLANK %.1f us > every UCLK watermark (412.8), <= VSTARTUP %.1f us", pp.name, us, vsUs);
+		}
+		CHECK(kPolicies[0].globalTtu == 0xe0005c6c && kPolicies[1].globalTtu == 0xe0005400 &&
+		          kPolicies[2].globalTtu == 0xe0005400,
+		      "1080p60 keeps the Linux 0xe0005c6c; both QHD policies 0xe0005400 (430.1 us)");
+		Dlg g60{};
+		computeDlg(q, 50000, &g60);
+		CHECK(ttuReason(0xe00007a5, g60.vstartup, q.hTotal, q.pclkKhz, 50000) &&
+		          ttuReason(0xe00050a1, g60.vstartup, q.hTotal, q.pclkKhz, 50000) &&
+		          !ttuReason(0xe00050a2, g60.vstartup, q.hTotal, q.pclkKhz, 50000) &&
+		          ttuReason(0xe0005800, g60.vstartup, q.hTotal, q.pclkKhz, 50000) &&
+		          ttuReason(0xe0005400, g60.vstartup, q.hTotal, q.pclkKhz, 0),
+		      "ttuReason: 0x07a5 (the wedge) and = watermark refused; above passes; > VSTARTUP (450.5 us) refused");
+	}
+	// ---- negative runs ----
+	{
+		So s;
+		soInit(s);
+		s.detStuck = true;
+		auto rep = std::make_unique<Report>();
+		dplink::State st{};
+		const int rc = run(s, m, o, *rep, st, sink);
+		CHECK(rc == kErrVerify && !std::strcmp(rep->step, "e-g-verify") && (rep->m.bad & kBadDetCurrent) &&
+		          rep->stage == 0 && soReg(s, OTG_PIXEL_RATE_DIV) == 0xdb6 && (soReg(s, DCHUBBUB_DET0_CTRL) & 0x1f) == 3,
+		      "DET0 current never follows: %s at %s (bad 0x%x), torn down, DIV / DET0 size restored", rcName(rc), rep->step,
+		      rep->m.bad);
+	}
+	{   // a pipe already fetching (current = size): E-b2 polls the current itself
+		So s;
+		soInit(s);
+		s.lk.reg[dw(DCHUBBUB_DET0_CTRL)] = 0x303;
+		s.lk.reg[dw(HUBP0_DCHUBP_CNTL)] = 0x000f100a;   // unblanked (precondition only reads DET / OTG)
+		s.detStuck = true;
+		auto rep = std::make_unique<Report>();
+		dplink::State st{};
+		const int rc = run(s, m, o, *rep, st, sink);
+		CHECK(rc == kErrClock && !std::strcmp(rep->step, "e-b2-det"), "fetching pipe, current stuck: %s at %s",
+		      rcName(rc), rep->step);
+	}
+	{
+		So s;
+		soInit(s);
+		s.lk.reg[dw(DCHUBBUB_DET1_CTRL)] = 8;   // 9 + 8 + 3 + 3 + 2 > 20
+		auto rep = std::make_unique<Report>();
+		dplink::State st{};
+		const int rc = run(s, m, o, *rep, st, sink);
+		bool detW = false;
+		for (auto &wv : s.lk.writes)
+			detW |= wv.first == dw(DCHUBBUB_DET0_CTRL);
+		CHECK(rc == kErrPre && !std::strcmp(rep->step, "e-b2-det") && !detW && soReg(s, OTG_PIXEL_RATE_DIV) == 0xdb6,
+		      "CRB budget exceeded: refused before the DET0 write (%s)", rep->why ? rep->why : "");
+	}
+	{
+		So s;
+		soInit(s);
+		s.segAlloc = true;
+		auto rep = std::make_unique<Report>();
+		dplink::State st{};
+		const int rc = run(s, m, o, *rep, st, sink);
+		CHECK(rc == kErrVerify && (rep->m.bad & kBadSegAlloc) && rep->stage == 0, "SEG_ALLOC_ERR -> verify failure (bad 0x%x)",
+		      rep->m.bad);
+	}
+	{   // refusals with zero writes
+		So s;
+		soInit(s);
+		Pre p{};
+		readPre(soIo(s), gR, 4, kOff, &p);
+		auto rep = std::make_unique<Report>();
+		dplink::State st{};
+		Mode x = m;
+		x.ppc = 1;
+		CHECK(enable(soIo(s), gR, k, sink, x, p, o, kD0, &st, rep.get()) == kErrMode && s.lk.writes.empty(),
+		      "QHD with 1 ppc: refused (mode), 0 writes");
+		x = d0;
+		x.ppc = 2;
+		CHECK(enable(soIo(s), gR, k, sink, x, p, o, kD0, &st, rep.get()) == kErrPolicy && s.lk.writes.empty(),
+		      "1080p60 with 2 ppc: refused (the policy is 1 ppc), 0 writes");
+		x = m;
+		x.hFront = 49;
+		x.hTotal = 2721;
+		CHECK(enable(soIo(s), gR, k, sink, x, p, o, kD0, &st, rep.get()) == kErrMode && s.lk.writes.empty(),
+		      "odd H with 2 ppc: refused, 0 writes");
+		dplink::Sink hbr = sink;
+		hbr.maxRate = dplink::kHbr;
+		CHECK(enable(soIo(s), gR, k, hbr, m, p, o, kD0, &st, rep.get()) == kErrLink && s.lk.writes.empty(),
+		      "120 Hz on an HBR-only sink: refused (link), 0 writes");
+	}
+}
+
+// ---- task 027: the PCI "model" by revision (libdrm amdgpu.ids; Vermilion phx_core.cpp) ----
+static void testModelMap()
+{
+	using rdna3::ids::navi31Model;
+	std::printf("model map (task 027)\n");
+	CHECK(navi31Model(0x1002, 0x744c, 0xc8) && !std::strcmp(navi31Model(0x1002, 0x744c, 0xc8), "AMD Radeon RX 7900 XTX"),
+	      "C8 = XTX (this box)");
+	CHECK(!std::strcmp(navi31Model(0x1002, 0x744c, 0xcc), "AMD Radeon RX 7900 XT") &&
+	          !std::strcmp(navi31Model(0x1002, 0x744c, 0xce), "AMD Radeon RX 7900 GRE") &&
+	          !std::strcmp(navi31Model(0x1002, 0x744c, 0xcf), "AMD Radeon RX 7900M"),
+	      "CC XT, CE GRE, CF 7900M");
+	unsigned known = 0;
+	for (unsigned r = 0; r < 256; r++)
+		known += navi31Model(0x1002, 0x744c, static_cast<uint8_t>(r)) != nullptr;
+	CHECK(known == 4, "exactly 4 known revisions (%u): any other revision publishes no model", known);
+	CHECK(!navi31Model(0x1002, 0x7448, 0xc8) && !navi31Model(0x1022, 0x744c, 0xc8) && !navi31Model(0, 0, 0xc8),
+	      "other devices / vendors: none");
 }

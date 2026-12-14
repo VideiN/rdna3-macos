@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 // RDNA3Graphics — task 026 / Phase 5.2b Stage E: DCN 3.2 pipe 0 live physical scanout of the framebuffer slice.
+// Task 027 / Phase 6.1a: the sink's native mode (rdna3-mode=native: 2560x1440 @ 119.998 Hz on the Odyssey G93SC) and
+// qhd60 in Linux's two-pixels-per-clock DP convention (OTG_PIXEL_RATE_DIV K2 /2, DP_DTO0 = pclk / 2, DP_PIXEL_FORMAT
+// 0x41000000, DIG FIFO OUTPUT_PIXEL_MODE 1, DP_VID_N_MUL 1), DET0 9 segments, the default 1080p60 path unchanged.
 //
 //   OTG0 (DP_DTO0 pixel clock, one pixel per clock) -> ODM0 -> OPP0 / DPG0 -> DIGn FE / BE -> DPn stream -> PHY,
 //   HUBP0 -> DPP0 -> MPCC0 fetching the 1920x1080 BGRA8 slice (pitch 7680) at its MC address through the system aperture.
@@ -26,6 +29,7 @@ namespace scanout {
 // The NMX_FB slice geometry (task 022 / 025: PhxAMDFB's 1920x1080 BGRA8 framebuffer, pitch 7680 bytes).
 constexpr uint32_t kSurfW = 1920, kSurfH = 1080, kSurfPitchPx = 1920, kSurfBpp = 4;
 constexpr uint64_t kSurfBytes = static_cast<uint64_t>(kSurfPitchPx) * kSurfBpp * kSurfH;   // 8,294,400
+constexpr uint64_t kSliceBytes = 48ull << 20;   // the whole NMX_FB slice (gpuvm::kFbSize; the kext static_asserts it)
 
 // ---- mode ---------------------------------------------------------------------------------------------------------
 struct Mode {
@@ -34,7 +38,17 @@ struct Mode {
 	bool hNeg, vNeg;
 	uint8_t vic;        // CTA VIC the timing came from (0 = an EDID detailed timing)
 	uint8_t source;     // kSrc*
+	uint8_t ppc = 1;    // DIG / DP pixels per clock: 1 = the GOP convention (0.11.0, default boot), 2 = Linux's
 };
+// a mode scans out a surface of its own active size, BGRA8, pitch = width (256-byte aligned rows)
+inline uint64_t surfBytes(const Mode &m) { return static_cast<uint64_t>(m.hActive) * kSurfBpp * m.vActive; }
+inline uint32_t refreshMhz(const Mode &m)   // vertical refresh in mHz (119998 for the G93SC's CTA DTD)
+{
+	const uint64_t den = static_cast<uint64_t>(m.hTotal) * m.vTotal;   // rounded to the nearest mHz
+	return den ? static_cast<uint32_t>((static_cast<uint64_t>(m.pclkKhz) * 1000000u + den / 2u) / den) : 0;
+}
+// Linux is_h_timing_divisible_by_2 (dcn32_hwseq.c): the condition for two pixels per clock on DP
+inline bool evenH(const Mode &m) { return !((m.hActive | m.hFront | m.hSync | m.hTotal) & 1u); }
 enum : uint8_t { kSrcNone = 0, kSrcVic = 1, kSrcDtd = 2 };
 const char *sourceName(uint8_t s);
 bool vicMode(uint8_t vic, Mode *m);   // the CTA-861 timings this file knows (progressive, RGB)
@@ -43,6 +57,16 @@ bool dtdMode(const uint8_t d[18], Mode *m);
 // base-block / CTA detailed timings. false: none (why says which part failed).
 bool pickMode(const uint8_t *edid, unsigned len, Mode *m, const char **why);
 bool modeSane(const Mode &m);
+// task 027: every progressive, sane detailed timing of the EDID (base block DTD 0..3, then each CTA block's DTDs), in
+// that order; returns how many were found (at most max stored)
+unsigned listDtds(const uint8_t *edid, unsigned len, Mode *out, unsigned max);
+// Mode selection (boot-arg rdna3-mode=native|qhd60|default, -rdna3-native = native):
+enum Want : uint8_t { kWantDefault = 0, kWantNative = 1, kWantQhd60 = 2 };
+const char *wantName(uint8_t w);
+// native: the highest-refresh detailed timing (ties: the larger area) whose surface fits the slice, whose stream fits
+// the sink's link under pickScanLink, and whose H timing is even (two pixels per clock); ppc = 2.
+// qhd60: the 2560x1440 detailed timing at 59..61 Hz under the same rules; ppc = 2. default: pickMode (ppc = 1).
+bool pickWant(uint8_t want, const uint8_t *edid, unsigned len, const dplink::Sink &s, Mode *m, const char **why);
 
 // ---- DLG / TTU (HUBP0 request / deadline) --------------------------------------------------------------------------
 // Closed-form, from the mode and the DCHUB reference clock (DCHUBBUB_GLOBAL_TIMER refclk):
@@ -51,6 +75,8 @@ struct Dlg {
 	uint32_t vupdateOffset;   // OTG_VUPDATE_PARAM offset: htotal / 4
 	uint32_t vtg;             // VTG0_CONTROL (without ENABLE): VCOUNT_INIT = vblank start, FP2
 	uint32_t blankOffset0, blankOffset1, dstDimensions, refFreqToPix, perLineDelivery, ttuQosWm;
+	uint32_t surf0Ttu0;       // DCN_SURF0_TTU_CNTL0: QoS fixed 8 | floor(ref x 65536 / pclk) (refcyc_per_req_delivery,
+	                          // 10 fractional bits; Linux captures 1080p60 0x08005631, 1080p144 0x0800275f) — task 027
 };
 bool computeDlg(const Mode &m, uint32_t refKhz, Dlg *d);
 // The policy-only fields (DML's prefetch / TTU decisions): a table keyed by (pclk, htotal, vtotal, refclk). A mode not
@@ -58,10 +84,25 @@ bool computeDlg(const Mode &m, uint32_t refKhz, Dlg *d);
 struct Policy {
 	uint32_t pclkKhz, hTotal, vTotal, refKhz;
 	uint32_t vupdateWidth, vready;
-	uint32_t dstAfterScaler, perLineDeliveryPre, prefetch, prefetchC, vblank[5], nom[8], globalTtu, surf0Ttu0,
-	    surf0Ttu1;
+	uint32_t dstAfterScaler, perLineDeliveryPre, prefetch, prefetchC, vblank[5], nom[8], globalTtu, surf0Ttu1;
+	uint8_t det0;           // DCHUBBUB DET0 segments (64 KB) the mode scans with (3 = the boot value, 9 for QHD)
+	uint8_t ppc;            // the pixels-per-clock convention the entry was planned for
+	uint32_t dppKhz;        // the DPPCLK = DISPCLK the DML32 fields assume (task 027 cross-check)
 	const char *name;
 };
+constexpr unsigned kNumPolicies = 3;
+extern const Policy kPolicies[kNumPolicies];
+// DML32 (display_mode_vba_util_32.c, Linux) for one RGB surface, no scaling, no cursor, one DPP, refclk ref:
+//   DCFClkDeepSleep = max(8 MHz, 1.15 x 4 B x pclk / 64 B, pclk / 16) (dml32_CalculateDCFCLKDeepSleep)
+//   VUpdateWidthPix = ceil((14 / DCFClkDeepSleep + 12 / Dppclk) x PixelClock)
+//   VReadyOffsetPix = ceil(max(150 / Dppclk, 20 / DCFClkDeepSleep + 10 / Dppclk) x PixelClock)
+//   DSTXAfterScaler = (47 + 16 + 28) x PixelClock / Dppclk + 125 x PixelClock / Dispclk  (dcn3_2_ip delays; no SCL)
+//   DST_AFTER_SCALER = floor(ceil(DSTXAfterScaler) x ref / pclk) refclk cycles (display_rq_dlg_calc_32)
+uint32_t dmlDeepSleepKhz(uint32_t pclkKhz);
+uint32_t dmlVupdateWidth(uint32_t pclkKhz, uint32_t dppKhz, uint32_t dsKhz);
+uint32_t dmlVready(uint32_t pclkKhz, uint32_t dppKhz, uint32_t dsKhz);
+uint32_t dmlXAfterScalerPx(uint32_t pclkKhz, uint32_t dppKhz, uint32_t dispKhz);
+uint32_t dmlRefcycAfterScaler(uint32_t pclkKhz, uint32_t dppKhz, uint32_t dispKhz, uint32_t refKhz);
 const Policy *findPolicy(const Mode &m, uint32_t refKhz);
 // DCHUBBUB_GLOBAL_TIMER_CNTL -> the DCHUB reference clock in kHz (100 MHz / REFDIV), 0 when disabled / unknown
 uint32_t dchubRefKhz(uint32_t globalTimerCntl);
@@ -81,14 +122,20 @@ extern const WmSet kWmValues[kWmSets];
 // the nine registers of one set in write order (wm144.sh set_wm: URG, REFCYC, NOM, FLIP, SR enter, SR exit, UCLK, FCLK,
 // USR) and their values
 void wmRegs(unsigned set, dcn32::Reg out[kWmRegsPerSet], uint32_t v[kWmRegsPerSet]);
+// task 027 (b2 / b3_ttu): DCN_GLOBAL_TTU_CNTL.MIN_TTU_VBLANK must be above every set's UCLK p-state watermark (else HUBP0
+// never grants the p-state in vblank and the PMFW, which was never told the display config, wedges: RESP stays 0) and
+// within the VSTARTUP window. nullptr = safe.
+constexpr uint32_t kMinTtuVblankMask = 0x00ffffffu;
+const char *ttuReason(uint32_t globalTtu, uint32_t vstartup, uint32_t htotal, uint32_t pclkKhz, uint32_t refKhz);
 const char *wmSkipReason(uint32_t globalTimer, uint32_t dramState);   // nullptr = the watermarks may be written
 
 // ---- link / stream -------------------------------------------------------------------------------------------------
-// answer 026 #2: the lowest sink-supported 8b/10b rate whose bandwidth at the sink's maximum lane count is >= 1.5x the
-// stream's (24 bpp).
+// answer 027 Q2: the lowest sink-supported 8b/10b rate, never below HBR, whose bandwidth at the sink's maximum lane
+// count is >= 1.25x the stream's (24 bpp): 1080p60 -> HBR (as 0.11.0's 1.5x rule), 1440p60 -> HBR, 1440p120 -> HBR2.
 bool pickScanLink(const dplink::Sink &s, uint32_t pclkKhz, dplink::Link *out);
 constexpr uint32_t kVidN = 0x8000u;
-uint32_t vidM(uint32_t pclkKhz, uint8_t rate);   // one pixel per clock: N * pclk / symclk
+// N * (pclk / ppc) / symclk: one pixel per clock = N * pclk / symclk; two (Linux's trace: 148.5 MHz RBR -> 0x3aaa)
+uint32_t vidM(uint32_t pclkKhz, uint8_t rate, uint8_t ppc = 1);
 void msa(const Mode &m, uint32_t out[4]);        // DP_MSA_TIMING_PARAM1..4
 constexpr uint32_t kDpRefClkHz = 716666000u;     // DPREFCLK: DP_DTO0_MODULO (Linux dcn32 dprefclk default)
 
@@ -124,16 +171,22 @@ enum Rc : int { kOk = 0, kErrPre, kErrMode, kErrPolicy, kErrLink, kErrClock, kEr
 const char *rcName(int rc);
 // E-a: the reads Stage E's preconditions are judged on.
 struct Pre {
-	uint32_t pg0, globalTimer, det0, compbuf, fbBase, fbTop, apLo, apHi, vmFault, otgCtl[4], beEn, vidStream, dramState;
+	uint32_t pg0, globalTimer, det0, det1, det2, det3, compbuf, fbBase, fbTop, apLo, apHi, vmFault, otgCtl[4], beEn, vidStream, dramState;
 	uint32_t pixDiv, feCntl, beCntl, fifo;   // OTG_PIXEL_RATE_DIV; the DIG's FE / BE / FIFO before Stage E
 	uint32_t dig;
 	uint32_t refKhz;
 	uint64_t surfMc;
 };
 void readPre(const dplink::Io &io, const dcn32::Regs &r, unsigned dig, uint64_t surfOffset, Pre *p);
-const char *judgePre(const Pre &p);   // nullptr = ok
+// nullptr = ok; surf: the bytes the mode scans from the slice start (kSurfBytes = the 0.11.0 1080p slice)
+const char *judgePre(const Pre &p, uint64_t surf = kSurfBytes);
+// DET0 resize preconditions (Linux dcn32_program_det_size / _compbuf_size): nullptr = DET0 may become `seg`
+constexpr uint32_t kCrbSegments = 20;   // config_return_buffer_size_in_kbytes 1280 (dcn32_fpu.c) / 64 KB
+const char *detReason(const Pre &p, uint32_t seg);
 struct Metrics {
 	uint32_t elapsedUs;   // the measured window (Opts.nowUs)
+	uint32_t hubpEnd;     // HUBP0_DCHUBP_CNTL after the window (SEG_ALLOC_ERR, task 027)
+	uint32_t detEnd;      // DCHUBBUB_DET0_CTRL after the window (SIZE_CURRENT follows SIZE once HUBP0 fetches)
 	uint32_t otgCtl, frames, hzX100, odmGlobal, hubpCntl, underflowSamples, samples, vidStream, digFifo, pixRate,
 	    vmFault, inuseLo, inuseHi, earliestLo, earliestHi, addrLo, addrHi, dpgCtl;
 	uint8_t dpcd[3];   // 0x202..0x204 with the stream on
@@ -143,7 +196,11 @@ struct Metrics {
 enum : uint32_t {
 	kBadMaster = 1u << 0, kBadRate = 1u << 1, kBadUnderflow = 1u << 2, kBadStream = 1u << 3, kBadDigFifo = 1u << 4,
 	kBadDioFifo = 1u << 5, kBadLock = 1u << 6, kBadInuse = 1u << 7, kBadVmFault = 1u << 8, kBadDpcdRead = 1u << 9,
+	kBadSegAlloc = 1u << 10,   // HUBP0 DCHUBP_CNTL.SEG_ALLOC_ERR (bit 11): DET / CRB misconfigured (task 027)
+	kBadDetCurrent = 1u << 11, // DET0_SIZE_CURRENT != the policy's DET0 after the window (only when E-b2 resized it)
 };
+// OTG frame rate window: within 8 % of the mode's refresh (1080p60: 55.2 .. 64.8 Hz; 0.11.0 used 55 .. 65)
+bool rateOk(const Mode &m, uint32_t hzX100);
 struct Wr {
 	uint16_t reg;
 	uint32_t v;
@@ -160,6 +217,8 @@ struct Report {
 	dplink::Report off;           // the link teardown (linkOff), when the teardown ran
 	Metrics m;
 	uint32_t vidM;
+	uint32_t pixDivAfter;   // OTG_PIXEL_RATE_DIV after the two-pixels-per-clock write (0 = not written)
+	uint32_t detAfter;      // DCHUBBUB_DET0_CTRL after the resize (0 = not resized)
 	uint32_t writes, refused, polls, pollTimeouts;
 	uint32_t framesBeforeLink;   // E-c: OTG0 frame-count delta over 50 ms with the DTO running (before the stream)
 	uint32_t framesBeforeLinkUs; // ... and the elapsed time it was counted over
@@ -173,7 +232,7 @@ struct Report {
 };
 enum : uint32_t {
 	kStageArb = 1u << 0, kStageClk = 1u << 1, kStageOtg = 1u << 2, kStageDig = 1u << 3, kStageLink = 1u << 4,
-	kStageStream = 1u << 5, kStagePlane = 1u << 6,
+	kStageStream = 1u << 5, kStagePlane = 1u << 6, kStagePixDiv = 1u << 7, kStageDet = 1u << 8,
 };
 // Stage E: E-b .. E-g on a plan already judged (pre, mode, policy, link). On any failure the pipe is torn down to dark
 // (teardown) before returning. st: the dplink state (dmub_dead latch, counters) shared with the kext.

@@ -167,7 +167,7 @@ publish:
 	if (OSDictionary *d = OSDictionary::withCapacity(16)) {
 		cStr(d, "sdma1_status", err);
 		cBool(d, "sdma1_running", sdma1Q_.running);
-		cBool(d, "sdma_idle_both", sdmaIdleBoth_);
+		cBool(d, "sdma_idle_at_resume", sdmaIdleBoth_);   // task 027: the 100 ms early read; the verdict is runGfxCg's
 		cNum(d, "rlc_sdma_int_stat_before", intBefore);
 		cNum(d, "rlc_sdma_int_stat_after", intAfter);
 		cNum(d, "rlc_sdma_int_stat_wait_ms", waitedMs);
@@ -214,6 +214,13 @@ void RDNA3Graphics::runGfxCg()
 	cgDict_ = nullptr;
 	if (!d)
 		return;
+	// task 027 (026_report note 1): the SDMA idle verdict taken here, after CP / MES / user VM init and CG, where every
+	// 026 boot read 0x3 (the 100 ms read right after the SDMA1 resume is kept as sdma_idle_at_resume)
+	const uint32_t intCg = rlcSdmaIntStat();
+	sdmaIdleBoth_ = intCg == regs::kRlcSdmaIdleBoth;
+	LOG("gfxcg: RLC_RLCS_SDMA_INT_STAT 0x%08x -> sdma_idle_both %d", intCg, sdmaIdleBoth_);
+	cBool(d, "sdma_idle_both", sdmaIdleBoth_);
+	cNum(d, "rlc_sdma_int_stat_at_cg", intCg);
 	cStr(d, "cg_status", err);
 	cBool(d, "cg_enabled", cgOn_);
 	cNum(d, "cg_writes", r.writes);

@@ -5,12 +5,14 @@
 // 97 (RDNA3_SEL_SMU_METRICS: one SMU metrics table read on the MP1 main mailbox, PCI PMCSR / IOPM states, the Stage R
 // pins and the pipe-0 scanout status; the kext also logs each sample to serial) and reads the IOPowerManagement state
 // of the GPU's IOPCIDevice and of PhxAMDFB from the registry. Administrator only: run it with sudo.
-//   rdna3_telemetry [--interval MS] [--count N] [--tag TEXT] [--stop] [--max-hot C] [--max-power W]
+//   rdna3_telemetry [--interval MS] [--count N] [--tag TEXT] [--stop] [--max-hot C] [--max-power W] [--rate-hz HZ]
+//                   [--min-disp MHZ]
 // One line per sample. The stop-rule flags are judged against the first sample:
 //   UCLK / FCLK  current clock below 95 % of its pin       PCIE  PcieRate / PcieWidth changed
 //   D3           a D3hot entry counter rose, or PMCSR left D0, or an IOPM state dropped
 //   UFLOW        OTG0 / HUBP0 underflow bit                 VMF   DCN_VM_FAULT_STATUS != 0
-//   RATE         OTG0 frame rate outside 55..65 Hz (scanout live)   SMU   the metrics read failed
+//   RATE         OTG0 frame rate outside --rate-hz +-8 % (default 60: 55.2..64.8 Hz; scanout live)   SMU   metrics read failed
+//   CLK          DISPCLK or DPPCLK below --min-disp MHz while the scanout is live (task 027; default 0 = off)
 //   TEMP         hotspot or memory temperature >= --max-hot (default 90 C; absolute, not against the first sample)
 //   PWR          socket power >= --max-power W (default 0 = off; use it for the idle holds)
 // --stop: exit 2 at the first flagged sample (after printing it). Exit 0 otherwise, 1 on setup errors.
@@ -127,7 +129,7 @@ int main(int argc, char **argv)
 	uint32_t interval = 1000, count = 0;
 	const char *tag = "";
 	int stop = 0;
-	uint32_t maxHot = 90, maxPower = 0;
+	uint32_t maxHot = 90, maxPower = 0, rateHz = 60, minDisp = 0;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--interval") && i + 1 < argc)
 			interval = (uint32_t)strtoul(argv[++i], NULL, 0);
@@ -141,8 +143,13 @@ int main(int argc, char **argv)
 			maxHot = (uint32_t)strtoul(argv[++i], NULL, 0);
 		else if (!strcmp(argv[i], "--max-power") && i + 1 < argc)
 			maxPower = (uint32_t)strtoul(argv[++i], NULL, 0);
+		else if (!strcmp(argv[i], "--rate-hz") && i + 1 < argc)
+			rateHz = (uint32_t)strtoul(argv[++i], NULL, 0);
+		else if (!strcmp(argv[i], "--min-disp") && i + 1 < argc)
+			minDisp = (uint32_t)strtoul(argv[++i], NULL, 0);
 		else {
-			printf("usage: %s [--interval MS] [--count N] [--tag TEXT] [--stop] [--max-hot C] [--max-power W]\n", argv[0]);
+			printf("usage: %s [--interval MS] [--count N] [--tag TEXT] [--stop] [--max-hot C] [--max-power W] [--rate-hz HZ] "
+			       "[--min-disp MHZ]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -203,16 +210,18 @@ int main(int argc, char **argv)
 			strcat(f, " UFLOW");
 		if (s.scan[8])
 			strcat(f, " VMF");
-		if (live && lastUs && (hz < 55 || hz > 65))
+		if (live && lastUs && rateHz && (hz < rateHz * 0.92 || hz > rateHz * 1.08))
 			strcat(f, " RATE");
+		if (live && minDisp && !s.status && (x.clk[8] < minDisp || x.clk[9] < minDisp))
+			strcat(f, " CLK");
 		if (!s.status && maxHot && (x.temp[1] >= maxHot || x.temp[4] >= maxHot))
 			strcat(f, " TEMP");
 		if (!s.status && maxPower && x.power >= maxPower)
 			strcat(f, " PWR");
-		printf("%s %s #%u up %llus | GFX %u SOC %u UCLK %u FCLK %u DCF %u MHz memPostDs %u act %u/%u%% | pcie %u/%u busy %u "
+		printf("%s %s #%u up %llus | GFX %u SOC %u UCLK %u FCLK %u DCF %u DISP %u DPP %u DPREF %u MHz memPostDs %u act %u/%u%% | pcie %u/%u busy %u "
 		       "| T edge %u hot %u mem %u C fan %u%% %u rpm | P %u W thr %u%% (#%u) | d3 %u/%u pmcsr 0x%x pm drv %u pci %d fb %d | scan %llu "
 		       "%.2f Hz otg 0x%llx hubp 0x%llx vmf 0x%llx | pin 0x%x %u/%u%s%s\n",
-		       ts, tag, n, (unsigned long long)(s.uptime_us / 1000000), x.clk[0], x.clk[1], x.clk[2], x.clk[3], x.clk[11],
+		       ts, tag, n, (unsigned long long)(s.uptime_us / 1000000), x.clk[0], x.clk[1], x.clk[2], x.clk[3], x.clk[11], x.clk[8], x.clk[9], x.clk[10],
 		       x.memPost, x.gfxAct, x.uclkAct, x.rate, x.width, x.busy, x.temp[0], x.temp[1], x.temp[4], x.fanPwm, x.fanRpm, x.power, x.thr, x.thrIdx,
 		       x.d3e, x.d3x, s.pmcsr, s.drv_pm_state, pciPm, fbPm, (unsigned long long)s.scan[0], hz,
 		       (unsigned long long)s.scan[2], (unsigned long long)s.scan[4], (unsigned long long)s.scan[8], s.pin,

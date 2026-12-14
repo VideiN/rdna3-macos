@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.11.0
+VERSION  = 0.12.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -22,7 +22,7 @@ GFX_OBJS = $(GFX_FW:%=$(BUILD)/obj/gen/%_fw.o)
 GEN      = $(BUILD)/gen
 .DEFAULT_GOAL := all
 
-SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
+SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp amd/smu13_dal.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
            amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/gfx11_cp.cpp amd/mes11.cpp amd/gpuvm.cpp \
            iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp iokit/RDNA3Dcn32.cpp \
            iokit/RDNA3FBSquatter.cpp iokit/RDNA3SmuPin.cpp iokit/RDNA3GfxCg.cpp amd/gfx11_cg.cpp
@@ -91,8 +91,8 @@ $(BUILD)/test_gfx: $(GFX_SRCS) amd/gfx_ucode.hpp amd/ih6.hpp amd/psp13.hpp amd/h
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(GFX_SRCS) -o $@
 
-SMU_SRCS = tools/test_smu.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp
-$(BUILD)/test_smu: $(SMU_SRCS) tools/test_smu_pin.inc amd/smu13.hpp amd/smu13_setup.hpp amd/smu13_pin.hpp amd/n48n_abi.h amd/hwio.hpp
+SMU_SRCS = tools/test_smu.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp amd/smu13_dal.cpp
+$(BUILD)/test_smu: $(SMU_SRCS) tools/test_smu_pin.inc tools/test_smu_dal.inc amd/smu13_dal.hpp amd/smu13.hpp amd/smu13_setup.hpp amd/smu13_pin.hpp amd/n48n_abi.h amd/hwio.hpp
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(SMU_SRCS) -o $@
 SDMA_SRCS = tools/test_sdma.cpp amd/sdma6.cpp amd/gfxhub3.cpp amd/psp_ucode.cpp

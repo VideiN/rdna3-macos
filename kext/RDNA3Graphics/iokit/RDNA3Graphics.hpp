@@ -48,6 +48,7 @@
 #include "amd/psp13.hpp"
 #include "amd/reg_base.hpp"
 #include "amd/sdma6.hpp"
+#include "amd/smu13_dal.hpp"
 #include "amd/smu13_pin.hpp"
 #include "amd/smu13_setup.hpp"
 #include "amd/vm_tables.hpp"
@@ -251,6 +252,20 @@ private:
 	rdna3::vbios::Connector scanTable_[rdna3::vbios::kMaxConnectors] = {};
 	unsigned scanTableN_ = 0;
 	volatile bool scanLive_ = false;
+	// task 027: the scanout mode wanted (rdna3-mode= / -rdna3-native) and the DAL mailbox that raises DISPCLK / DPPCLK
+	uint8_t scanWant_ = 0;                 // scanout::Want
+	rdna3::dal::State dal_{};
+	rdna3::dal::Mailbox dalMb_{};
+	bool dalMbOk_ = false, dalRaised_ = false;
+	uint32_t dalTargetMhz_ = 0;
+	bool dalResolve();
+	bool smuClocks(uint32_t *dispMhz, uint32_t *dppMhz);
+	bool dalRaise(uint32_t pclkKhz, OSDictionary *sd, const char **why);
+	void dalRelease(const char *why);
+	void publishFbNative(OSDictionary *top);   // rdna3-fb-edid / rdna3-fb-native-* on pci_ and this (after Stage C)
+	bool fbNativeProps_ = false;
+	bool modelSet_ = false;
+	OSObject *modelPrev_ = nullptr;
 	bool pmJoined_ = false;
 	uint32_t wrAllow_[kMaxWriteAllow] = {};
 	unsigned wrAllowN_ = 0;

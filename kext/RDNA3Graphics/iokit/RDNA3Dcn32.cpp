@@ -34,6 +34,7 @@
 #include <string.h>
 
 #include "amd/cp_layout.hpp"
+#include "amd/n48n_abi.h"
 #include "amd/dcn32.hpp"
 #include "amd/dcn32_ddc.hpp"
 #include "amd/dcn32_dplink.hpp"
@@ -43,6 +44,8 @@
 #include "amd/psp_ucode.hpp"
 #include "amd/navi31_regs.hpp"
 #include "amd/reg_base.hpp"
+#include "amd/smu13.hpp"
+#include "amd/smu13_dal.hpp"
 #include "amd/vbios_obj.hpp"
 
 #define LOG(fmt, ...) IOLog("[RDNA3] " fmt "\n", ##__VA_ARGS__)
@@ -58,12 +61,33 @@ extern const char rdna3_fw_dcn_3_2_0_dmcub_sha256[];
 
 static_assert(cplayout::kDmubLo == dmub32::kDmubLo && cplayout::kDmubHi == dmub32::kDmubHi, "DMUB reservation");
 static_assert(dmub32::kGfxFwTypeDmub == 51, "GFX_FW_TYPE_DMUB");
+static_assert(scanout::kSliceBytes == gpuvm::kFbSize, "task 027: the scanout slice is the whole framebuffer carve-out");
 
 namespace {
 bool bootArg(const char *name)
 {
 	uint32_t v = 0;
 	return PE_parse_boot_argn(name, &v, sizeof(v));
+}
+// task 027: rdna3-mode=native|qhd60|default (a string), or -rdna3-native; anything else is the default (1080p60)
+uint8_t scanWantArg(const char **arg)
+{
+	static char buf[16];
+	memset(buf, 0, sizeof(buf));
+	*arg = "";
+	if (PE_parse_boot_argn("rdna3-mode", buf, sizeof(buf) - 1)) {
+		*arg = buf;
+		if (!strcmp(buf, "native"))
+			return scanout::kWantNative;
+		if (!strcmp(buf, "qhd60"))
+			return scanout::kWantQhd60;
+		return scanout::kWantDefault;
+	}
+	if (bootArg("-rdna3-native")) {
+		*arg = "-rdna3-native";
+		return scanout::kWantNative;
+	}
+	return scanout::kWantDefault;
 }
 void dNum(OSDictionary *d, const char *k, uint64_t v, unsigned bits = 32)
 {
@@ -911,8 +935,11 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 			st = "refused:connector";
 		} else if (!dplink::parseSink(d.caps, d.ext, d.extOk, &sink)) {
 			st = "refused:sink-caps";
-		} else if (!scanout::pickMode(d.edid, d.edidLen, &m, &why)) {
+		} else if (!scanout::pickWant(scanWant_, d.edid, d.edidLen, sink, &m, &why)) {
 			st = "refused:no-mode";
+		} else if (!dalRaise(m.pclkKhz, sd, &why)) {   // task 027: DISPCLK / DPPCLK first, before any DCN write
+			st = "refused:clock";
+			dalRelease("clock raise failed");
 		} else {
 			scanTableN_ = n > vbios::kMaxConnectors ? vbios::kMaxConnectors : n;
 			memcpy(scanTable_, conn, scanTableN_ * sizeof(vbios::Connector));
@@ -950,6 +977,8 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 					snprintf(stBuf, sizeof(stBuf), "failed:%s", scanRep_->step ? scanRep_->step : "?");
 					st = stBuf;
 				}
+				if (rc != scanout::kOk)
+					dalRelease("scanout not live");
 				why = scanRep_->why;
 				dNum(sd, "aux_defers", x.dg.retries);
 				dNum(sd, "aux_timeouts", x.dg.timeouts);
@@ -960,6 +989,8 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 			dNum(sd, "aux", static_cast<unsigned>(e), 8);
 		}
 		dStr(sd, "mode_source", scanout::sourceName(m.source));
+		dNum(sd, "mode_ppc", m.ppc, 8);
+		dNum(sd, "mode_refresh_mhz", scanout::refreshMhz(m));
 		dNum(sd, "mode_vic", m.vic, 8);
 		dNum(sd, "pclk_khz", m.pclkKhz);
 		dNum(sd, "h_active", m.hActive, 16);
@@ -976,6 +1007,16 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 	dStr(sd, "state", st);
 	dStr(sd, "why", why ? why : "");
 	dBool(sd, "scanbars", bars);
+	dStr(sd, "want", scanout::wantName(scanWant_));
+	dBool(sd, "dal_raised", dalRaised_);
+	dNum(sd, "dal_target_mhz", dalTargetMhz_);
+	dBool(sd, "dal_dead", dal_.dead);
+	dNum(sd, "dal_sent", dal_.sent);
+	dNum(sd, "dal_refused", dal_.refused);
+	dNum(sd, "dal_writes", dal_.writes);
+	dNum(sd, "dal_last_resp", dal_.lastResp);
+	dNum(sd, "dal_last_out", dal_.lastOut);
+	dNum(sd, "dal_max_poll_us", dal_.maxPollUs);
 	if (scanRep_ && e >= 0) {
 		const scanout::Report &r = *scanRep_;
 		const scanout::Pre &p = scanPre_;
@@ -994,6 +1035,18 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 		dNum(sd, "pre_aperture_hi", p.apHi);
 		dNum(sd, "pre_vm_fault", p.vmFault);
 		dNum(sd, "pre_pixel_rate_div", p.pixDiv);
+		dNum(sd, "pre_det1", p.det1);
+		dNum(sd, "pre_det2", p.det2);
+		dNum(sd, "pre_det3", p.det3);
+		dNum(sd, "pixel_rate_div_after", r.pixDivAfter);
+		dNum(sd, "det0_after", r.detAfter);
+		dNum(sd, "policy_det0", r.policy ? r.policy->det0 : 0, 8);
+		dNum(sd, "policy_ppc", r.policy ? r.policy->ppc : 0, 8);
+		dNum(sd, "policy_dpp_khz", r.policy ? r.policy->dppKhz : 0);
+		dNum(sd, "policy_vupdate_width", r.policy ? r.policy->vupdateWidth : 0);
+		dNum(sd, "policy_vready", r.policy ? r.policy->vready : 0);
+		dNum(sd, "policy_dst_after_scaler", r.policy ? r.policy->dstAfterScaler : 0);
+		dNum(sd, "dlg_surf0_ttu0", r.dlg.surf0Ttu0);
 		dNum(sd, "pre_dram_state", p.dramState);
 		dNum(sd, "pre_dig_fe_cntl", p.feCntl);
 		dNum(sd, "pre_dig_be_cntl", p.beCntl);
@@ -1098,6 +1151,196 @@ void RDNA3Graphics::dcnScanoutOff(const char *why)
 	    "0x%02x)",
 	    why, scanout::rcName(rc), scanRep_->downStage, scanRep_->downWrites, scanRep_->downBad,
 	    dplink::rcName(scanRep_->off.rc), scanRep_->off.disableSent, scanRep_->off.power);
+	dalRelease(why);   // task 027: the hard minimums go only after the pipe is dark
+}
+
+// ---- task 027: DISPCLK / DPPCLK through the DAL mailbox (amd/smu13_dal) ----------------------------------------
+bool RDNA3Graphics::dalResolve()
+{
+	if (dalMbOk_)
+		return true;
+	dal::Mailbox mb{};
+	if (!regs_ || !resolve(*regs_, hwid::kMp1, 0, dal::kMsgLocal, dal::kMsgDw, &mb.msgDw) ||
+	    !resolve(*regs_, hwid::kMp1, 0, dal::kArgLocal, dal::kArgDw, &mb.argDw) ||
+	    !resolve(*regs_, hwid::kMp1, 0, dal::kRespLocal, dal::kRespDw, &mb.respDw))
+		return false;
+	const uint32_t dws[3] = {mb.msgDw, mb.argDw, mb.respDw};
+	for (uint32_t dw : dws)
+		if (!writeAllowed(dw) && !allowWrite(dw))
+			return false;
+	dalMb_ = mb;
+	dalMbOk_ = true;
+	return true;
+}
+
+bool RDNA3Graphics::smuClocks(uint32_t *dispMhz, uint32_t *dppMhz)
+{
+	auto *s = static_cast<rdna3_smu_sample *>(IOMalloc(sizeof(rdna3_smu_sample)));
+	if (!s)
+		return false;
+	smu13::Metrics x{};
+	const bool ok = smuMetrics(s) == kIOReturnSuccess && s->status == smu13::kOk &&
+	                smu13::decodeMetrics(s->smu, RDNA3_SMU_METRICS_BYTES, &x);
+	IOFree(s, sizeof(rdna3_smu_sample));
+	if (!ok)
+		return false;
+	*dispMhz = x.clk[dal::kClkDispclk];
+	*dppMhz = x.clk[dal::kClkDppclk];
+	return true;
+}
+
+bool RDNA3Graphics::dalRaise(uint32_t pclkKhz, OSDictionary *sd, const char **why)
+{
+	uint32_t disp = 0, dpp = 0;
+	if (!smuClocks(&disp, &dpp)) {
+		*why = "SMU metrics unavailable (DISPCLK / DPPCLK unknown)";
+		return false;
+	}
+	const RegIo io = makeIo();
+	const uint32_t dentDw = dcnRegs_->dw[dcn32::DENTIST_DISPCLK_CNTL];
+	const uint32_t dent0 = io.rreg(io.ctx, dentDw);
+	dNum(sd, "clk_disp_before_mhz", disp);
+	dNum(sd, "clk_dpp_before_mhz", dpp);
+	dNum(sd, "dentist_before", dent0);
+	dal::ClockPlan p{};
+	if (!dal::clockPlan(pclkKhz, disp * 1000u, dpp * 1000u, &p)) {
+		*why = "no DENTIST step for this pixel clock";
+		return false;
+	}
+	dBool(sd, "clk_raise_needed", p.raise);
+	dNum(sd, "clk_target_mhz", p.targetMhz);
+	dNum(sd, "clk_max_did", p.maxDid);
+	dNum(sd, "clk_min_mhz", p.minMhz);
+	if (!p.raise) {
+		LOG("dcn: DAL: pclk %u kHz fits DISPCLK %u / DPPCLK %u MHz: no message", pclkKhz, disp, dpp);
+		return true;
+	}
+	if (!dalResolve()) {
+		*why = "DAL mailbox unresolved / not allow-listed";
+		return false;
+	}
+	uint32_t out0 = 0, out1 = 0;
+	if (smuLock_)
+		IOLockLock(smuLock_);
+	int rc = dal::send(io, dalMb_, dal::kMsgSetHardMinByFreq, dal::hardMinArg(dal::kClkDispclk, p.targetMhz), false,
+	                   &dal_, &out0);
+	if (rc == dal::kOk || rc == dal::kErrResp)
+		dalRaised_ = true;   // the PMFW may hold a minimum: release it whatever happens next
+	if (rc == dal::kOk) {
+		rc = dal::send(io, dalMb_, dal::kMsgSetHardMinByFreq, dal::hardMinArg(dal::kClkDppclk, p.targetMhz), false, &dal_,
+		               &out1);
+	}
+	if (smuLock_)
+		IOLockUnlock(smuLock_);
+	dalTargetMhz_ = p.targetMhz;
+	dNum(sd, "dal_disp_out", out0);
+	dNum(sd, "dal_dpp_out", out1);
+	dStr(sd, "dal_status", dal::statusName(rc));
+	LOG("dcn: DAL SetHardMinByFreq DISPCLK / DPPCLK %u MHz (pclk %u kHz, was %u / %u MHz, DENTIST 0x%08x): %s, out "
+	    "%u / %u, resp 0x%x, max poll %u us%s",
+	    p.targetMhz, pclkKhz, disp, dpp, dent0, dal::statusName(rc), out0, out1, dal_.lastResp, dal_.maxPollUs,
+	    dal_.dead ? ", DEAD" : "");
+	if (rc != dal::kOk) {
+		*why = "DAL SetHardMinByFreq failed";
+		return false;
+	}
+	// the DENTIST switch is synchronous in the PMFW; the metrics table follows within its update period
+	uint32_t dent = 0;
+	bool ok = false;
+	for (unsigned i = 0; i < 20 && !ok; i++) {
+		dent = io.rreg(io.ctx, dentDw);
+		ok = smuClocks(&disp, &dpp) && dal::raiseVerified(p, dent, disp, dpp);
+		if (!ok)
+			IOSleep(25);
+	}
+	dNum(sd, "dentist_after", dent);
+	dNum(sd, "clk_disp_after_mhz", disp);
+	dNum(sd, "clk_dpp_after_mhz", dpp);
+	LOG("dcn: DAL verify: DENTIST 0x%08x (DISP DID 0x%x DPP DID 0x%x <= 0x%x), DISPCLK %u / DPPCLK %u MHz (>= %u): %s",
+	    dent, dal::dispDid(dent), dal::dppDid(dent), p.maxDid, disp, dpp, p.minMhz, ok ? "ok" : "FAILED");
+	if (!ok) {
+		*why = "DISPCLK / DPPCLK raise not verified (DENTIST / metrics)";
+		return false;
+	}
+	return true;
+}
+
+void RDNA3Graphics::dalRelease(const char *why)
+{
+	if (!dalRaised_ || !dalMbOk_ || !mmio_)
+		return;
+	dalRaised_ = false;
+	const RegIo io = makeIo();
+	if (smuLock_)
+		IOLockLock(smuLock_);
+	const int a = dal::send(io, dalMb_, dal::kMsgSetHardMinByFreq, dal::hardMinArg(dal::kClkDispclk, 0), true, &dal_);
+	const int b = dal::send(io, dalMb_, dal::kMsgSetHardMinByFreq, dal::hardMinArg(dal::kClkDppclk, 0), true, &dal_);
+	if (smuLock_)
+		IOLockUnlock(smuLock_);
+	LOG("dcn: DAL release (%s): DISPCLK %s, DPPCLK %s%s", why, dal::statusName(a), dal::statusName(b),
+	    dal_.dead ? " (DEAD)" : "");
+}
+
+// ---- task 027: the EDID-best mode for the framebuffer clients (PhxAMDFB / the accelerator) --------------------
+void RDNA3Graphics::publishFbNative(OSDictionary *top)
+{
+	OSDictionary *nd = OSDictionary::withCapacity(12);
+	if (!nd)
+		return;
+	const char *st = "no-dp-sink", *why = nullptr;
+	int e = -1;
+	for (unsigned i = 0; i < 5 && e < 0; i++)
+		if (dpSink_[i].ok && dpSink_[i].edidLen >= 128)
+			e = static_cast<int>(i);
+	scanout::Mode m{};
+	dplink::Sink sink{};
+	if (e >= 0) {
+		const DpSink &d = dpSink_[e];
+		if (!dplink::parseSink(d.caps, d.ext, d.extOk, &sink))
+			st = "sink-caps";
+		else if (!scanout::pickWant(scanout::kWantNative, d.edid, d.edidLen, sink, &m, &why))
+			st = "no-mode";
+		else
+			st = "ok";
+	}
+	dStr(nd, "state", st);
+	dStr(nd, "why", why ? why : "");
+	if (e >= 0 && pci_) {
+		const DpSink &d = dpSink_[e];
+		OSData *ed = OSData::withBytes(d.edid, d.edidLen);
+		if (ed) {
+			pci_->setProperty("rdna3-fb-edid", ed);
+			setProperty("rdna3-fb-edid", ed);
+			ed->release();
+			fbNativeProps_ = true;
+		}
+		dNum(nd, "aux", static_cast<unsigned>(e), 8);
+		dNum(nd, "edid_len", d.edidLen, 16);
+	}
+	if (!strcmp(st, "ok") && pci_) {
+		const struct {
+			const char *k;
+			uint32_t v;
+		} kv[] = {
+			{"rdna3-fb-native-width", m.hActive},
+			{"rdna3-fb-native-height", m.vActive},
+			{"rdna3-fb-native-refresh-mhz", scanout::refreshMhz(m)},
+			{"rdna3-fb-native-pitch", static_cast<uint32_t>(m.hActive) * 4u},
+			{"rdna3-fb-native-htotal", m.hTotal},
+			{"rdna3-fb-native-vtotal", m.vTotal},
+			{"rdna3-fb-native-pclk-khz", m.pclkKhz},
+		};
+		for (const auto &x : kv) {
+			pci_->setProperty(x.k, x.v, 32);
+			setProperty(x.k, x.v, 32);
+			dNum(nd, x.k, x.v);
+		}
+		fbNativeProps_ = true;
+	}
+	LOG("dcn: native mode for the framebuffer: %s%s%s %ux%u pclk %u kHz (%u mHz)", st, why ? " / " : "", why ? why : "",
+	    m.hActive, m.vActive, m.pclkKhz, scanout::refreshMhz(m));
+	top->setObject("fb_native", nd);
+	nd->release();
 }
 
 IOReturn RDNA3Graphics::scanoutStatus(uint64_t out[1 + scanout::kStatusRegs])
@@ -1144,6 +1387,10 @@ void RDNA3Graphics::runDcn32()
 	const bool nodplink = bootArg("-rdna3-nodplink");
 	const bool noscanout = bootArg("-rdna3-noscanout");
 	const bool scanbars = bootArg("-rdna3-scanbars");
+	const char *wantArg = "";
+	scanWant_ = scanWantArg(&wantArg);
+	dStr(top, "mode_arg", wantArg);
+	dStr(top, "mode_want", scanout::wantName(scanWant_));
 	uint8_t *img = nullptr;
 	if (!regsOk_ || !regs_) {
 		st = "no-discovery";
@@ -1195,6 +1442,7 @@ void RDNA3Graphics::runDcn32()
 					dcnStageC(top, conn, nconn);
 				else
 					LOG("dcn: Stage C skipped (%s)", nconn ? "pins dead" : "no VBIOS connector table");
+				publishFbNative(top);   // task 027: EDID + the EDID-best mode, whatever Stage E then does
 				// answer 026 #6: a normal boot runs Stage E (one live training) and skips the Stage D train-only runs;
 				// -rdna3-noscanout runs Stage D as in task 024 and no Stage E
 				// answer 026-3 #1: Stage E only when the Stage R pins (runSmuPin) answered OK; otherwise Stage D as

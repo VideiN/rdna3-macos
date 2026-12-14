@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "amd/n48n_abi.h"
+#include "amd/smu13_dal.hpp"
 #include "amd/smu13_pin.hpp"
 #include "amd/smu13_setup.hpp"
 
@@ -382,6 +383,8 @@ static void test_gate()
 
 #include "test_smu_pin.inc"
 
+#include "test_smu_dal.inc"
+
 int main()
 {
 	test_allowlist();
@@ -390,6 +393,7 @@ int main()
 	test_runtime_db();
 	test_gate();
 	test_pin();
+	test_dal();
 	std::printf("test_smu: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }

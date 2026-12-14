@@ -171,6 +171,101 @@ bool pickMode(const uint8_t *edid, unsigned len, Mode *m, const char **why)
 	return false;
 }
 
+unsigned listDtds(const uint8_t *edid, unsigned len, Mode *out, unsigned max)
+{
+	if (!edid || len < 128 || !edidBlockOk(edid))
+		return 0;
+	unsigned n = 0;
+	auto add = [&](const uint8_t *d) {
+		Mode x;
+		if (!dtdMode(d, &x))
+			return;
+		if (out && n < max)
+			out[n] = x;
+		n++;
+	};
+	for (unsigned i = 0; i < 4; i++)
+		add(edid + 0x36 + 18 * i);
+	const unsigned blocks = len / 128;
+	const unsigned ext = edid[0x7e] < blocks ? edid[0x7e] : blocks - 1;
+	for (unsigned e = 1; e <= ext; e++) {
+		const uint8_t *b = edid + 128 * e;
+		if (b[0] != 0x02 || !edidBlockOk(b) || b[2] < 4 || b[2] > 127)
+			continue;
+		for (unsigned p = b[2]; p + 18 <= 127; p += 18)
+			add(b + p);
+	}
+	return n;
+}
+
+const char *wantName(uint8_t w)
+{
+	switch (w) {
+	case kWantDefault: return "default";
+	case kWantNative: return "native";
+	case kWantQhd60: return "qhd60";
+	default: return "?";
+	}
+}
+
+namespace {
+// the rules a two-pixels-per-clock mode must meet (pickWant native / qhd60)
+const char *twoPpcReason(const Mode &m, const dplink::Sink &s)
+{
+	dplink::Link l;
+	if (!evenH(m))
+		return "odd horizontal timing (two pixels per clock needs even H)";
+	if (surfBytes(m) > kSliceBytes || m.hActive > 0x3fff || m.vActive > 0x3fff)
+		return "the surface does not fit the 48 MiB slice";
+	if (!pickScanLink(s, m.pclkKhz, &l))
+		return "the stream does not fit the sink's link";
+	return nullptr;
+}
+}  // namespace
+
+bool pickWant(uint8_t want, const uint8_t *edid, unsigned len, const dplink::Sink &s, Mode *m, const char **why)
+{
+	if (why)
+		*why = nullptr;
+	if (want == kWantDefault)
+		return pickMode(edid, len, m, why);
+	if (want != kWantNative && want != kWantQhd60) {
+		if (why)
+			*why = "unknown rdna3-mode";
+		return false;
+	}
+	Mode all[16];
+	const unsigned n = listDtds(edid, len, all, 16);
+	const Mode *best = nullptr;
+	const char *lastWhy = n ? nullptr : "the EDID has no detailed timing";
+	for (unsigned i = 0; i < n && i < 16; i++) {
+		const Mode &x = all[i];
+		if (want == kWantQhd60) {
+			const uint32_t r = refreshMhz(x);
+			if (x.hActive != 2560 || x.vActive != 1440 || r < 59000 || r > 61000)
+				continue;
+		}
+		if (const char *w = twoPpcReason(x, s)) {
+			lastWhy = w;
+			continue;
+		}
+		if (!best || refreshMhz(x) > refreshMhz(*best) ||
+		    (refreshMhz(x) == refreshMhz(*best) && surfBytes(x) > surfBytes(*best)))
+			best = &x;
+	}
+	if (!best) {
+		if (why)
+			*why = lastWhy ? lastWhy : (want == kWantQhd60 ? "the sink offers no 2560x1440 @ 60 Hz detailed timing"
+			                                               : "no usable detailed timing");
+		return false;
+	}
+	if (m) {
+		*m = *best;
+		m->ppc = 2;
+	}
+	return true;
+}
+
 // ---- DLG / TTU ------------------------------------------------------------------------------------------------------
 uint32_t dchubRefKhz(uint32_t v)
 {
@@ -198,23 +293,65 @@ bool computeDlg(const Mode &m, uint32_t refKhz, Dlg *d)
 	x.refFreqToPix = static_cast<uint32_t>((ref << 19) / pclk);
 	x.perLineDelivery = static_cast<uint32_t>(m.hActive * ref / pclk);                     // luma only
 	x.ttuQosWm = static_cast<uint32_t>(4u * m.hTotal * ref / pclk) << 16;                  // QoS level high
+	x.surf0Ttu0 = 0x08000000u | static_cast<uint32_t>((ref << 16) / pclk);                  // task 027 closed form
 	if (hEnd > 0x1fff || vBlankEnd > 0x7fff || x.blankOffset1 > 0x3ffff || x.dstDimensions > 0x1fffff ||
 	    x.refFreqToPix > 0x1fffff || x.perLineDelivery > 0x1fff || (x.ttuQosWm >> 16) > 0x3fff || x.vstartup > 0x3ff ||
-	    fp2 > 0x7fff)
+	    fp2 > 0x7fff || (x.surf0Ttu0 & 0xffffffu) > 0x7fffffu)
 		return false;
 	*d = x;
 	return true;
 }
 
-namespace {
-// The DML policy of Linux amdgpu for CEA 1080p60 at a 50 MHz DCHUB refclk: pipe-0 DP fields from the capture
+// [0] The DML policy of Linux amdgpu for CEA 1080p60 at a 50 MHz DCHUB refclk: pipe-0 DP fields from the capture
 // phx_p0_plan_1080p60.inc; the fields that file does not carry (VBLANK_PARAMETERS_1..4, NOM_PARAMETERS_0..7,
 // PREFETCH_SETTINGS_C) from phx_s2_plan_1080p60.inc (pipe 1, the same timing). Vermilion, MIT.
-const Policy kPolicies[] = {
+// [1], [2] task 027 (answer 027 Q3): the G93SC's 2560x1440 @ 119.998 / 59.951 Hz detailed timings. No Linux capture
+// exists: the shape of Linux's one-display 1080p144 plan (Vermilion hubp_dlg.sh `full`: VRATIO_PRE 1.0,
+// DST_Y_PREFETCH 10.25 lines, VBLANK_PARAMETERS_0 0x201, NOM_PARAMETERS_4 0x80, PTE / meta fields 0 with the system
+// aperture, min_ttu_vblank 39.1 us = no DRAM clock change in vblank, UCLK pinned) and the DML32 formulas for
+// VUPDATE_WIDTH / VREADY_OFFSET / DST_AFTER_SCALER at the clocks the mode runs with (dmlVupdateWidth & co.:
+// DPPCLK = DISPCLK = 521.21 MHz after the DAL raise for 120 Hz, the DPM0 268.75 MHz for 60 Hz); the pre-delivery
+// fields equal the nominal ones (VRATIO_PRE <= 1: get_refcyc_per_delivery's pixel-clock branch). tools/test_dcn
+// recomputes every one of them.
+const Policy kPolicies[kNumPolicies] = {
 	{148500, 2200, 1125, 50000, 0x6a, 0x95, 0x33, 0x13f, 0x2f092492, 0x00080000, {0x201, 0x1a4, 0, 0x1a4, 0},
-	 {0x200, 0xd249, 0, 0, 0x20, 0xd24, 0, 0}, 0xe0005c6c, 0x08005631, 0x2a88, "cea-1080p60@50MHz"},
+	 {0x200, 0xd249, 0, 0, 0x20, 0xd24, 0, 0}, 0xe0005c6c, 0x2a88, 3, 1, 0, "cea-1080p60@50MHz"},
+	{497750, 2720, 1525, 50000, 207, 288, 0x14, 0x101, 0x29080000, 0x00080000, {0x201, 0, 0, 0, 0},
+	 {0x200, 0, 0, 0, 0x80, 0, 0, 0}, 0xe0005400, 0x19b7, 9, 2, 521212, "dtd-1440p120@50MHz"},
+	{241500, 2720, 1481, 50000, 206, 288, 0x28, 0x212, 0x29080000, 0x00080000, {0x201, 0, 0, 0, 0},
+	 {0x200, 0, 0, 0, 0x80, 0, 0, 0}, 0xe0005400, 0x3500, 9, 2, 268750, "dtd-1440p60@50MHz"},
 };
+
+namespace {
+uint64_t cdiv(uint64_t a, uint64_t b) { return b ? (a + b - 1) / b : 0; }
 }  // namespace
+
+uint32_t dmlDeepSleepKhz(uint32_t pclkKhz)
+{
+	uint32_t d = pclkKhz * 46u / 640u;   // 1.15 (__DML_MIN_DCFCLK_FACTOR__) x 4 B / 64 B
+	if (pclkKhz / 16u > d)
+		d = pclkKhz / 16u;
+	return d > 8000u ? d : 8000u;
+}
+uint32_t dmlVupdateWidth(uint32_t p, uint32_t dpp, uint32_t ds)
+{
+	return static_cast<uint32_t>(cdiv(static_cast<uint64_t>(p) * (14ull * dpp + 12ull * ds),
+	                                  static_cast<uint64_t>(ds) * dpp));
+}
+uint32_t dmlVready(uint32_t p, uint32_t dpp, uint32_t ds)
+{
+	const uint64_t a = cdiv(150ull * p, dpp);
+	const uint64_t b = cdiv(static_cast<uint64_t>(p) * (20ull * dpp + 10ull * ds), static_cast<uint64_t>(ds) * dpp);
+	return static_cast<uint32_t>(a > b ? a : b);
+}
+uint32_t dmlXAfterScalerPx(uint32_t p, uint32_t dpp, uint32_t disp)
+{
+	return static_cast<uint32_t>(cdiv(91ull * p * disp + 125ull * p * dpp, static_cast<uint64_t>(dpp) * disp));
+}
+uint32_t dmlRefcycAfterScaler(uint32_t p, uint32_t dpp, uint32_t disp, uint32_t ref)
+{
+	return p ? static_cast<uint32_t>(static_cast<uint64_t>(dmlXAfterScalerPx(p, dpp, disp)) * ref / p) : 0;
+}
 
 const Policy *findPolicy(const Mode &m, uint32_t refKhz)
 {
@@ -232,6 +369,18 @@ const WmSet kWmValues[kWmSets] = {
 	{0x281, 0x349, 0x18f, 0xac8, 0x96b, 0xc45, 0xc45, 0x3b, 0},    // C (dummy p-state set)
 	{0x281, 0x349, 0x18f, 0xac8, 0x96b, 0x50a1, 0x763, 0x3b, 0},   // D
 };
+
+const char *ttuReason(uint32_t globalTtu, uint32_t vstartup, uint32_t htotal, uint32_t pclkKhz, uint32_t refKhz)
+{
+	const uint64_t minTtu = globalTtu & kMinTtuVblankMask;   // refclk cycles, as the watermarks
+	for (unsigned s = 0; s < kWmSets; s++)
+		if (minTtu <= kWmValues[s].uclkPstate)
+			return "MIN_TTU_VBLANK not above every UCLK p-state watermark (the PMFW wedges, task 027 b2)";
+	// minTtu / ref <= vstartup x htotal / pclk
+	if (!pclkKhz || !refKhz || minTtu * pclkKhz > static_cast<uint64_t>(vstartup) * htotal * refKhz)
+		return "MIN_TTU_VBLANK longer than the VSTARTUP window";
+	return nullptr;
+}
 
 void wmRegs(unsigned set, Reg out[kWmRegsPerSet], uint32_t v[kWmRegsPerSet])
 {
@@ -264,14 +413,14 @@ const char *wmSkipReason(uint32_t globalTimer, uint32_t dramState)
 // ---- link / stream -------------------------------------------------------------------------------------------------
 bool pickScanLink(const dplink::Sink &s, uint32_t pclkKhz, dplink::Link *out)
 {
-	static const uint8_t kRates[] = {dplink::kRbr, dplink::kHbr, dplink::kHbr2};
+	static const uint8_t kRates[] = {dplink::kHbr, dplink::kHbr2};   // never below HBR (answer 027 Q2)
 	if (!out || !pclkKhz || !(s.maxLanes == 1 || s.maxLanes == 2 || s.maxLanes == 4))
 		return false;
 	for (uint8_t rate : kRates) {
 		if (rate > s.maxRate)
 			break;
 		const dplink::Link l{rate, s.maxLanes};
-		if (dplink::linkKbps(l) * 2u >= static_cast<uint64_t>(pclkKhz) * 24u * 3u) {
+		if (dplink::linkKbps(l) * 4u >= static_cast<uint64_t>(pclkKhz) * 24u * 5u) {   // >= 1.25x
 			*out = l;
 			return true;
 		}
@@ -279,10 +428,17 @@ bool pickScanLink(const dplink::Sink &s, uint32_t pclkKhz, dplink::Link *out)
 	return false;
 }
 
-uint32_t vidM(uint32_t pclkKhz, uint8_t rate)
+uint32_t vidM(uint32_t pclkKhz, uint8_t rate, uint8_t ppc)
 {
 	const uint64_t sym = static_cast<uint64_t>(dplink::symclk10k(rate)) * 10u;
-	return sym ? static_cast<uint32_t>(static_cast<uint64_t>(kVidN) * pclkKhz / sym) : 0;
+	const uint32_t px = ppc == 2 ? pclkKhz / 2u : pclkKhz;
+	return sym ? static_cast<uint32_t>(static_cast<uint64_t>(kVidN) * px / sym) : 0;
+}
+
+bool rateOk(const Mode &m, uint32_t hzX100)
+{
+	const uint64_t want = refreshMhz(m) / 10u;   // Hz x 100
+	return want && static_cast<uint64_t>(hzX100) * 100u >= want * 92u && static_cast<uint64_t>(hzX100) * 100u <= want * 108u;
 }
 
 void msa(const Mode &m, uint32_t out[4])
@@ -399,6 +555,9 @@ void readPre(const dplink::Io &io, const Regs &r, unsigned dig, uint64_t surfOff
 	x.pg0 = rd(DOMAIN0_PG_STATUS);
 	x.globalTimer = rd(DCHUBBUB_GLOBAL_TIMER_CNTL);
 	x.det0 = rd(DCHUBBUB_DET0_CTRL);
+	x.det1 = rd(DCHUBBUB_DET1_CTRL);
+	x.det2 = rd(DCHUBBUB_DET2_CTRL);
+	x.det3 = rd(DCHUBBUB_DET3_CTRL);
 	x.compbuf = rd(DCHUBBUB_COMPBUF_CTRL);
 	x.fbBase = rd(DCN_VM_FB_LOCATION_BASE);
 	x.fbTop = rd(DCN_VM_FB_LOCATION_TOP);
@@ -425,7 +584,24 @@ void readPre(const dplink::Io &io, const Regs &r, unsigned dig, uint64_t surfOff
 	*p = x;
 }
 
-const char *judgePre(const Pre &p)
+const char *detReason(const Pre &p, uint32_t seg)
+{
+	if (!seg || seg > kCrbSegments)
+		return "DET0 size out of range";
+	if (p.compbuf & 0x80000000u)
+		return "DCHUBBUB COMPBUF CONFIG_ERROR already set";
+	// SIZE_CURRENT is 0 while pipe 0 has never fetched (the cold state after the DMCUB init, task 027 q1a: 0x3);
+	// otherwise it must equal SIZE (Vermilion det.sh ran on the GOP's live pipe: 0x303)
+	const uint32_t cur = (p.det0 >> 8) & 0x1fu;
+	if (cur && cur != (p.det0 & 0x1fu))
+		return "DET0 size / current differ (a change is in flight)";
+	const uint32_t used = seg + (p.det1 & 0x1fu) + (p.det2 & 0x1fu) + (p.det3 & 0x1fu) + (p.compbuf & 0x1fu);
+	if (used > kCrbSegments)
+		return "DET0 + DET1..3 + COMPBUF would exceed the 20 CRB segments";
+	return nullptr;
+}
+
+const char *judgePre(const Pre &p, uint64_t surf)
 {
 	if (p.dig >= dplink::kNumDig)
 		return "no DIG instance";
@@ -441,11 +617,13 @@ const char *judgePre(const Pre &p)
 		return "the slice's MC address is not 256-byte aligned";
 	const uint64_t fbLo = static_cast<uint64_t>(p.fbBase & 0xffffffu) << 24;
 	const uint64_t fbHi = (static_cast<uint64_t>(p.fbTop & 0xffffffu) + 1u) << 24;
-	if (!(p.fbBase & 0xffffffu) || p.surfMc < fbLo || p.surfMc + kSurfBytes > fbHi)
+	if (!surf || surf > kSliceBytes)
+		return "the surface is larger than the slice";
+	if (!(p.fbBase & 0xffffffu) || p.surfMc < fbLo || p.surfMc + surf > fbHi)
 		return "the slice is outside DCN_VM_FB_LOCATION";
 	const uint64_t apLo = static_cast<uint64_t>(p.apLo & 0x3fffffffu) << 18;
 	const uint64_t apHi = (static_cast<uint64_t>(p.apHi & 0x3fffffffu) + 1u) << 18;
-	if (p.surfMc < apLo || p.surfMc + kSurfBytes > apHi)
+	if (p.surfMc < apLo || p.surfMc + surf > apHi)
 		return "the slice is outside the HUBPREQ0 system aperture";
 	if (p.vmFault)
 		return "DCN_VM_FAULT_STATUS is not 0";
@@ -470,6 +648,7 @@ struct Ctx {
 	Report &rep;
 	const Pipe &g;
 	bool failed = false;
+	uint8_t ppc = 1;   // task 027: the DIG / DP pixels-per-clock convention of this run
 
 	uint32_t rd(Reg x) { return io.rd(io.ctx, r.dw[x]); }
 	bool wr(Reg x, uint32_t v)
@@ -524,6 +703,15 @@ constexpr uint32_t kStreamKeepout = 0x100000u, kStreamEnable = 0x1u, kStreamDisD
 constexpr uint32_t kSteerTu = 0x3f000000u, kSteerReset = 0x1u;
 constexpr uint32_t kPixFmt8bpc1ppc = 0x01000000u, kMsaMisc0Rgb8 = 0x20000000u, kSecFraming4 = 0x20000000u;
 constexpr uint32_t kVidTimingGen = 0x100u;
+// task 027, Linux's two pixels per clock (Vermilion PhxDpLink.h, from the Linux DP traces): DP_PIXEL_FORMAT
+// PER_CYCLE_PROCESSING_MODE 1, DIG_FIFO_CTRL0 OUTPUT_PIXEL_MODE 1, DP_VID_TIMING DP_VID_N_MUL 1,
+// OTG_PIXEL_RATE_DIV OTG0 field 2 (K1 /1, K2 /2; the GOP's 6 = K2 /4), DP_DTO0 = pclk / 2
+constexpr uint32_t kPixFmt8bpc2ppc = 0x41000000u, kFifoBase2ppc = 0x11cu, kVidTimingNMul = 0x400u;
+constexpr uint32_t kPixDivMask = 0x7u, kPixDiv2ppc = 0x2u;
+constexpr uint32_t kDetSizeMask = 0x1fu, kHubpSegAllocErr = 0x800u;
+uint32_t fifoBase(const Ctx &x) { return x.ppc == 2 ? kFifoBase2ppc : kFifoBase; }
+uint32_t pixFmt(const Ctx &x) { return x.ppc == 2 ? kPixFmt8bpc2ppc : kPixFmt8bpc1ppc; }
+uint32_t nMul(const Ctx &x) { return x.ppc == 2 ? kVidTimingNMul : 0u; }
 constexpr uint32_t kOtgCtlDp = 0x1200u, kOtgCtlMask = 0x00307301u, kOtgMasterEn = 0x1u, kOtgMasterState = 0x10000u;
 constexpr uint32_t kOtgBusy = 0x10000u, kVtgEnable = 0x80000000u;
 constexpr uint32_t kDpgCtlMask = 0x01ff3171u, kDpgBlack = 0x41u, kDpgBars = 0x01u;
@@ -541,13 +729,14 @@ uint32_t beCntl(const dplink::Conn &k, bool feOn)   // DIG_MODE 0 (DP SST), DIG_
 bool fifoResetPulse(Ctx &x)   // Linux enc32_reset_fifo
 {
 	const Pipe &g = x.g;
-	x.wr(g.fifo, kFifoBase | kFifoEnable | kFifoReset);
+	const uint32_t b = fifoBase(x);
+	x.wr(g.fifo, b | kFifoEnable | kFifoReset);
 	if (!x.poll(g.fifo, kFifoResetDone, kFifoResetDone, 1000))
 		return false;
-	x.wr(g.fifo, kFifoBase | kFifoEnable | kFifoResetDone);
+	x.wr(g.fifo, b | kFifoEnable | kFifoResetDone);
 	if (!x.poll(g.fifo, kFifoResetDone, 0, 1000))
 		return false;
-	return x.wr(g.fifo, kFifoBase | kFifoEnable);
+	return x.wr(g.fifo, b | kFifoEnable);
 }
 
 int fail(Ctx &x, int rc, const char *why)
@@ -579,19 +768,54 @@ int stageClocks(Ctx &x, const Mode &m, const Pre &pre)
 		x.rep.wmWritten = true;
 	}
 	x.rep.stage |= kStageClk;
+	if (m.ppc == 2) {   // task 027: OTG0's K1 / K2 field only (mask 0x7); OTG1..3 bits are never written
+		const uint32_t v = x.rd(OTG_PIXEL_RATE_DIV);
+		x.rep.stage |= kStagePixDiv;
+		if (!x.wr(OTG_PIXEL_RATE_DIV, (v & ~kPixDivMask) | kPixDiv2ppc))
+			return fail(x, kErrRefused, "OTG_PIXEL_RATE_DIV write refused");
+		const uint32_t v2 = x.rd(OTG_PIXEL_RATE_DIV);
+		x.rep.pixDivAfter = v2;
+		if ((v2 & kPixDivMask) != kPixDiv2ppc || ((v2 ^ v) & ~kPixDivMask))
+			return fail(x, kErrClock, "OTG_PIXEL_RATE_DIV read-back (OTG0 K2 /2, other OTGs unchanged)");
+	}
 	x.rmw(ODM0_OPTC_INPUT_CLOCK_CONTROL, 0x3u, 0x3u);
 	if (!x.failed && !x.poll(ODM0_OPTC_INPUT_CLOCK_CONTROL, 0x4u, 0x4u, 1000))
 		return fail(x, kErrClock, "ODM0 OPTC input clock never on");
 	x.rmw(OTG0_OTG_CLOCK_CONTROL, 0x3u, 0x13u);
 	if (!x.failed && !x.poll(OTG0_OTG_CLOCK_CONTROL, 0x100u, 0x100u, 1000))
 		return fail(x, kErrClock, "OTG0 clock never on");
-	x.wr(DP_DTO0_PHASE, m.pclkKhz * 1000u);
+	x.wr(DP_DTO0_PHASE, m.pclkKhz * (m.ppc == 2 ? 500u : 1000u));   // Hz; two pixels per clock: pclk / 2
 	x.wr(DP_DTO0_MODULO, kDpRefClkHz);
 	x.rmw(OTG0_PIXEL_RATE_CNTL, 0x1010u, 0x333bu);   // DP_DTO0_ENABLE, PIPE0_DTO_SRC_SEL 1 (DIO FIFO errors W1C)
 	if (x.failed)
 		return fail(x, kErrRefused, "clock write refused");
 	if (!x.poll(OTG0_PIXEL_RATE_CNTL, 0x80u, 0x80u, 1000))
 		return fail(x, kErrClock, "DP_DTO0 enable status never set");
+	return kOk;
+}
+
+// E-b2 (task 027): DET0 to the policy's size while HUBP0 is still off (Linux dcn32_program_det_size). SIZE_CURRENT
+// follows only once HUBP0 fetches (Linux waits for it after the unlock, dcn32_wait_for_det_apply), so on the cold pipe
+// (current 0) the check is in E-g (kBadDetCurrent); on a pipe already fetching it is polled here. COMPBUF is never
+// written (it stays 2 segments).
+int stageDet(Ctx &x, const Policy &p, const Pre &pre)
+{
+	x.rep.step = "e-b2-det";
+	if ((pre.det0 & kDetSizeMask) == p.det0)
+		return kOk;   // 1080p60: DET0 stays the boot's 3 segments, zero writes
+	if (const char *w = detReason(pre, p.det0))
+		return fail(x, kErrPre, w);
+	x.rep.stage |= kStageDet;
+	if (!x.rmw(DCHUBBUB_DET0_CTRL, p.det0, kDetSizeMask))
+		return fail(x, kErrRefused, "DET0 write refused");
+	if (((pre.det0 >> 8) & kDetSizeMask) &&
+	    !x.poll(DCHUBBUB_DET0_CTRL, kDetSizeMask << 8, static_cast<uint32_t>(p.det0) << 8, 1000))
+		return fail(x, kErrClock, "DET0_SIZE_CURRENT never reached the new size");
+	if ((x.rd(DCHUBBUB_DET0_CTRL) & kDetSizeMask) != p.det0)
+		return fail(x, kErrClock, "DET0_SIZE did not read back");
+	x.rep.detAfter = x.rd(DCHUBBUB_DET0_CTRL);
+	if (x.rd(DCHUBBUB_COMPBUF_CTRL) & 0x80000000u)
+		return fail(x, kErrClock, "DCHUBBUB COMPBUF CONFIG_ERROR after the DET0 resize");
 	return kOk;
 }
 
@@ -655,7 +879,7 @@ int stageDig(Ctx &x, const Mode &m)
 	x.rmw(g.fe, 0x100u, kFeMask);   // DIG_STEREOSYNC_GATE_EN, SOURCE_SELECT = OTG0
 	x.rmw(g.be, beCntl(x.k, false), kBeMask);
 	x.rmw(g.fe, 0x100u, kFeMask);
-	x.wr(g.pixFmt, kPixFmt8bpc1ppc);
+	x.wr(g.pixFmt, pixFmt(x));
 	x.wr(g.msaColor, kMsaMisc0Rgb8);
 	x.wr(g.msaMisc, 0);
 	for (int i = 0; i < 4; i++)
@@ -663,10 +887,11 @@ int stageDig(Ctx &x, const Mode &m)
 	x.wr(g.secFraming4, kSecFraming4);
 	x.wr(g.secCntl, 0);
 	x.rmw(g.be, beCntl(x.k, true), kBeMask);
-	x.wr(g.fifo, kFifoBase);
-	x.wr(g.fifo, kFifoBase | kFifoReset);
-	x.wr(g.fifo, kFifoBase);
-	x.wr(g.fifo, kFifoBase | kFifoEnable);
+	const uint32_t fb = fifoBase(x);
+	x.wr(g.fifo, fb);
+	x.wr(g.fifo, fb | kFifoReset);
+	x.wr(g.fifo, fb);
+	x.wr(g.fifo, fb | kFifoEnable);
 	return x.failed ? fail(x, kErrRefused, "DIG write refused") : kOk;
 }
 
@@ -678,22 +903,23 @@ int stageStream(Ctx &x, const Mode &m, dplink::Link l)
 	x.rep.stage |= kStageStream;
 	x.rmw(g.be, beCntl(x.k, false), kBeMask);
 	x.rmw(g.be, beCntl(x.k, true), kBeMask);
-	x.wr(g.fifo, kFifoBase | kFifoEnable);
+	const uint32_t fb = fifoBase(x);
+	x.wr(g.fifo, fb | kFifoEnable);
 	if (!x.failed && !fifoResetPulse(x))
 		return fail(x, kErrStream, "DIG FIFO reset never completed");
 	x.wr(g.secCntl, 0);
-	x.wr(g.fifo, kFifoBase | kFifoEnable);
-	x.wr(g.pixFmt, kPixFmt8bpc1ppc);
-	x.wr(g.vidTiming, 0);   // DP_VID_N_MUL 0 (one pixel per clock)
+	x.wr(g.fifo, fb | kFifoEnable);
+	x.wr(g.pixFmt, pixFmt(x));
+	x.wr(g.vidTiming, nMul(x));   // DP_VID_N_MUL 0 (one pixel per clock) / 1 (two)
 	x.wr(g.vidN, kVidN);
-	x.rep.vidM = vidM(m.pclkKhz, l.rate);
+	x.rep.vidM = vidM(m.pclkKhz, l.rate, m.ppc);
 	x.wr(g.vidM, x.rep.vidM);
-	x.wr(g.vidTiming, kVidTimingGen);
-	x.wr(g.pixFmt, kPixFmt8bpc1ppc);
+	x.wr(g.vidTiming, kVidTimingGen | nMul(x));
+	x.wr(g.pixFmt, pixFmt(x));
 	x.wr(g.vidStream, kStreamKeepout);
 	x.wr(g.steer, kSteerTu | kSteerReset);
 	x.wr(g.steer, kSteerTu);
-	x.wr(g.fifo, kFifoBase | kFifoEnable);
+	x.wr(g.fifo, fb | kFifoEnable);
 	if (!x.failed && !fifoResetPulse(x))
 		return fail(x, kErrStream, "DIG FIFO reset never completed");
 	x.wr(g.vidStream, kStreamKeepout | kStreamEnable);
@@ -719,7 +945,7 @@ int stagePlane(Ctx &x, const Mode &m, const Dlg &d, const Policy &p, uint64_t mc
 	x.rep.step = "e-f-plane";
 	const uint32_t hBlankStart = m.hTotal - m.hFront, hBlankEnd = hBlankStart - m.hActive;
 	const uint32_t vBlankStart = m.vTotal - m.vFront, vBlankEnd = vBlankStart - m.vActive;
-	const uint32_t surf = (kSurfH << 16) | kSurfW;
+	const uint32_t surf = (static_cast<uint32_t>(m.vActive) << 16) | m.hActive;   // the mode's own surface (task 027)
 	x.rep.stage |= kStagePlane;
 	lock(x, true);
 	x.rmw(HUBP0_HUBP_CLK_CNTL, 0x11111u, 0xf1011111u);
@@ -755,7 +981,7 @@ int stagePlane(Ctx &x, const Mode &m, const Dlg &d, const Policy &p, uint64_t mc
 	x.rmw(HUBPREQ0_PREFETCH_SETTINGS_C, p.prefetchC, 0x003fffffu);
 	x.rmw(HUBPREQ0_DCN_TTU_QOS_WM, d.ttuQosWm, 0x3fff3fffu);
 	x.rmw(HUBPREQ0_DCN_GLOBAL_TTU_CNTL, p.globalTtu, 0xfbffffffu);
-	x.rmw(HUBPREQ0_DCN_SURF0_TTU_CNTL0, p.surf0Ttu0, 0x1f7fffffu);
+	x.rmw(HUBPREQ0_DCN_SURF0_TTU_CNTL0, d.surf0Ttu0, 0x1f7fffffu);
 	x.rmw(HUBPREQ0_DCN_SURF0_TTU_CNTL1, p.surf0Ttu1, 0x007fffffu);
 	x.rmw(HUBPREQ0_DCN_SURF1_TTU_CNTL0, 0, 0x1f7fffffu);
 	x.rmw(HUBPREQ0_DCN_SURF1_TTU_CNTL1, 0, 0x007fffffu);
@@ -765,7 +991,7 @@ int stagePlane(Ctx &x, const Mode &m, const Dlg &d, const Policy &p, uint64_t mc
 	x.rmw(HUBPREQ0_FLIP_PARAMETERS_0, 0, 0x00003f7fu);
 	x.rmw(HUBPREQ0_FLIP_PARAMETERS_1, 0, 0x007fffffu);
 	x.rmw(HUBPREQ0_FLIP_PARAMETERS_2, 0, 0x007fffffu);
-	x.rmw(HUBPREQ0_DCSURF_SURFACE_PITCH, kSurfPitchPx - 1u, 0x3fff3fffu);
+	x.rmw(HUBPREQ0_DCSURF_SURFACE_PITCH, m.hActive - 1u, 0x3fff3fffu);   // pitch = width (1920 / 2560 px)
 	x.rmw(HUBP0_DCSURF_PRI_VIEWPORT_START, 0, 0x3fff3fffu);
 	x.rmw(HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION, surf, 0x3fff3fffu);
 	x.rmw(HUBP0_DCSURF_SEC_VIEWPORT_START, 0, 0x3fff3fffu);
@@ -816,7 +1042,7 @@ int stagePlane(Ctx &x, const Mode &m, const Dlg &d, const Policy &p, uint64_t mc
 }
 
 // E-g: the E1 metrics
-int stageVerify(Ctx &x, uint64_t mc, dplink::Link l, const Opts &o)
+int stageVerify(Ctx &x, const Mode &m, uint64_t mc, dplink::Link l, const Opts &o)
 {
 	x.rep.step = "e-g-verify";
 	Metrics &t = x.rep.m;
@@ -854,6 +1080,13 @@ int stageVerify(Ctx &x, uint64_t mc, dplink::Link l, const Opts &o)
 	t.addrLo = x.rd(HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS);
 	t.addrHi = x.rd(HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH);
 	t.dpgCtl = x.rd(DPG0_DPG_CONTROL);
+	t.hubpEnd = x.rd(HUBP0_DCHUBP_CNTL);
+	if (x.rep.stage & kStageDet) {   // only a resized DET is judged (the 1080p60 path reads nothing new)
+		t.detEnd = x.rd(DCHUBBUB_DET0_CTRL);
+		x.rep.detAfter = t.detEnd;
+		if (!x.rep.policy || ((t.detEnd >> 8) & kDetSizeMask) != x.rep.policy->det0)
+			t.bad |= kBadDetCurrent;
+	}
 	uint8_t s[3] = {};
 	t.dpcdOk = x.io.auxRd(x.io.ctx, 0x202, s, 3) == 0;
 	for (int i = 0; i < 3; i++)
@@ -861,9 +1094,10 @@ int stageVerify(Ctx &x, uint64_t mc, dplink::Link l, const Opts &o)
 	x.st.dpcdRd++;
 	if (!(t.otgCtl & kOtgMasterEn) || !(t.otgCtl & kOtgMasterState))
 		t.bad |= kBadMaster;
-	const uint32_t hz = t.hzX100 / 100u;
-	if (hz < 55 || hz > 65)
+	if (!rateOk(m, t.hzX100))
 		t.bad |= kBadRate;
+	if (t.hubpEnd & kHubpSegAllocErr)
+		t.bad |= kBadSegAlloc;
 	if (t.underflowSamples)
 		t.bad |= kBadUnderflow;
 	if (!(t.vidStream & kStreamStatus))
@@ -907,15 +1141,19 @@ int enable(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const dpl
 		rep->why = "arguments";
 		return rep->rc = kErrArg;
 	}
-	if (const char *w = judgePre(pre)) {
+	if (const char *w = judgePre(pre, surfBytes(m))) {
 		rep->why = w;
 		return rep->rc = kErrPre;
 	}
-	if (!modeSane(m) || m.hActive != kSurfW || m.vActive != kSurfH) {
-		rep->why = "the mode does not match the slice";
+	// ppc 1 = the 0.11.0 path: only the PhxAMDFB slice size; ppc 2 (task 027): any surface in the slice, even H timing
+	if (!modeSane(m) || (m.ppc != 1 && m.ppc != 2) ||
+	    (m.ppc == 1 && (m.hActive != kSurfW || m.vActive != kSurfH)) ||
+	    (m.ppc == 2 && (!evenH(m) || surfBytes(m) > kSliceBytes))) {
+		rep->why = "the mode does not match the slice / pixels-per-clock rules";
 		return rep->rc = kErrMode;
 	}
-	if (!(rep->policy = findPolicy(m, pre.refKhz))) {
+	if (!(rep->policy = findPolicy(m, pre.refKhz)) || rep->policy->ppc != m.ppc) {
+		rep->policy = nullptr;
 		rep->why = "no validated DLG / TTU policy for (pclk, htotal, vtotal, refclk)";
 		return rep->rc = kErrPolicy;
 	}
@@ -923,8 +1161,12 @@ int enable(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const dpl
 		rep->why = "DLG out of range";
 		return rep->rc = kErrPolicy;
 	}
+	if (const char *w = ttuReason(rep->policy->globalTtu, rep->dlg.vstartup, m.hTotal, m.pclkKhz, pre.refKhz)) {
+		rep->why = w;   // task 027: a policy that would wedge the PMFW is never programmed
+		return rep->rc = kErrPolicy;
+	}
 	if (!pickScanLink(s, m.pclkKhz, &rep->link)) {
-		rep->why = "no link rate with 1.5x headroom";
+		rep->why = "no link rate (>= HBR) with 1.25x headroom";
 		return rep->rc = kErrLink;
 	}
 	if (sx.dmubDead) {
@@ -933,7 +1175,10 @@ int enable(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const dpl
 	}
 	Ctx x{io, r, k, sx, *rep, kPipe[k.dig]};
 	x.opts = &o;
+	x.ppc = m.ppc;
 	int rc = stageClocks(x, m, pre);
+	if (!rc)
+		rc = stageDet(x, *rep->policy, pre);
 	if (!rc)
 		rc = stageOtg(x, m, rep->dlg, *rep->policy, o);
 	if (!rc)
@@ -955,7 +1200,7 @@ int enable(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const dpl
 	if (!rc)
 		rc = stagePlane(x, m, rep->dlg, *rep->policy, pre.surfMc, o);
 	if (!rc)
-		rc = stageVerify(x, pre.surfMc, rep->link, o);
+		rc = stageVerify(x, m, pre.surfMc, rep->link, o);
 	if (rc) {
 		const char *step = rep->step, *why = rep->why;
 		teardown(io, r, k, pre, d0, &sx, rep);
@@ -1031,6 +1276,13 @@ int teardown(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const P
 		rmw(OTG0_OTG_MASTER_UPDATE_LOCK, 0, 1u);
 		x.delay(50000);
 	}
+	// 5b (task 027). DET0 back to its size before Stage E, on the blanked pipe
+	if (was & kStageDet) {
+		// SIZE is what the next owner reads; SIZE_CURRENT follows on its next fetch (the pipe is blanked here)
+		rmw(DCHUBBUB_DET0_CTRL, pre.det0 & kDetSizeMask, kDetSizeMask);
+		if ((x.rd(DCHUBBUB_DET0_CTRL) & kDetSizeMask) != (pre.det0 & kDetSizeMask))
+			rep->downBad |= 8u;
+	}
 	// 6. OTG off: ODM source off, master off, VTG off, wait OTG_BUSY clear
 	if (was & kStageOtg) {
 		rmw(ODM0_OPTC_DATA_SOURCE_SELECT, 0xffff0000u, 0xffff0303u);
@@ -1044,6 +1296,9 @@ int teardown(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const P
 		rmw(OTG0_PIXEL_RATE_CNTL, 0, 0x333bu);
 		w(DP_DTO0_PHASE, 0);
 	}
+	// 7b (task 027). OTG_PIXEL_RATE_DIV: OTG0's field back to its value before Stage E (mask 0x7 only)
+	if (was & kStagePixDiv)
+		rmw(OTG_PIXEL_RATE_DIV, pre.pixDiv & kPixDivMask, kPixDivMask);
 	// 8. DPCD 0x600 = 2, 9. TRANSMITTER DISABLE (+ the training registers back to D0)
 	if (was & kStageLink) {
 		const int l = dplink::linkOff(io, r, k, d0, &sx, &rep->off);

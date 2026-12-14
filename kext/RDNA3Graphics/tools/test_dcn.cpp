@@ -436,6 +436,8 @@ int main(int argc, char **argv)
 	testSubmit();
 	testDplink();
 	testScanout();
+	testScanoutQhd();
+	testModelMap();
 	std::printf("test_dcn: %d passed, %d failed\n", gPass, gFail);
 	return gFail ? 1 : 0;
 }

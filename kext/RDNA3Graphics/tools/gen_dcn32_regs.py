@@ -134,6 +134,9 @@ for n in range(5):
               'MSA_TIMING_PARAM2', 'MSA_TIMING_PARAM3', 'MSA_TIMING_PARAM4', 'SEC_CNTL', 'SEC_FRAMING4', 'VID_TIMING',
               'VID_N', 'VID_M', 'STEER_FIFO', 'VID_STREAM_CNTL')]
 FIXED += [('HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE', 'S'), ('HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE_HIGH', 'S')]
+# Task 027 (answer 027): two pixels per clock writes OTG0's K1 / K2 field of the shared OTG_PIXEL_RATE_DIV (mask 0x7,
+# OTG1..3 never), and the QHD modes resize DET0 (DCHUBBUB_DET0_CTRL DET0_SIZE); both restored by the teardown.
+FIXED += [('OTG_PIXEL_RATE_DIV', 'SE'), ('DCHUBBUB_DET0_CTRL', 'SE')]
 # Task 026 Stage R (answer 026-3 R-c): DCHUBBUB watermark sets A..D, written once by Stage E (stutter forced off)
 WM = ('DATA_URGENCY_WATERMARK', 'USR_RETRAINING_WATERMARK', 'REFCYC_PER_TRIP_TO_MEMORY', 'ALLOW_SR_ENTER_WATERMARK',
       'ALLOW_SR_EXIT_WATERMARK', 'UCLK_PSTATE_CHANGE_WATERMARK', 'FCLK_PSTATE_CHANGE_WATERMARK', 'FRAC_URG_BW_NOM',

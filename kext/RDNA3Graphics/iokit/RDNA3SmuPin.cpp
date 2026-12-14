@@ -239,6 +239,20 @@ IOReturn RDNA3Graphics::smuMetrics(struct rdna3_smu_sample *out)
 		LOG("tm %u: t %llu ms SMU metrics %s resp 0x%x; pm %u/%u pmcsr 0x%x frames %llu", smuMetricsCalls_,
 		    out->uptime_us / 1000, smu13::statusName(out->status), out->resp, out->pci_pm_state, out->drv_pm_state,
 		    out->pmcsr, out->scan[1]);
+		if (mmio_ && smuMbOk_) {   // answer 027-2: wedged or delayed? raw MP1 RESP now, again 100 ms later, + the DCHUB state
+			// read-only: RESP now and 100 ms later (no new message, no retry)
+			const uint32_t r0 = rreg32(smuMb_.respDw);
+			IOSleep(100);
+			const uint32_t r1 = rreg32(smuMb_.respDw);
+			uint32_t compbuf = 0, det0 = 0, dram = 0;
+			if (dcnRegs_ && dcnRegs_->ok) {
+				compbuf = rreg32(dcnRegs_->dw[dcn32::DCHUBBUB_COMPBUF_CTRL]);
+				det0 = rreg32(dcnRegs_->dw[dcn32::DCHUBBUB_DET0_CTRL]);
+				dram = rreg32(dcnRegs_->dw[dcn32::DCHUBBUB_ARB_DRAM_STATE_CNTL]);
+			}
+			LOG("tm %u: after the failure: MP1_C2PMSG_90 (RESP) 0x%08x, +100 ms 0x%08x; COMPBUF_CTRL 0x%08x DET0_CTRL "
+			    "0x%08x ARB_DRAM_STATE_CNTL 0x%08x", smuMetricsCalls_, r0, r1, compbuf, det0, dram);
+		}
 	}
 	return kIOReturnSuccess;
 }

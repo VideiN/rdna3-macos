@@ -7,6 +7,7 @@
 #include <libkern/libkern.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -29,6 +30,7 @@ IOPMPowerState kPowerStates[2] = {
 #include "amd/discovery.hpp"
 #include "amd/gfx_ucode.hpp"
 #include "amd/ih6.hpp"
+#include "amd/navi31_ids.hpp"
 #include "amd/navi31_regs.hpp"
 #include "amd/nbio43_db.hpp"
 #include "amd/psp13.hpp"
@@ -112,6 +114,19 @@ bool RDNA3Graphics::start(IOService *provider)
 	putNumber(this, "RDNA3PciRevision", revision, 8);
 	if (vendor != regs::kPciVendorAmd || device != regs::kPciDeviceNavi31)
 		LOG("warning: unexpected PCI id, continuing read-only");
+	// task 027: About This Mac names the GPU from the PCI device's "model" (known revisions only, NUL-terminated)
+	if (const char *model = ids::navi31Model(vendor, device, revision)) {
+		if (OSObject *old = pci_->getProperty("model")) {
+			modelPrev_ = old;
+			modelPrev_->retain();
+		}
+		if (OSData *md = OSData::withBytes(model, static_cast<unsigned>(strlen(model) + 1))) {
+			pci_->setProperty("model", md);
+			md->release();
+			modelSet_ = true;
+		}
+		LOG("start: PCI model \"%s\"%s", model, modelPrev_ ? " (replaced an existing model)" : "");
+	}
 
 	mmioIdxLock_ = IOLockAlloc();
 	smuLock_ = IOLockAlloc();
@@ -194,6 +209,28 @@ void RDNA3Graphics::stop(IOService *provider)
 	if (accelClaimed_ && pci_) {
 		pci_->removeProperty("nmxgpu-claimed");
 		accelClaimed_ = false;
+	}
+	if (fbNativeProps_ && pci_) {   // task 027
+		fbNativeProps_ = false;
+		static const char *const kFbNative[] = {"rdna3-fb-edid", "rdna3-fb-native-width", "rdna3-fb-native-height",
+		                                        "rdna3-fb-native-refresh-mhz", "rdna3-fb-native-pitch",
+		                                        "rdna3-fb-native-htotal", "rdna3-fb-native-vtotal",
+		                                        "rdna3-fb-native-pclk-khz"};
+		for (const char *k : kFbNative) {
+			pci_->removeProperty(k);
+			removeProperty(k);
+		}
+	}
+	if (modelSet_ && pci_) {   // the PCI device's own "model" (if it had one) comes back
+		modelSet_ = false;
+		if (modelPrev_)
+			pci_->setProperty("model", modelPrev_);
+		else
+			pci_->removeProperty("model");
+	}
+	if (modelPrev_) {
+		modelPrev_->release();
+		modelPrev_ = nullptr;
 	}
 	if (fbOk_ && pci_) {
 		fbOk_ = false;
