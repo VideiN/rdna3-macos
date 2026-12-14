@@ -5,7 +5,7 @@
 // (RDNA3_SEL_FB_READ, task 022) and write it as a PPM. This proves that pixels reached our VRAM framebuffer
 // (BAR0 + 976 MiB), independent of WindowServer's own capture path. Administrator only: run it with sudo.
 //   rdna3_fb_read [--w 1920] [--h 1080] [--pitch 7680] [--size WxH] [--out fb.ppm] [--twice MS] [--selftest]
-//                 [--scanout MS] [--rate-hz N]
+//                 [--scanout MS] [--rate-hz N] [--flip-test]
 // Geometry (task 028): --w / --h / --pitch / --size win; otherwise rdna3-fb-active-{width,height,pitch} of the
 // RDNA3Graphics service (0.12.1+: the live Stage E mode, else 1920x1080); without them 1920x1080 pitch 7680.
 // --size WxH sets the pitch to W x 4 unless --pitch is given too.
@@ -16,6 +16,11 @@
 //                (the window of rdna3_telemetry --rate-hz).
 // --selftest     the kext's refusals: an empty range, an unaligned range, a range past the slice, a read
 //                over 16 MiB, and a user address of 0 must all be refused; the slice's last 4 bytes must read.
+// --flip-test    task 032, selector 100 (RDNA3_SEL_DCN_FLIP): OTG0 vbl-info, then B primed from A in the kernel (the
+//                picture does not change), flip A -> B -> A at VUPDATE: each flip must latch (pending clears, in use =
+//                the buffer) within 100 ms; latch time and OTG0 line printed; a second flip while one is pending must be
+//                refused (busy), index 2 refused; scanout (selector 98) before and after: 0 underflow, 0 VM fault.
+//                Without root: selector 100 must answer kIOReturnNotPrivileged (PASS line "flip-test: noroot PASS").
 // Prints a summary line: "fb_read: WxH pitch P, N non-black pixels, sha256 ...".
 //
 // Build: clang -std=c11 -O2 -Wall -Wextra -Werror -I.. rdna3_fb_read.c -framework IOKit -framework CoreFoundation \
@@ -31,6 +36,7 @@
 #include <unistd.h>
 
 #include "amd/n48n_abi.h"
+#include "amd/rdna3_fb_abi.h"
 
 #define FB_SIZE (48ull << 20)
 #define CHUNK (16ull << 20)
@@ -146,6 +152,129 @@ static int scanout_watch(uint32_t ms, uint32_t rateHz)
 	return ok ? 0 : 1;
 }
 
+// task 032: selector 100
+static kern_return_t sel100(uint64_t action, uint64_t index, void *out, size_t outSize)
+{
+	const uint64_t in[2] = {action, index};
+	size_t n = outSize;
+	return IOConnectCallMethod(c, RDNA3_SEL_DCN_FLIP, in, 2, NULL, 0, NULL, NULL, out, &n);
+}
+static kern_return_t flip_req(uint32_t action, uint32_t index, struct rdna3_flip_req *q)
+{
+	memset(q, 0, sizeof(*q));
+	return sel100(action, index, q, sizeof(*q));
+}
+static int scan_clean(const char *when)
+{
+	enum { N = 14 };
+	uint64_t o[N];
+	uint32_t n = N;
+	kern_return_t kr = IOConnectCallScalarMethod(c, RDNA3_SEL_SCANOUT, NULL, 0, o, &n);
+	const int under = (o[3] & 0x400) || (o[4] & 0x70000000);
+	printf("flip-test: scanout %s: kr 0x%x state %llu underflow %d VM fault 0x%llx in use 0x%llx_%08llx\n", when, kr,
+	       (unsigned long long)o[0], under, (unsigned long long)o[8], (unsigned long long)(o[10] & 0xffff),
+	       (unsigned long long)o[9]);
+	return !kr && o[0] == 1 && !under && !o[8];
+}
+// one flip to `index`, timed: true if it latched (pending 0 and in use = the buffer) within 100 ms
+static int flip_to(uint32_t index, const char *name)
+{
+	struct rdna3_flip_req q;
+	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+	kern_return_t kr = flip_req(RDNA3_FLIP_TO, index, &q);
+	EXPECT(kr == 0 && q.writes >= 2 && q.writes <= 3 && q.pending == 1 && q.front == index, "flip to %s: kr 0x%x writes %u",
+	       name, kr, q.writes);
+	if (kr)
+		return 0;
+	// a second flip before the latch: refused, 0 writes
+	struct rdna3_flip_req b;
+	kern_return_t kb = flip_req(RDNA3_FLIP_TO, index ^ 1u, &b);
+	int latched = 0;
+	uint64_t us = 0;
+	for (int i = 0; i < 10000; i++) {
+		kr = flip_req(RDNA3_FLIP_QUERY, 0, &q);
+		us = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1000;
+		if (!kr && !q.pending) {
+			latched = 1;
+			break;
+		}
+		if (us > 100000)
+			break;
+		usleep(20);
+	}
+	struct rdna3_vbl_info v;
+	memset(&v, 0, sizeof v);
+	kern_return_t kv = sel100(0, 0, &v, sizeof v);
+	printf("flip-test: -> %s %s after %llu us (in use 0x%llx, request 0x%llx, FLIP_CONTROL 0x%08x); OTG0 line %u of %u "
+	       "(vblank %u..%u); second flip while pending: kr 0x%x\n",
+	       name, latched ? "latched" : "NOT latched", (unsigned long long)us, (unsigned long long)q.inuse_mc,
+	       (unsigned long long)q.request_mc, q.flip_control, kv ? 0 : v.v_pos, v.v_total, v.v_blank_start, v.v_blank_end, kb);
+	EXPECT(kb == kIOReturnBusy || (kb == 0 && latched), "second flip while pending: 0x%x", kb);
+	if (kb == 0) {   // the first had latched already: the second went through; let it latch and put it back
+		usleep(50000);
+		flip_req(RDNA3_FLIP_TO, index, &b);
+		usleep(50000);
+	}
+	EXPECT(latched && q.inuse_mc == q.buf_mc[index] && q.front == index, "%s latched within 100 ms", name);
+	return latched;
+}
+static int flip_test(void)
+{
+	struct rdna3_vbl_info v;
+	memset(&v, 0, sizeof v);
+	kern_return_t kr = sel100(0, 0, &v, sizeof v);
+	if (kr == kIOReturnNotPrivileged) {
+		printf("flip-test: selector 100 refused without root (kr 0x%x)\n", kr);
+		printf("flip-test: noroot %s\n", geteuid() ? "PASS" : "FAIL");
+		return geteuid() ? 0 : 1;
+	}
+	printf("flip-test: vbl-info kr 0x%x: frame %u line %u/%u h %u/%u vblank %u..%u pclk %u kHz %u mHz OTG 0x%08x front %u "
+	       "pending %u flips %llu\n",
+	       kr, v.frame_count, v.v_pos, v.v_total, v.h_pos, v.h_total, v.v_blank_start, v.v_blank_end, v.pclk_khz,
+	       v.refresh_millihz, v.otg_control, v.front, v.pending, (unsigned long long)v.flips);
+	EXPECT(kr == 0 && v.version == RDNA3_FB_ABI_VERSION && v.v_total > 100 && v.h_total > 100 && v.pclk_khz &&
+	           (v.otg_control & 1),
+	       "vbl-info");
+	if (kr)
+		return 1;
+	struct rdna3_vbl_info v2;
+	memset(&v2, 0, sizeof v2);
+	usleep(100000);
+	sel100(0, 0, &v2, sizeof v2);
+	const uint32_t frames = (v2.frame_count - v.frame_count) & 0xffffff;
+	printf("flip-test: %u frames in 100 ms (refresh %u mHz)\n", frames, v.refresh_millihz);
+	EXPECT(frames >= 4 && frames <= 15, "frame counter advances: %u", frames);
+	struct rdna3_flip_req q;
+	kr = flip_req(RDNA3_FLIP_QUERY, 0, &q);
+	printf("flip-test: query kr 0x%x front %u pending %u A 0x%llx B 0x%llx request 0x%llx in use 0x%llx\n", kr, q.front,
+	       q.pending, (unsigned long long)q.buf_mc[0], (unsigned long long)q.buf_mc[1], (unsigned long long)q.request_mc,
+	       (unsigned long long)q.inuse_mc);
+	EXPECT(kr == 0 && q.writes == 0 && q.front == 0 && !q.pending && q.buf_mc[1] == q.buf_mc[0] + (16ull << 20),
+	       "query: A latched, B = A + 16 MiB");
+	if (kr || q.front || q.pending)
+		return 1;
+	kr = flip_req(RDNA3_FLIP_TO, 2, &q);
+	EXPECT(kr == kIOReturnBadArgument && q.writes == 0, "index 2 refused: 0x%x", kr);
+	kr = sel100(9, 0, &q, sizeof q);
+	EXPECT(kr == kIOReturnBadArgument, "action 9 refused: 0x%x", kr);
+	EXPECT(scan_clean("before"), "scanout clean before");
+	kr = flip_req(RDNA3_FLIP_PRIME_B, 0, &q);
+	EXPECT(kr == 0, "prime B: 0x%x", kr);
+	if (kr)
+		return 1;
+	if (flip_to(1, "B")) {
+		usleep(500000);
+		EXPECT(scan_clean("on B"), "scanout clean on B");
+	}
+	flip_to(0, "A");
+	usleep(200000);
+	EXPECT(scan_clean("after"), "scanout clean after");
+	kr = flip_req(RDNA3_FLIP_QUERY, 0, &q);
+	EXPECT(kr == 0 && q.front == 0 && !q.pending && q.inuse_mc == q.buf_mc[0], "back on A");
+	printf("flip-test: %d passed, %d failed -> %s\n", g_pass, g_fail, g_fail ? "FAIL" : "PASS");
+	return g_fail ? 1 : 0;
+}
+
 // task 028: a 32-bit number property of the RDNA3Graphics service (0 = absent)
 static uint32_t reg_u32(const char *key)
 {
@@ -178,7 +307,7 @@ int main(int argc, char **argv)
 	uint32_t w = 0, h = 0, pitch = 0, twice = 0, rateHz = 60;
 	const char *out = NULL;
 	int selftest = 0;
-	int scan = -1;
+	int scan = -1, fliptest = 0;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--w") && i + 1 < argc) w = (uint32_t)atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--h") && i + 1 < argc) h = (uint32_t)atoi(argv[++i]);
@@ -186,6 +315,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
 		else if (!strcmp(argv[i], "--twice") && i + 1 < argc) twice = (uint32_t)atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--selftest")) selftest = 1;
+		else if (!strcmp(argv[i], "--flip-test")) fliptest = 1;
 		else if (!strcmp(argv[i], "--scanout") && i + 1 < argc) scan = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--rate-hz") && i + 1 < argc) rateHz = (uint32_t)atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--size") && i + 1 < argc) {
@@ -199,7 +329,7 @@ int main(int argc, char **argv)
 			h = sh;
 		} else {
 			fprintf(stderr, "usage: %s [--w W] [--h H] [--pitch P] [--size WxH] [--out fb.ppm] [--twice MS] [--selftest] "
-			        "[--scanout MS] [--rate-hz N]\n", argv[0]);
+			        "[--scanout MS] [--rate-hz N] [--flip-test]\n", argv[0]);
 			return 2;
 		}
 	}
@@ -237,6 +367,8 @@ int main(int argc, char **argv)
 		return 1;
 	if (scan >= 0)
 		return scanout_watch((uint32_t)scan, rateHz);
+	if (fliptest)
+		return flip_test();
 	uint8_t *a = malloc(len), *b = twice ? malloc(len) : NULL;
 	if (!a || (twice && !b))
 		return 1;

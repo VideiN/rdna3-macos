@@ -167,6 +167,11 @@ bool readRptrWb(const Queue &q, uint64_t *rptrDw);
 uint64_t readRptrReg(const Queue &q);
 uint64_t readWptrReg(const Queue &q);
 
+// Task 032: the fence dword can land before the u64 RPTR write-back moves (live: fence 0xcafe0001 seen, write-back
+// 0x28 dw while WPTR was 0x40). Poll the write-back until it reaches `want` (dwords): udelay(kRptrWbPollUs) between
+// reads, at most kRptrWbPolls extra reads (2 ms). kOk / kErrTimeout / kErrMem; *rptr = last value, *polls = extra reads.
+constexpr uint32_t kRptrWbPolls = 200, kRptrWbPollUs = 10;
+int waitRptrWb(const Queue &q, uint64_t want, uint64_t *rptr, uint32_t *polls);
 // Poll a VRAM dword until == expect: udelay(10) for the first 1 ms, then mdelay(1). waitedUs = time spent.
 int pollDword(const Queue &q, uint64_t off, uint32_t expect, uint32_t timeoutUs, uint32_t *val, uint32_t *waitedUs);
 

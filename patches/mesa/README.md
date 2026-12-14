@@ -16,6 +16,10 @@ Apply in order, with `git am`:
 4. `0020-radv-darwin-no-vram-roundup.patch`: on Darwin, `ac_fill_memory_info` takes the kext's VRAM size as is
    instead of rounding it up to 256 MiB (`fix_vram_size`), which had invented a 144 MiB non-visible DEVICE_LOCAL heap
    on top of RDNA3Graphics' 880 MiB.
+5. `0021-radv-darwin-fall-back-to-the-NMXAccel-proxy-for-RDNA3Graphics.patch`: a process that cannot open
+   `RDNA3Graphics` (a sandbox admitting only `IOAccelerator`, e.g. WebKit's GPU process) falls back to
+   VermilionAccel's `'N48N'` proxy (`NMXAccel`, accel patch 0013) unless the kext answered ExclusiveAccess;
+   `RADV_DARWIN_PROXY=1` forces it. One stderr line names the proxy path whenever it is taken.
 
 ```
 git init mesa && cd mesa
@@ -28,4 +32,4 @@ Build (macOS x86_64; meson >= 1.4, Python >= 3.10 with mako / pyyaml / markupsaf
 glslangValidator): Vermilion `scripts/build/radv.sh` options (`-Dvulkan-drivers=amd -Dllvm=disabled
 -Dgallium-drivers= -Dplatforms= ...`), `ninja src/amd/vulkan/libvulkan_radeon.dylib`, `codesign -fs -`.
 
-License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0020; see `THIRD_PARTY_NOTICES.md`).
+License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0021; see `THIRD_PARTY_NOTICES.md`).

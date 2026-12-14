@@ -69,6 +69,9 @@ struct Sim {
 	uint32_t trapCtx = 0;
 	unsigned badPkt = 0, shadowMismatch = 0, tmrTouched = 0;
 	uint64_t rptrBytes = 0;
+	unsigned wbDelayReads = 0;           // task 032: the RPTR write-back lands only after this many reads of it
+	unsigned wbCountdown = 0;
+	uint64_t wbPending = 0, wbOff = ~0ull;
 
 	uint32_t rd32(uint64_t off) const { uint32_t v; std::memcpy(&v, &vram[off], 4); return v; }
 	void wr32(uint64_t off, uint32_t v) { std::memcpy(&vram[off], &v, 4); }
@@ -121,8 +124,14 @@ struct Sim {
 		}
 		rptrBytes = rp * 4;
 		const uint64_t rwb = ((uint64_t)reg[r.rbRptrAddrHi] << 32 | reg[r.rbRptrAddrLo]) - kFb;
-		wr32(rwb, (uint32_t)rptrBytes);
-		wr32(rwb + 4, (uint32_t)(rptrBytes >> 32));
+		if (wbDelayReads) {   // the fence is already in memory; the write-back follows later
+			wbPending = rptrBytes;
+			wbOff = rwb;
+			wbCountdown = wbDelayReads;
+		} else {
+			wr32(rwb, (uint32_t)rptrBytes);
+			wr32(rwb + 4, (uint32_t)(rptrBytes >> 32));
+		}
 		reg[r.rbRptr] = (uint32_t)rptrBytes;
 		reg[r.rbRptrHi] = (uint32_t)(rptrBytes >> 32);
 	}
@@ -154,6 +163,10 @@ static bool m_read(void *c, uint64_t off, void *dst, uint32_t len)
 {
 	Sim *s = static_cast<Sim *>(c);
 	if (off + len > s->vram.size()) return false;
+	if (s->wbCountdown && off <= s->wbOff && s->wbOff < off + len && --s->wbCountdown == 0) {
+		s->wr32(s->wbOff, (uint32_t)s->wbPending);
+		s->wr32(s->wbOff + 4, (uint32_t)(s->wbPending >> 32));
+	}
 	std::memcpy(dst, &s->vram[off], len);
 	return true;
 }
@@ -515,8 +528,52 @@ static void test_gfxhub()
 	}
 }
 
+// Task 032: step A's fence arrives before the RPTR write-back. waitRptrWb polls (<= 200 x 10 us) instead of failing.
+static void test_rptr_wb_race()
+{
+	for (unsigned delay : {1u, 2u, 50u, 201u, 202u, 500u}) {
+		Sim s;
+		hwDefaults(s);
+		Queue q = queueOf(s);
+		ResumeResult rr{};
+		CHECK(resume(q, &rr) == kOk);
+		s.wbDelayReads = delay;
+		s.wr32(regs::kSdmaFenceVramOffset, 0);
+		uint32_t pk[16], n = 0;
+		int st = -1;
+		pk[n++] = nopHeader(0);
+		n += buildFence(q.l, pk + n, kFb + regs::kSdmaFenceVramOffset, regs::kSdmaFenceNop, &st);
+		SubmitInfo si{};
+		CHECK(submit(q, pk, n, &si) == kOk);
+		uint32_t v = 0, waited = 0;
+		CHECK(pollDword(q, regs::kSdmaFenceVramOffset, regs::kSdmaFenceNop, 1000, &v, &waited) == kOk);
+		uint64_t rp = 99;
+		uint32_t polls = 999;
+		const int w = waitRptrWb(q, q.wptr, &rp, &polls);
+		// the first read is the delay-th read of the write-back when delay == 1; delay - 1 extra polls otherwise
+		if (delay - 1 <= kRptrWbPolls) {
+			CHECK(w == kOk && rp == q.wptr && polls == delay - 1);
+		} else {
+			CHECK(w == kErrTimeout && rp == 0 && polls == kRptrWbPolls);   // 2 ms, then the caller fails step A
+		}
+	}
+	{   // no lag: 0 extra polls; a refused read: kErrMem
+		Sim s;
+		hwDefaults(s);
+		Queue q = queueOf(s);
+		ResumeResult rr{};
+		CHECK(resume(q, &rr) == kOk);
+		uint64_t rp = 1;
+		uint32_t polls = 1;
+		CHECK(waitRptrWb(q, 0, &rp, &polls) == kOk && rp == 0 && polls == 0);
+		q.l.rptrWbOff = s.vram.size();
+		CHECK(waitRptrWb(q, 0, &rp, &polls) == kErrMem);
+	}
+}
+
 int main()
 {
+	test_rptr_wb_race();
 	test_packets();
 	test_resume_sequence();
 	test_nop_fence_copy_trap();

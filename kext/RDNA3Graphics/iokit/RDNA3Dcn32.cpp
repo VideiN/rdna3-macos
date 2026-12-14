@@ -974,6 +974,7 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 					scanAux_ = static_cast<unsigned>(e);
 					scanLive_ = true;
 					st = "live";
+					flipStart();   // task 032: HUBP0 on A, B inside the aperture -> PhxAMDFB / selector 100 may flip
 				} else if (const char *r = scanRefused(rc)) {
 					st = r;
 				} else {
@@ -1143,7 +1144,8 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 
 void RDNA3Graphics::dcnScanoutOff(const char *why)
 {
-	vcnStop(why);   // task 031 (answer Q2): VCN drained, stop_dpg, PowerDownVcn(0) first
+	flipStop(why);  // task 032 (answer Q3): HUBP0 back on A before anything else, and no flip after this
+	vcnStop(why);   // task 031 (answer Q2): VCN drained, stop_dpg, PowerDownVcn(0) next
 	lpStop(why);    // task 030: low-power watchdog drained, stutter forced off, FCLK switch off, UCLK / FCLK re-pinned
 	dpwStop(why);   // task 029 (D2): the watch timer cancelled and drained before anything is torn down
 	if (!scanLive_ || !scanRep_ || !dcnRegs_) {

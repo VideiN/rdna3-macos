@@ -29,7 +29,7 @@ Source: the Vermilion project, `src/vermilion-boot` and `tools/phxctl` (MIT part
 | `kext/RDNA3Graphics/amd/dcn32_dpwatch.{hpp,cpp}`, `tools/test_dcn_watch.inc`, `iokit/RDNA3Dcn32.cpp` (`dpw*`) | `src/vermilion-boot/PhxDpWatch.h`, `PhxDpbFix.h` | adapted: task 029 D2 — the read-only DIG / DP / HPD watch registers and field bits, the STUCK rule (HPD >= 1 s, stream ENABLE 1 / STATUS 0 >= 500 ms), fifo-err episodes, and the stream re-enable with steer / DIG FIFO reset as allow-listed read-modify-writes, parameterised by the live connector |
 | `kext/RDNA3Graphics/amd/dcn32_lowpower.{hpp,cpp}`, `amd/smu13_dal.{hpp,cpp}` (task 030 watermarks / FCLK switch), `amd/smu13.{hpp,cpp}` (`sendUnpin` / `sendRepin`), `iokit/RDNA3LowPower.cpp`, `tools/test_dcn_lowpower.inc` | `tools/phxctl/b15_boot.sh`, `dalwm.sh`, `uclk.sh`, `dal.sh` | adapted: task 030 — the b15 low-power recipe order (DET0 9, DAL watermarks table, ARB_DRAM_STATE stutter allow 0x1000, UCLK unpin, SetFclkSwitchAllow 1) and its mitigation (stutter forced off, switch disallowed, re-pin); re-pins to our Stage R boot pins and also unpins FCLK, which we pin |
 | `kext/RDNA3Graphics/amd/vcn4.{hpp,cpp}`, `amd/mmhub3.{hpp,cpp}`, `iokit/RDNA3Vcn4.cpp`, `tools/rdna3_vcn_test.c` | `tools/phxctl/vcn_up.sh`, `vcn_m1_gen.py` (`vcn0_layout.txt`), `mmhub.c`, `submit_test.c` | adapted: task 031 — the VCN0 bring-up order (LOAD_IP_FW VCN, PowerUpVcn 0, POWER_STATUS anti-hang / PG mode, LOAD_IP_FW VCN0_RAM, ring setup), the 27-entry indirect SRAM list and area layout, the unified-ring frame (IB, FENCE, TRAP, END, NOP padding) and the MMHUB enable values; without Vermilion's ENG*_SEM accesses, its system-memory dummy page and its fixed GB_ADDR_CONFIG |
-| `tools/autoboot/rdna3boot.sh`, `tools/autoboot/local.rdna3boot.plist`, `tools/autoboot/test_rdna3boot.sh` | `tools/phxctl/phxboot-navi31.sh` (the login-window guard `b21_on` / `b21_off`, the TERM-interruptible `nap`, the allow-list DENY entries, the arm order and the one-restart rule), `tools/phxctl/local.phxboot.plist.in` | adapted: task 028 unattended desktop bring-up — the SHOWFULLNAME save / set / restore around the one WindowServer restart (defaults first, the plist on disk when cfprefsd is gone), the `debug.phxagdc` → `nvaccel_iop` → `nvaccelfb` arm sequence with the AGDC read-back, and the env-overridable paths that let a shim harness test every path; the kill switches, the pending / failure markers (no reboot ever) and the verify window are ours |
+| `tools/autoboot/rdna3boot.sh`, `tools/autoboot/local.rdna3boot.plist`, `tools/autoboot/test_rdna3boot.sh` | `tools/phxctl/phxboot-navi31.sh` (the login-window guard `b21_on` / `b21_off`, the TERM-interruptible `nap`, the allow-list DENY entries, the arm order and the one-restart rule), `tools/phxctl/local.phxboot.plist.in` | adapted: task 028 unattended desktop bring-up — the SHOWFULLNAME save / set / restore around the one WindowServer restart (defaults first, the plist on disk when cfprefsd is gone), the `debug.phxagdc` → `nvaccel_iop` → `nvaccelfb` arm sequence with the AGDC read-back, and the env-overridable paths that let a shim harness test every path; the kill switches, the pending / failure markers (no reboot ever) and the verify window are ours, as is the task 032 clean session handoff rule (a WindowServer that exits with no new `.ips` and is respawned within 15 s, `iop_ok` advancing after it) |
 
 Not used in the kext, by design: the PolyForm-Noncommercial parts (`src/vermilion-accel`, `src/metal-plugin`,
 `nvrm_surfshare_abi.h`) and the LGPL `src/translator`. They are referenced from `userland/` below, not copied.
@@ -79,6 +79,7 @@ full AMD MIT notice is in `LICENSES/MIT-AMD.txt` (Copyright Advanced Micro Devic
 | `kext/RDNA3Graphics/amd/smu13_dal.{hpp,cpp}`, `amd/dcn32_scanout.{hpp,cpp}` (task 027: 2-ppc, DET0, QHD policies, `dml*` helpers, `ttuReason`), `iokit/RDNA3Dcn32.cpp` | `display/dc/clk_mgr/dcn32/dcn32_clk_mgr_smu_msg.c` (`dcn32_smu_send_msg_with_param`, `dcn32_smu_set_hard_min_by_freq`), `dc/clk_mgr/dcn32/dcn32_clk_mgr.c`, `dalsmc.h`, `dc/dml/dcn32/dcn32_fpu.c`, `dc/dml/dcn32/display_mode_vba_util_32.c`, `dc/dml/dcn32/display_rq_dlg_calc_32.c`, `dc/hwss/dcn32/dcn32_hwseq.c` (`enable_dp_dig_pixel_rate_div_policy`, K1 / K2), `dc/hubbub/dcn32/dcn32_hubbub.c` (`dcn32_program_det_size`, `dcn32_wait_for_det_apply`), `dc/dio/dcn32/dcn32_dio_stream_encoder.c`, `dc/dccg/dcn32/dcn32_dccg.c` (DENTIST DID table) | task 027 QHD 120 Hz: the DAL `SetHardMinByFreq` protocol and argument encoding, the DENTIST divider grid, the DML32 VUPDATE / VREADY / DST_AFTER_SCALER / deep-sleep formulas, the two-pixels-per-clock DP SST policy, the DET0 program-then-wait order, register field masks |
 | `kext/RDNA3Graphics/amd/gfx11_recover.{hpp,cpp}`, `amd/dcn32_dpwatch.{hpp,cpp}`, `amd/smu13_dal.{hpp,cpp}` (task 029 `releaseBoth`) | `amdgpu/amdgpu_ring.c` (`amdgpu_ring_soft_recovery`), `amdgpu/amdgpu_job.c` (`amdgpu_job_timedout`: the timed-out job's `vmid` as the kill target), `amdgpu/gfx_v11_0.c` (`gfx_v11_0_ring_soft_recovery`), `amdgpu/gmc_v11_0.c` (`gmc_v11_0_process_interrupt`), `include/asic_reg/gc/gc_11_0_0_{offset,sh_mask}.h`, `dc/dio/dcn10/dcn10_stream_encoder.c` (`enc1_stream_encoder_dp_blank`), `dc/dio/dcn32/dcn32_dio_stream_encoder.c` (`enc32_stream_encoder_dp_unblank`, `enc32_reset_fifo`), `dcn_3_2_0_{offset,sh_mask}.h`, `dcn32_clk_mgr.c` (hard-minimum release to 0) | task 029: the soft-recovery SQ_CMD value and retry bound, the job-VMID target without a latched fault, the protection-fault status clear, the DP stream blank / FIFO reset / unblank order, register offsets and field masks |
 | `kext/RDNA3Graphics/amd/smu13_dal.{hpp,cpp}` (task 030), `amd/dcn32_lowpower.{hpp,cpp}`, `amd/smu13.{hpp,cpp}` (`isUnpinAllowed`) | `dc/clk_mgr/dcn32/dcn32_clk_mgr.c` (`dcn32_notify_wm_ranges`, `dcn32_set_hard_min_memclk` / FCLK hard minimum 0), `dc/clk_mgr/dcn32/dcn32_clk_mgr_smu_msg.c`, `dc/dm/dalsmc.h` (message ids 0x05 / 0x06 / 0x08 / 0x11), `pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_0.h` / `dcn32_smu13_driver_if.h` (`WatermarksExternal_t`, `TABLE_WATERMARKS` 2), `dc/dml/dcn32/dcn32_fpu.c` (watermark set rows / flags), `dc/hubbub/dcn32/dcn32_hubbub.c` (`ARB_DRAM_STATE_CNTL` allow-self-refresh bits), `dc/optc` / `dc/hubp` underflow status fields | task 030: the DAL message ids and argument meaning, the watermarks table layout (28 dwords: rows {WmSetting, Flags} and the high / low / TransferTableDram2Smu(2) order), the UCLK / FCLK hard-minimum 0 unpin, the stutter allow / force-off values and underflow sticky / clear bits |
+| `kext/RDNA3Graphics/amd/dcn32_flip.{hpp,cpp}`, `iokit/RDNA3DcnFlip.cpp`, `amd/rdna3_fb_abi.h`, `tools/test_dcn_flip.inc`, `tools/rdna3_fb_read.c` (`--flip-test`) | `display/dc/hubp/dcn20/dcn20_hubp.c` (`hubp2_program_surface_flip_and_addr`: FLIP_TYPE, then the HIGH and LOW primary address halves, the LOW write arming the latch; `hubp2_is_flip_pending`: FLIP_PENDING or EARLIEST_INUSE != the requested address), `dc/optc/dcn10/dcn10_optc.c` (`optc1_get_position`, `optc1_get_crtc_scanoutpos`), headers `dcn_3_2_0_{offset,sh_mask}.h` | task 032: the HUBP0 A/B flip sequence and its pending test, the OTG0 position / vblank / frame-count fields of the VBL snapshot; the A/B layout in our 48 MiB slice, the refusal rules, the flip-home on teardown and the `rdna3-dcn-*` platform functions are ours. No code from Vermilion `phxfb.cpp` (PolyForm) |
 
 ## RedNavi and RX4Darwin (BSD-3-Clause) — method credit only, no code
 
@@ -155,7 +156,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Mesa RADV Darwin patches (MIT, as Mesa)
 
-`patches/mesa/0018`, `0019` and `0020` (rdna3-macos, MIT) apply on top of Mesa `f5cb8ee0` plus Vermilion's
+`patches/mesa/0018`..`0021` (rdna3-macos, MIT) apply on top of Mesa `f5cb8ee0` plus Vermilion's
 `patches/mesa/0001..0017`, which this repository references but does not copy. Those 17 patches are MIT, as Mesa:
 `0001..0009` are Cobalt64's Navi48-MacOS RADV Darwin backend (`LICENSES/MIT-Cobalt64.txt`; the same work is in
 `twhippp/7000-macos` `mesa-patches/`), `0010..0017` are Vermilion's (`LICENSES/MIT-Vermilion.txt`). The Mesa tree and
@@ -198,7 +199,7 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 NullMoth Systems' `IOGraphicsAccelerator2` subclass with Vermilion's AMD changes, PolyForm-Noncommercial-1.0.0
 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`, `userland/accel-kext/LICENSE.PolyForm-NC`). Noncommercial use only. It
 also includes four MIT headers of Vermilion `src/vermilion-boot` (`PhxDdc.h`, `PhxEdid.h`, `PhxGamma.h`,
-`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0009`, `0011`, `0012` are rdna3-macos changes
+`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0009`, `0011`..`0014` are rdna3-macos changes
 to that source (`0010` was withdrawn in task 028):
 - the headless `Info.plist`;
 - no `PhxDisplay` nub;
@@ -209,12 +210,17 @@ to that source (`0010` was withdrawn in task 028):
   synthetic "RDNA3 Virtual" EDID and no DCN access, `NMXHeadlessVram` kept as the VRAM provider,
   `debug.nmxaccel_headless = 0`;
 - under `NMX_FB`, task 028 (0011, 0012): the mode RDNA3Graphics scans out (`rdna3-fb-active-*`) and the monitor's EDID
-  (`rdna3-fb-edid`) instead of the fixed 1920×1080 virtual panel and its synthetic EDID (each falls back to them).
+  (`rdna3-fb-edid`) instead of the fixed 1920×1080 virtual panel and its synthetic EDID (each falls back to them);
+- under `NMX_FB`, task 032 (0013, 0014): the `'N48N'` proxy again, now of RDNA3Graphics (100 ms wait); `PhxAMDFB`'s
+  head-0 VBL tick locked to OTG0 and an opt-in A/B flip, both through RDNA3Graphics' `rdna3-dcn-vbl-info` /
+  `rdna3-dcn-flip` platform functions. 0014 adds `accel/rdna3_fb_abi.h`, a verbatim copy of our MIT
+  `kext/RDNA3Graphics/amd/rdna3_fb_abi.h`; it stays MIT inside the patch.
 
 They are distributed under the same PolyForm Noncommercial license with the Required Notice. Built against
 MacKernelSDK (acidanthera, `3f750085caa17ec3a7880f11c11bf4f48cd6a164`, BSD-3-Clause / APSL headers, not copied). The
-built kext is not committed. `userland/accel-kext/install_qhd120_accel.sh` (task 028, MIT) only copies a built bundle into
-`/Library/Extensions` and runs `kmutil`; it contains none of that code.
+built kext is not committed. `userland/accel-kext/install_qhd120_accel.sh` (task 028, MIT) and `install_v3_accel.sh` (task 032, MIT) only copy a
+built bundle into `/Library/Extensions` (and, for v3, the built RADV dylib over its installed copies) and run `kmutil` /
+`codesign`; they contain none of that code.
 
 `kext/RDNA3Graphics/tools/kc_extract.py` (MIT, ours) reads Apple's kernel collections and the kext's own source to
 check vtable layouts; it copies nothing. `kext/RDNA3Graphics/tools/metaltest.m` and `rdna3_metal3d_test.m` (MIT, ours)

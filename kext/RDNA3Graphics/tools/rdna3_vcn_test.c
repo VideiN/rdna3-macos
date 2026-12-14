@@ -7,7 +7,7 @@
 // the unified-queue IB are Linux amdgpu_vcn.c's (amdgpu_vcn_dec_get_create_msg / _destroy_msg /
 // amdgpu_vcn_dec_sw_send_msg + amdgpu_vcn_unified_ring_ib_header, MIT), as the kext's own IB test uses them.
 //
-//   1  HELLO / QUERYINFO: kext build 1500, PHXN_INFO_VCN set
+//   1  HELLO / QUERYINFO: kext build >= 1500 (VCN since 0.15.0), PHXN_INFO_VCN set
 //   2  a VRAM BO at VA 0x100200000 holding the decode create message (handle 2), the destroy message and their IBs;
 //      SUBMIT ip_type 7 (create), SUBMIT ip_type 7 (destroy), WAITSEQ on the second: pending 0
 //   3  the same on a GTT BO (the MMHUB walks system pages too)
@@ -78,7 +78,7 @@ static int open_conn(void)
 		return -1;
 	}
 	printf("HELLO: kext build %llu\n", (unsigned long long)hout[1]);
-	EXPECT(hout[1] == 1500, "kext build %llu", (unsigned long long)hout[1]);
+	EXPECT(hout[1] >= 1500, "kext build %llu", (unsigned long long)hout[1]);
 	return 0;
 }
 

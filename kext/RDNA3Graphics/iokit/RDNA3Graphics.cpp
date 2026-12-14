@@ -232,6 +232,13 @@ void RDNA3Graphics::stop(IOService *provider)
 		vcnProps_ = false;
 		removeProperty("RDNA3Vcn4");
 	}
+	if (flipLock_) {   // task 032: flipStop() ran first in dcnStop() -> dcnScanoutOff(); no flip can follow
+		removeProperty("RDNA3DcnFlip");
+		IOLock *l = flipLock_;
+		IOLockLock(l);
+		flipLive_ = false;
+		IOLockUnlock(l);
+	}
 	if (dpwProps_) {   // task 029 (D2): the watch was stopped by dcnStop() above
 		dpwProps_ = false;
 		removeProperty("RDNA3DcnWatch");
@@ -319,6 +326,10 @@ void RDNA3Graphics::free()
 	if (gran_) {
 		IOFree(gran_, sizeof(*gran_));
 		gran_ = nullptr;
+	}
+	if (flipLock_) {   // task 032
+		IOLockFree(flipLock_);
+		flipLock_ = nullptr;
 	}
 	if (gpuLock_) {
 		IOLockFree(gpuLock_);
@@ -2284,6 +2295,7 @@ void RDNA3Graphics::runSdma6()
 	uint32_t mismatch = 0, firstBad = 0xFFFFFFFFu, dstNonZero = 0, trapWaitMs = 0;
 	SInt32 trapBefore = 0, trapAfter = 0;
 	uint64_t rptrBefore = 0, rptrAfterA = 0, rptrAfter = 0, wptrAfter = 0, rptrWbA = 0, rptrWbB = 0;
+	uint32_t wbPollsA = 0, wbPollsB = 0;   // task 032: extra RPTR write-back polls after each fence
 	uint32_t statusAfter = 0, statusFinal = 0;
 	int stA = sdma6::kErrArgs, stB = sdma6::kErrArgs;
 	uint32_t *buf = nullptr;
@@ -2401,9 +2413,16 @@ void RDNA3Graphics::runSdma6()
 		if (stA == sdma6::kOk)
 			stA = sdma6::pollDword(sdmaQ_, regs::kSdmaFenceVramOffset, regs::kSdmaFenceNop, regs::kSdmaFenceTimeoutUs,
 			                       &nopVal, &nopWait);
+		// task 032: the fence can land one write-back tick before the RPTR write-back (live: wb 0x28 vs WPTR 0x40)
+		if (stA == sdma6::kOk && nopVal == regs::kSdmaFenceNop)
+			sdma6::waitRptrWb(sdmaQ_, sdmaQ_.wptr, &rptrWbA, &wbPollsA);
+		else
+			sdma6::readRptrWb(sdmaQ_, &rptrWbA);
 		rptrAfterA = sdma6::readRptrReg(sdmaQ_);
-		sdma6::readRptrWb(sdmaQ_, &rptrWbA);
 		faultAfterA = rreg32(faultDw);
+		if (wbPollsA)
+			LOG("sdma6: step A RPTR write-back reached WPTR 0x%llx after %u extra polls (%u us)", sdmaQ_.wptr,
+			    wbPollsA, wbPollsA * sdma6::kRptrWbPollUs);
 		// sdma_v6_0_ring_get_rptr(): the u64 write-back (bytes >> 2) must reach the committed wptr
 		nopOk = stA == sdma6::kOk && nopVal == regs::kSdmaFenceNop && rptrWbA == sdmaQ_.wptr &&
 		        rptrAfterA > rptrBefore && faultAfterA == 0;
@@ -2481,9 +2500,15 @@ void RDNA3Graphics::runSdma6()
 	} else {
 		mismatch = bufDw;
 	}
+	if (copyOk)
+		sdma6::waitRptrWb(sdmaQ_, sdmaQ_.wptr, &rptrWbB, &wbPollsB);   // task 032: the same race as step A
+	else
+		sdma6::readRptrWb(sdmaQ_, &rptrWbB);
+	if (wbPollsB)
+		LOG("sdma6: step B RPTR write-back reached WPTR 0x%llx after %u extra polls (%u us)", sdmaQ_.wptr, wbPollsB,
+		    wbPollsB * sdma6::kRptrWbPollUs);
 	rptrAfter = sdma6::readRptrReg(sdmaQ_);
 	wptrAfter = sdma6::readWptrReg(sdmaQ_);
-	sdma6::readRptrWb(sdmaQ_, &rptrWbB);
 	statusAfter = rreg32(sdmaQ_.r.statusReg);
 	LOG("sdma6: step B %s fence 0x%08x after %u us, %u mismatched dwords (first %u), crc src 0x%08x dst 0x%08x, trap "
 	    "%d -> %d after %u ms, RPTR 0x%llx WPTR 0x%llx STATUS 0x%08x fault 0x%08x",
@@ -2571,6 +2596,8 @@ publish:
 	dictNum(d, "wptr_after", wptrAfter, 64);
 	dictNum(d, "rptr_wb_dw_after_nop", rptrWbA, 64);
 	dictNum(d, "rptr_wb_dw_after", rptrWbB, 64);
+	dictNum(d, "rptr_wb_polls_nop", wbPollsA, 32);   // task 032: extra 10 us polls before the write-back reached WPTR
+	dictNum(d, "rptr_wb_polls_copy", wbPollsB, 32);
 	dictNum(d, "wptr_dw", sdmaQ_.wptr, 64);
 	dictHex(d, "status_after", statusAfter);
 	dictHex(d, "status_final", statusFinal);

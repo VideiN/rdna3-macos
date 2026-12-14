@@ -39,6 +39,8 @@ OID_WAIT=${RDNA3BOOT_OID_WAIT:-15}         # s for debug.phxagdc (registered at 
 AGDC_WAIT=${RDNA3BOOT_AGDC_WAIT:-15}       # s for debug.phxagdc to read 1 (the AGDC arms asynchronously)
 VERIFY_WAIT=${RDNA3BOOT_VERIFY_WAIT:-30}   # s to verify the restarted WindowServer
 STABLE=${RDNA3BOOT_STABLE:-5}              # s the restarted WindowServer must keep its pid
+HANDOFF_WAIT=${RDNA3BOOT_HANDOFF_WAIT:-15} # s for launchd to respawn a WindowServer that exited cleanly (task 032)
+MAX_HANDOFFS=2                             # clean exits + respawns tolerated in one verify window
 RESIDENT=${RDNA3BOOT_RESIDENT:-1}          # 0: exit after the verdict (tests)
 KILLSW="-rdna3-noautoboot -phxfboff -rdna3-nofb -rdna3-noaccel"
 
@@ -243,14 +245,28 @@ else
 fi
 
 # ---- 8. verify
+# Task 032 (030 finding #1): after the restart, loginwindow's auth / logout cycle can end the new WindowServer's
+# session; it exits cleanly ("Session workspace exited", no .ips) and launchd starts another within seconds. Such a
+# clean session handoff is not a crash: a pid change or a gap with NO new WindowServer .ips is waited out (up to
+# HANDOFF_WAIT s for the respawn), and the respawned WindowServer must then keep its pid STABLE s with
+# debug.nvaccel_iop_ok advancing after the handoff. A pid change with a new .ips stays a crash.
 cur=""
 since=0
 crashes=0
+handoffs=0
+gap=-1
 iopf=0
 iopl=0
 adv=0
 t=0
-while [ $t -lt "$VERIFY_WAIT" ]; do
+deadline=$VERIFY_WAIT
+handoff_at() {   # $1 = t: one clean handoff; iop_ok must advance again from here, the window grows to fit it
+	handoffs=$((handoffs + 1))
+	iopf=$iopl
+	adv=0
+	[ $(($1 + HANDOFF_WAIT + STABLE + 1)) -gt "$deadline" ] && deadline=$(($1 + HANDOFF_WAIT + STABLE + 1))
+}
+while [ $t -lt "$deadline" ]; do
 	nap 1
 	t=$((t + 1))
 	p=$(wspid)
@@ -260,11 +276,24 @@ while [ $t -lt "$VERIFY_WAIT" ]; do
 			since=$t
 			log "WindowServer pid $p after ${t}s"
 		elif [ "$p" != "$cur" ]; then
-			crashes=$((crashes + 1))
-			log "WindowServer pid $cur -> $p at ${t}s: counted as a crash"
+			if [ "$(ips_new)" -eq 0 ] && [ $handoffs -lt $MAX_HANDOFFS ]; then
+				handoff_at $t
+				log "WindowServer pid $cur -> $p at ${t}s with no new .ips: a clean session handoff (launchd respawn), not a crash"
+			else
+				crashes=$((crashes + 1))
+				log "WindowServer pid $cur -> $p at ${t}s: counted as a crash"
+			fi
 			cur=$p
 			since=$t
 		fi
+		gap=-1
+	elif [ -n "$cur" ] && [ -z "$p" ]; then
+		if [ $gap -lt 0 ]; then
+			gap=$t
+			log "WindowServer pid $cur gone at ${t}s: waiting up to ${HANDOFF_WAIT}s for launchd's respawn"
+			[ $((t + HANDOFF_WAIT + STABLE + 1)) -gt "$deadline" ] && deadline=$((t + HANDOFF_WAIT + STABLE + 1))
+		fi
+		[ $((t - gap)) -ge "$HANDOFF_WAIT" ] && break
 	fi
 	iop=$(num "$(sysn debug.nvaccel_iop_ok)")
 	if [ "$iop" -gt 0 ]; then
@@ -272,17 +301,19 @@ while [ $t -lt "$VERIFY_WAIT" ]; do
 		[ "$iop" -gt "$iopf" ] && adv=1
 		iopl=$iop
 	fi
-	if [ -n "$cur" ] && [ $((t - since)) -ge "$STABLE" ] && [ "$adv" = 1 ] && [ $crashes = 0 ]; then break; fi
+	if [ -n "$cur" ] && [ "$p" = "$cur" ] && [ $((t - since)) -ge "$STABLE" ] && [ "$adv" = 1 ] && [ $crashes = 0 ]; then break; fi
 done
 p=$(wspid)
 n=$(ips_new)
-log "verify after ${t}s: WindowServer ${p:-none} (stable since ${since}s), crashes $crashes, new WindowServer .ips $n, debug.nvaccel_iop_ok $iopf -> $iopl (advanced $adv)"
+log "verify after ${t}s: WindowServer ${p:-none} (stable since ${since}s), crashes $crashes, clean handoffs $handoffs, new WindowServer .ips $n, debug.nvaccel_iop_ok $iopf -> $iopl (advanced $adv)"
 [ -n "$cur" ] || finish_fail "no WindowServer came back after the restart"
+[ -n "$p" ] || finish_fail "WindowServer pid $cur -> none: no respawn within ${HANDOFF_WAIT}s"
 [ "$p" = "$cur" ] || finish_fail "WindowServer pid $cur -> ${p:-none} at the end of the verify window"
 [ $((t - since)) -ge "$STABLE" ] || finish_fail "WindowServer did not keep its pid for ${STABLE}s"
 [ $crashes = 0 ] || finish_fail "WindowServer crashed $crashes time(s) after the restart"
 [ "$n" -eq 0 ] || finish_fail "$n new WindowServer .ips after the restart"
 [ "$iopl" -gt 0 ] || finish_fail "debug.nvaccel_iop_ok stayed 0: no frame reached the panel"
+[ $handoffs = 0 ] || [ "$adv" = 1 ] || finish_fail "debug.nvaccel_iop_ok did not advance after the session handoff"
 [ "$adv" = 1 ] || log "note: debug.nvaccel_iop_ok did not advance in ${t}s (a static screen?)"
 
 # ---- 9. success: stay resident for the shutdown TERM
@@ -290,6 +321,7 @@ trap on_term_resident TERM
 rm -f "$PENDING"
 OWN_PENDING=0
 sync
+[ $handoffs = 0 ] || log "verify: $handoffs clean session handoff(s) waited out (no .ips, iop_ok advanced after)"
 log "SUCCESS (iop_ok=$iopl, WindowServer $p, restarted $RESTARTED)"
 [ "$RESIDENT" = 1 ] || exit 0
 while :; do nap 3600; done

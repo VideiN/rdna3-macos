@@ -1,0 +1,78 @@
+From 3242f17feccb3a34eb3cecd7378c059264ca0f56 Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Tue, 15 Dec 2026 03:43:29 +0900
+Subject: [PATCH] radv/darwin: fall back to the NMXAccel proxy for
+ RDNA3Graphics
+
+A sandbox that admits only IOAccelerator connections (WebKit's GPU
+process) cannot open RDNA3Graphics, and the 'N48N' proxy fallback was
+limited to PhxBringup. VermilionAccel's NMX_FB build (rdna3-macos task
+032, patch 0013) proxies RDNA3Graphics now, so the fallback applies to
+both classes: when the service is not visible or the open fails with
+anything but ExclusiveAccess (RDNA3Graphics' own answer), RADV opens
+NMXAccel's proxy, which takes BO_CREATE / BO_IMPORT_HOST as 15 / 16.
+RADV_DARWIN_PROXY=1 forces the proxy for RDNA3Graphics too, and one line
+on stderr names the proxy path whenever it is taken.
+
+SPDX-License-Identifier: MIT
+---
+ src/amd/common/darwin/ac_darwin_iokit.c | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_iokit.c b/src/amd/common/darwin/ac_darwin_iokit.c
+index 57e37d6..9c7d6f1 100644
+--- a/src/amd/common/darwin/ac_darwin_iokit.c
++++ b/src/amd/common/darwin/ac_darwin_iokit.c
+@@ -79,11 +79,14 @@ int
+ acd_kext_open_iokit(struct acd_kext **out)
+ {
+    const char *svc_class = acd_kext_service_class(); /* G6: Navi48Bringup unless the bundle chose the accelerator */
++   /* PhxBringup and RDNA3Graphics (VermilionAccel's NMX_FB build, rdna3-macos task 032) both sit behind the
++    * accelerator's 'N48N' proxy */
++   const bool can_proxy = !strcmp(svc_class, ACD_SERVICE_PHOENIX) || !strcmp(svc_class, ACD_SERVICE_RDNA3);
+    /* RADV_DARWIN_PROXY=1: straight to the accelerator's proxy (tests the sandboxed path outside a sandbox) */
+    const char *force = getenv("RADV_DARWIN_PROXY");
+-   io_service_t svc = force && force[0] == '1' && !strcmp(svc_class, ACD_SERVICE_PHOENIX)
+-                         ? 0 : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(svc_class));
+-   if (!svc && strcmp(svc_class, ACD_SERVICE_PHOENIX)) {
++   const bool forced = force && force[0] == '1' && can_proxy;
++   io_service_t svc = forced ? 0 : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(svc_class));
++   if (!svc && !can_proxy) {
+       fprintf(stderr, "radv-darwin: IOServiceGetMatchingService(%s) found nothing: the kext is "
+                       "not loaded (native backend unavailable)\n", svc_class);
+       return -ENODEV;
+@@ -102,7 +105,11 @@ acd_kext_open_iokit(struct acd_kext **out)
+    if (svc)
+       IOObjectRelease(svc);
+    bool proxy = false;
+-   if (kr != KERN_SUCCESS && !strcmp(svc_class, ACD_SERVICE_PHOENIX)) {
++   /* A sandbox that denies the kext's own class (WebKit's GPU process) fails the open, or never sees the service:
++    * take the accelerator's proxy then. ExclusiveAccess is RDNA3Graphics answering, so no detour for it there
++    * (PhxBringup keeps its old rule: any failure). */
++   if (kr != KERN_SUCCESS && can_proxy &&
++       (kr != (kern_return_t)ACD_KR_EXCLUSIVE_ACCESS || !strcmp(svc_class, ACD_SERVICE_PHOENIX))) {
+       io_service_t acc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(ACD_PROXY_SERVICE));
+       if (acc) {
+          io_connect_t pc = 0;
+@@ -110,10 +117,18 @@ acd_kext_open_iokit(struct acd_kext **out)
+             conn = pc;
+             kr = KERN_SUCCESS;
+             proxy = true;
++            fprintf(stderr, "radv-darwin: %s via the %s 'N48N' proxy (%s)\n", svc_class, ACD_PROXY_SERVICE,
++                    forced ? "RADV_DARWIN_PROXY=1"
++                    : !svc ? "the service is not visible" : "the direct open failed");
+          }
+          IOObjectRelease(acc);
+       }
+    }
++   if (kr != KERN_SUCCESS && !svc) {
++      fprintf(stderr, "radv-darwin: neither %s nor the %s proxy is available (native backend unavailable)\n",
++              svc_class, ACD_PROXY_SERVICE);
++      return -ENODEV;
++   }
+    if (kr != KERN_SUCCESS) {
+       fprintf(stderr, "radv-darwin: IOServiceOpen(%s, type 'N48N') failed: IOReturn 0x%08x%s\n",
+               svc_class, (unsigned)kr,
+-- 
+2.53.0
+

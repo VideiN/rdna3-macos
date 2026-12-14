@@ -9,7 +9,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 - **Guest OS**: macOS Tahoe `26.7.3` (Darwin `25.6.0`, Build `25G342`, `x86_64`), OpenCore KVM/VFIO passthrough (`BAR0 = 1 GiB`)
 - **Host OS**: Ubuntu `26.04.1 LTS` (Linux `7.0.0-48-generic`, KVM/QEMU + `vfio-pci`)
 
-## Current Status (`RDNA3Graphics 0.15.0`, build 1500)
+## Current Status (`RDNA3Graphics 0.15.1`, build 1501)
 
 - **Kernel driver (`kext/RDNA3Graphics/`, 100% MIT / BSD-3-Clause)**:
   - PCI BAR0/2/5 bring-up, IP Discovery (`61/61` instances verified against Linux golden dump), RSMU/SMN access
@@ -21,18 +21,19 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
   - Per-VMID `SQ_CMD` soft GPU recovery (`VMID 1..7`, `CHECK_VMID`) recovering both latched VM faults and endless shaders in `~1.02 s` without crashing `WindowServer`
   - Opt-in **VCN 4.0** hardware video engine (`-rdna3-vcn`: `vcn_4_0_0.bin` `0x09118010`, PSP `LOAD_IP_FW` 13/49, SMU `PowerUpVcn`/`PowerDownVcn`, DPG unified decode/encode ring + **MMHUB 3.0** user VM `VMID 1..7` + `N48N` `ip_type 7` submission — coexists with `b15` low-power & QHD 120 Hz at **`19.2 W` idle**, 0 MMHUB faults)
   - DCN 3.2 DMUB (`0x07002F00`), VBIOS board map, HPD/AUX/DDC live EDID (`256 B`) + DPCD discovery, native DP 8b/10b link training (`HBR ×4` and `HBR2 ×4`), live Pipe 0 (`OTG0/HUBP0/DPP0/MPC0/OPP0/DIG4`) physical scanout at `1920×1080 @ 60 Hz`, `2560×1440 @ 60 Hz`, and **`2560×1440 @ 120.0 Hz`** (`2-ppc`, `DET0=9`, `521 MHz`), plus active DP stream/HPD watchdog (`dcn32_dpwatch`)
+  - HUBP0 A/B flip (`rdna3-dcn-flip`, A = slice + 0, B = slice + 16 MiB, refused while pending, flip-home on teardown) and a read-only OTG0 VBL snapshot (`rdna3-dcn-vbl-info`) for `PhxAMDFB`; root-only selector `100` + `rdna3_fb_read --flip-test`
   - MIT `RDNA3FBSquatter` (`IOFramebuffer` category on `1002:744c`) + live `rdna3-fb-edid` / `rdna3-fb-active-*` / `rdna3-fb-native-*` properties + PCI `model = "AMD Radeon RX 7900 XTX"`
 - **Userland & Desktop Stack (`userland/`, `patches/mesa/`, `tools/autoboot/`)**:
   - Mesa RADV Darwin backend patches (`patches/mesa/`) + Apple MSL / Metal shader translation (`userland/translator/`) + `NVMTLDriver.bundle` patches (`userland/metal-plugin/`)
-  - `VermilionAccel.kext` (`NMX_FB`) patches (`userland/accel-kext/`) with dynamic `rdna3-fb-active-*` mode / `120 Hz` VBL and live EDID support
-  - `tools/autoboot/` (`local.rdna3boot.plist` + `rdna3boot.sh`): unattended cold-boot `LaunchDaemon` arming `PhxAGDC` + `WindowServer` with fail-safe pending/kill-switch guards, `pmset` sleep-off defaults, and `SHOWFULLNAME` loginwindow guard
+  - `VermilionAccel.kext` (`NMX_FB`) patches (`userland/accel-kext/`) with dynamic `rdna3-fb-active-*` mode / `120 Hz` VBL and live EDID support; staged v3 (0013/0014): the `N48N` proxy of RDNA3Graphics for sandboxed apps (Mesa 0021 falls back to it), head-0 VBL locked to OTG0, opt-in A/B flip
+  - `tools/autoboot/` (`local.rdna3boot.plist` + `rdna3boot.sh`): unattended cold-boot `LaunchDaemon` arming `PhxAGDC` + `WindowServer` with fail-safe pending/kill-switch guards, `pmset` sleep-off defaults, and `SHOWFULLNAME` loginwindow guard, and the clean WindowServer session handoff (no `.ips`, respawned within 15 s) treated as success
 
 ## Repository Layout
 
 | Path | Description |
 |---|---|
 | `kext/RDNA3Graphics/` | Native macOS kernel driver (`RDNA3Graphics.kext`), userspace diagnostic tools, and host unit test suite (`make test`) |
-| `tools/autoboot/` | Unattended macOS `LaunchDaemon` (`local.rdna3boot`) + host/guest bash mock test suite (`97/0`) |
+| `tools/autoboot/` | Unattended macOS `LaunchDaemon` (`local.rdna3boot`) + host/guest bash mock test suite (`117/0`) |
 | `patches/mesa/` | Mesa RADV Darwin patches for Navi 31 |
 | `userland/translator/` | Build instructions and provenance pointer for `libnvmtl_translate.dylib` (LGPL-3.0-or-later) |
 | `userland/metal-plugin/` | Patches and build script for `NVMTLDriver.bundle` (PolyForm-Noncommercial-1.0.0) |

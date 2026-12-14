@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # macOS Tahoe dev VM with RX 7900 XTX VFIO passthrough (Linux KVM).
 # Usage: run-tahoe-vfio.sh [--dry-run] [--std-vga] [--cpu-haswell] [--headless] [--smp-legacy] [--rombar] [--wifi] [--input]
+#                          [--audio] [--no-audio]
 #   --dry-run      run pre-flight checks and print the final QEMU command line only
 #   --std-vga      debug mode: boot with -vga std and WITHOUT VFIO devices
 #   --cpu-haswell  use Haswell-noTSX CPU model instead of Skylake-Client-noTSX-IBRS
@@ -10,6 +11,10 @@
 #                  the guest, so a PSP left running by a previous boot cannot hang OVMF (task 011, C2PMSG_33 poll)
 #   --wifi         pass through Intel AX210 Wi-Fi (8086:2725) via VFIO on pcie.2 (must be bound to vfio-pci)
 #   --input        attach host keyboard + mouse via QEMU input-linux evdev (Left Ctrl + Right Ctrl toggles focus)
+#   --audio        attach a USB audio device (usb-audio on xhci) so CoreAudio gets a 48 kHz output device: host
+#                  PipeWire when its socket ($XDG_RUNTIME_DIR or /run/user/<uid>/pipewire-0) exists, else a silent
+#                  -audiodev none (the guest still gets the device and its clock). --input turns it on too
+#   --no-audio     no audio device, even with --input
 set -euo pipefail
 
 VM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,6 +24,7 @@ AUD_ID="1002:ab30"
 WIFI_ID="8086:2725"
 
 DRY_RUN=0; STD_VGA=0; CPU_HASWELL=0; HEADLESS=0; SMP_LEGACY=0; ROMBAR=0; WIFI_PT=0; INPUT_EVDEV=0
+AUDIO=0; NO_AUDIO=0
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY_RUN=1 ;;
@@ -29,7 +35,9 @@ for a in "$@"; do
     --rombar) ROMBAR=1 ;;
     --wifi) WIFI_PT=1 ;;
     --input) INPUT_EVDEV=1 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    --audio) AUDIO=1 ;;
+    --no-audio) NO_AUDIO=1 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
@@ -92,6 +100,24 @@ for f in OVMF_CODE.fd OVMF_VARS-vfio.fd OpenCore-vfio.img tahoe-work.qcow2 tahoe
 done
 if pgrep -f "qemu-system.*tahoe-work.qcow2" >/dev/null; then bad "another QEMU is already using tahoe-work.qcow2"; fi
 
+# task 032: USB audio (--audio, or implied by --input; --no-audio wins). PipeWire if this user's socket exists, else
+# a silent backend: CoreAudio still gets a 48 kHz output device (no device at all left coreaudiod spinning).
+[[ $INPUT_EVDEV -eq 1 ]] && AUDIO=1
+[[ $NO_AUDIO -eq 1 ]] && AUDIO=0
+AUDIODEV=""
+if [[ $AUDIO -eq 1 ]]; then
+  _xdg="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  _pw="${PIPEWIRE_RUNTIME_DIR:-$_xdg}/${PIPEWIRE_REMOTE:-pipewire-0}"
+  if [[ -S "$_pw" ]] && "$QEMU" -audiodev help 2>/dev/null | grep -qw pipewire; then
+    AUDIODEV="pipewire,id=snd0"
+    export XDG_RUNTIME_DIR="$_xdg"
+    ok "audio: PipeWire ($_pw) -> usb-audio"
+  else
+    AUDIODEV="none,id=snd0"
+    warn "audio: no PipeWire socket at $_pw (or QEMU without pipewire): usb-audio on a silent backend"
+  fi
+fi
+
 if [[ $CPU_HASWELL -eq 1 ]]; then
   CPU_MODEL="Haswell-noTSX"
 else
@@ -144,6 +170,10 @@ if [[ $INPUT_EVDEV -eq 1 ]]; then
   done
 else
   ARGS+=( -device usb-tablet,id=tablet,bus=xhci.0 )
+fi
+
+if [[ -n "$AUDIODEV" ]]; then
+  ARGS+=( -audiodev "$AUDIODEV" -device usb-audio,id=uaudio1,audiodev=snd0,bus=xhci.0 )
 fi
 
 if [[ $STD_VGA -eq 1 ]]; then

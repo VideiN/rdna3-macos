@@ -42,8 +42,10 @@ above. The rest of this directory (`build.sh`, `SOURCE.sha256`, this README) is 
 | ~~`0010-accel-NMX_FB-arms-the-display-pipe-when-the-virtual-.patch`~~ | **withdrawn in task 028.** Its 500 ms auto-arm (`debug.nvaccelfb=3` + `debug.nvaccel_iop=1` from a thread call after head 0 published) ran before WindowServer had opened `PhxAMDFB` and panicked (task 025 `v1`, CR2 `0x120` in `getAttributeExt`); every later boot needed `-nmxfbnoarm`. The LaunchDaemon `local.rdna3boot` ([`../../tools/autoboot`](../../tools/autoboot)) now arms after WindowServer is up. The `debug.phxagdc`, `debug.nvaccel_iop` and `debug.nvaccelfb` sysctls are unchanged. `-nmxfbnoarm` is now a no-op for this kext (the 1080p60 build `908e6ad8…` still honours it) |
 | `0011-accel-NMX_FB-PhxAMDFB-takes-its-mode-from-rdna3-fb-a.patch` | task 028: `PhxAMDFB` takes width, height, row and refresh from `rdna3-fb-active-{width,height,pitch,refresh-mhz}` (RDNA3Graphics 0.12.1+: the mode its DCN pipe scans out). Accepted whole: width 640..7680 and even, height 480..4320, row >= 4 x width and 256-byte aligned, row x height inside `rdna3-fb-size`; refresh 30..240 Hz, or 60 Hz alone. Otherwise the 1920×1080 row 7680 60 Hz panel of 0007. Mode info (16.16 refresh, 119.998 Hz = `0x0077FF7C`), pixel info, the display pipe's surface description, `PhxFB*` for the AGDC and the software VBL period (8,333,472 ns at 119.998 Hz) all follow |
 | `0012-accel-NMX_FB-PhxAMDFB-serves-the-monitor-s-EDID-from.patch` | task 028: `loadEdid` serves `rdna3-fb-edid` (RDNA3Graphics 0.12.0+, the monitor's EDID over DP AUX) when `phxedid::check` accepts it (128 / 256 bytes, header, block checksums): `phx-edid-live` true. Otherwise 0007's "RDNA3 Virtual" EDID, `phx-edid-live` false |
+| `0013-accel-NMX_FB-proxies-RDNA3Graphics-N48N-client-for-s.patch` | task 032: under `NMX_FB` the accelerator's `'N48N'` proxy is back (0005 still refuses it in the headless build): `newNativeProxy` matches `RDNA3Graphics` instead of `PhxBringup`, waits at most 100 ms, and forwards every call, BO_CREATE / BO_IMPORT_HOST also as 15 / 16. Sandboxed processes that may open only `IOAccelerator` (WebKit's GPU process) reach RDNA3Graphics through it; Mesa 0021 (`RADV_DARWIN_PROXY`) falls back to it |
+| `0014-accel-NMX_FB-PhxAMDFB-locks-head-0-s-VBL-and-flips-t.patch` | task 032: `PhxAMDFB` (still no BAR5) asks RDNA3Graphics 0.15.1+ through `rdna3_fb_abi.h` (MIT, a verbatim copy of `kext/RDNA3Graphics/amd/rdna3_fb_abi.h`). `rdna3-dcn-vbl-info`: head 0's VBL tick moves to OTG0's vblank start within a quarter frame of the free-running deadline (`debug.phxfb_vbl_locked`, default 1; `debug.phxfb_vbl_locked_ticks`, `debug.phxfb_vbl_info_fail`; not live = free-running as before). `rdna3-dcn-flip`: `debug.phxfb_flip=1` (default 0) double-buffers between A (slice start) and B (slice + 16 MiB), both in RDNA3Graphics' slice, B mapped write-combined and filled from A once; `stop` flips back to A. `debug.phxfb_flip_test` answers `ENOTSUP` (`rdna3_fb_read --flip-test` covers it) |
 
-Without `NMX_FB`, 0006–0012 change nothing that is compiled: the headless bundle, signature included, is byte-identical
+Without `NMX_FB`, 0006–0014 change nothing that is compiled: the headless bundle, signature included, is byte-identical
 to task 021's (`f1bb7712…`, checked in task 022).
 
 ## The hand-off (`nmxgpu-claimed`)
@@ -106,3 +108,23 @@ monitor's EDID. It is **staged, not installed**: the installed, approved 1080p60
 
 The LaunchDaemon in [`../../tools/autoboot`](../../tools/autoboot) arms the display pipe at every boot. Roll back with
 `sudo ROLLBACK=1 sh install_qhd120_accel.sh`, then Allow + restart.
+
+## Task 032: v3 (proxy, VBL lock, flip) and RADV, staged
+
+`NMX_FB=1 build.sh` with patches 0013 / 0014 gives v3 (`e2958ab7…`; KC gates: fieldcheck 21/21 with its negative
+control failing, vtlayout 20 / 0, linkgate 980 / 980, vtcheck 68 / 68). It needs RDNA3Graphics 0.15.1+ for the VBL lock
+and the flip; with an older RDNA3Graphics both stay off and the head-0 tick free-runs as before. Without 0013 / 0014 the
+same build.sh reproduces the installed `54744950…` byte for byte. It is **staged, not installed**: on the guest,
+`~/rdna3-staging/` holds `VermilionAccel-v3.kext`, `libvulkan_radeon-v3.dylib` (Mesa with `patches/mesa/0021`),
+`VermilionAccel-v3.sha256` and [`install_v3_accel.sh`](install_v3_accel.sh) (MIT):
+1. `sudo sh ~/rdna3-staging/install_v3_accel.sh`: checks the staged hashes. It backs up the installed kext once to
+   `VermilionAccel-v2-backup.kext` and copies v3 in. Each installed `libvulkan_radeon.dylib` (the NVMTLDriver bundle's,
+   `PhxGPU/nvmtl`'s and `~/vk`'s: separate files) is backed up once to `*.pre-v3` and replaced; the bundle's backup is
+   kept next to the bundle so `codesign --deep` leaves it alone. Then it re-signs the bundle
+   (`codesign --force --deep -s -`, `--verify --strict`) and runs `kmutil load -p`;
+2. System Settings > Privacy & Security > Allow, then restart.
+
+Afterwards, `debug.phxfb_vbl_locked_ticks` advances, and `RADV_DARWIN_PROXY=1 ~/vk/rdna3_vk_test` takes the proxy
+(one stderr line says so). The A/B flip stays off until `sudo sysctl debug.phxfb_flip=1`. Roll back both with
+`sudo ROLLBACK=1 sh install_v3_accel.sh`, then Allow + restart. The installer was exercised end to end against copies
+in `/tmp`: install, idempotent re-run, rollback, and a tampered stage refused.

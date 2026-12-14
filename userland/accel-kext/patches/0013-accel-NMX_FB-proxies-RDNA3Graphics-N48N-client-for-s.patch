@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Tue, 15 Dec 2026 03:39:55 +0900
+Subject: [PATCH 13/14] accel: NMX_FB proxies RDNA3Graphics' N48N client for
+ sandboxed apps
+
+rdna3-macos task 032: WebKit's GPU process may open only IOAccelerator
+connections, so RADV could not reach RDNA3Graphics there and fell back to
+the accelerator's 'N48N' proxy, which patch 0005 refused. Under NMX_FB the
+proxy is back: newNativeProxy matches RDNA3Graphics (not PhxBringup), waits
+at most 100 ms (waitForMatchingService takes nanoseconds) and forwards
+every call, BO_CREATE / BO_IMPORT_HOST also as 15 / 16 (the numbers the
+sandbox's message filter passes). The headless build still refuses.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+---
+ accel/nvrm-accel.cpp | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/accel/nvrm-accel.cpp b/accel/nvrm-accel.cpp
+index 3530674..8538feb 100644
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -614,7 +614,14 @@ public:
+     IOService *fNative = nullptr;
+     IOReturn newNativeProxy(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
+         if (!fNative) {
++#ifdef NMX_FB
++            // rdna3-macos task 032: WebKit's GPU process (iokit-connection "IOAccelerator" only) reaches RDNA3Graphics'
++            // N48N client through here; RDNA3Graphics registers before NMXAccel can match (nmxgpu-claimed), so the
++            // 100 ms wait (nanoseconds) only covers a racing first open
++            OSDictionary *m = serviceMatching("RDNA3Graphics");
++#else
+             OSDictionary *m = serviceMatching("PhxBringup");
++#endif
+             if (m) fNative = waitForMatchingService(m, 100ULL * 1000 * 1000);   // retained, like fNVRM
+         }
+         if (!fNative) return kIOReturnNotAttached;
+@@ -642,10 +649,10 @@ public:
+     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                            IOUserClient **handler) APPLE_KEXT_OVERRIDE {
+ #ifdef NMX_ACCEL
+-#ifdef NMX_HEADLESS
++#if defined(NMX_HEADLESS) && !defined(NMX_FB)
+         // rdna3-macos: RADV opens the GPU driver's own 'N48N' client (RDNA3Graphics); no PhxBringup to proxy to
+         if (type == 0x4E34384Eu) return kIOReturnUnsupported;
+-#else
++#else   // rdna3-macos task 032, NMX_FB: the proxy of RDNA3Graphics' 'N48N' client for sandboxes that admit only IOAccelerator
+         if (type == 0x4E34384Eu) return newNativeProxy(owningTask, securityID, type, handler);   // 'N48N'
+ #endif
+ #endif
+-- 
+2.53.0
+

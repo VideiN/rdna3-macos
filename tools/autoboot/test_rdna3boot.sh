@@ -34,7 +34,9 @@ if [ "$1" = -n ]; then
 	debug.nvaccel_iop_ok)
 		v=$(cat "$S/sysctl/debug.nvaccel_iop_ok" 2>/dev/null || echo 0)
 		m=$(cat "$S/iop_mode" 2>/dev/null)
-		if [ "$m" = always ] || { [ "$m" = advance ] && [ -e "$S/killed" ]; }; then v=$((v + 10)); echo $v >"$S/sysctl/debug.nvaccel_iop_ok"; fi
+		if [ "$m" = always ] || { [ "$m" = advance ] && [ -e "$S/killed" ]; } ||
+			{ [ "$m" = freeze_at_handoff ] && [ -e "$S/killed" ] && [ ! -e "$S/handed" ]; }; then
+			v=$((v + 10)); echo $v >"$S/sysctl/debug.nvaccel_iop_ok"; fi
 		echo "$v"; exit 0 ;;
 	esac
 	[ -e "$S/sysctl/$2" ] || { echo "sysctl: unknown oid '$2'" >&2; exit 1; }
@@ -60,6 +62,14 @@ if [ -e "$S/killed" ] && [ -e "$S/crash_after_kill" ] && [ ! -e "$S/crashed" ]; 
 	r=$(( $(cat "$S/pg_reads" 2>/dev/null || echo 0) + 1 )); echo $r >"$S/pg_reads"
 	if [ $r -ge 3 ]; then touch "$S/crashed"; echo $(( $(cat "$S/ws_pid") + 1 )) >"$S/ws_pid"
 		: >"$MOCK_DR/WindowServer-2026-12-14-120000.ips"; fi
+fi
+if [ -e "$S/killed" ] && [ -e "$S/handoff" ] && [ ! -e "$S/handed" ]; then   # task 032: clean exit + launchd respawn
+	read -r from at ips <"$S/handoff"
+	r=$(( $(cat "$S/ho_reads" 2>/dev/null || echo 0) + 1 )); echo $r >"$S/ho_reads"
+	if [ $r -ge "$at" ]; then
+		touch "$S/handed"; echo $(( $(cat "$S/ws_pid") + 7 )) >"$S/ws_pid"
+		[ "$ips" = 1 ] && : >"$MOCK_DR/WindowServer-2026-12-15-120000.ips"
+	elif [ $r -ge "$from" ]; then exit 1; fi
 fi
 [ -e "$S/ws_pid" ] || exit 1
 cat "$S/ws_pid"
@@ -138,7 +148,7 @@ daemon() {
 		RDNA3BOOT_ORIG="$T/db/rdna3boot.showfullname.orig" RDNA3BOOT_MARKER="$T/db/rdna3boot.restart" \
 		RDNA3BOOT_ALLOW="$T/gpub/nvmtl-allow.txt" RDNA3BOOT_DR="$T/dr" RDNA3BOOT_LWDOM="$T/com.apple.loginwindow" \
 		RDNA3BOOT_PB="$B/PlistBuddy" RDNA3BOOT_IOREG_WAIT=3 RDNA3BOOT_WS_WAIT=3 RDNA3BOOT_OID_WAIT=2 \
-		RDNA3BOOT_AGDC_WAIT=3 RDNA3BOOT_VERIFY_WAIT=12 RDNA3BOOT_STABLE=2 RDNA3BOOT_RESIDENT=0 "$@" \
+		RDNA3BOOT_AGDC_WAIT=3 RDNA3BOOT_VERIFY_WAIT=12 RDNA3BOOT_STABLE=2 RDNA3BOOT_HANDOFF_WAIT=5 RDNA3BOOT_RESIDENT=0 "$@" \
 		/bin/bash "$SUT"
 }
 calls() { grep -c -- "$1" "$S/calls" 2>/dev/null; }
@@ -335,6 +345,47 @@ touch "$S/no_respawn"
 run
 ok "no respawn: FAIL" has 'FAIL: no WindowServer came back'
 ok "no respawn: exactly one killall" eq "$(calls 'killall -9 WindowServer')" 1
+# 14. task 032 (030 finding #1): the restarted WindowServer's session ends in loginwindow's auth / logout cycle; it
+# exits cleanly (no .ips) and launchd respawns it. pgrep reads after the kill: gone from read F, new pid at read R.
+setup handoff_clean
+echo '2 6 0' >"$S/handoff"
+run
+ok "handoff: SUCCESS" has 'SUCCESS (iop_ok=[1-9]'
+ok "handoff: logged as a clean session handoff" has 'a clean session handoff (launchd respawn), not a crash'
+ok "handoff: the gap was waited out" has 'gone at [0-9]*s: waiting up to 5s'
+ok "handoff: 1 handoff counted" has 'clean handoffs 1'
+ok "handoff: no failure marker" gone "$T/db/rdna3boot-failed"
+ok "handoff: exactly one killall" eq "$(calls 'killall -9 WindowServer')" 1
+ok "handoff: no reboot" noforbid
+setup handoff_pidswap   # the new pid appears with no gap at all
+echo '9 3 0' >"$S/handoff"
+run
+ok "pid swap without .ips: SUCCESS" has 'SUCCESS'
+ok "pid swap without .ips: handoff, not a crash" has 'a clean session handoff'
+setup handoff_late   # the respawn comes after VERIFY_WAIT (12): the window grows to fit it
+echo '10 14 0' >"$S/handoff"
+run
+ok "late handoff: SUCCESS" has 'SUCCESS'
+ok "late handoff: no failure marker" gone "$T/db/rdna3boot-failed"
+setup handoff_ips   # the same exit, but with a crash report: a crash
+echo '2 6 1' >"$S/handoff"
+run
+ok "handoff with .ips: FAIL" has 'FAIL: WindowServer crashed 1 time'
+ok "handoff with .ips: counted as a crash" has 'counted as a crash'
+ok "handoff with .ips: failure marker" there "$T/db/rdna3boot-failed"
+ok "handoff with .ips: no reboot" noforbid
+setup handoff_frozen   # respawned, but no frame after it
+echo '2 6 0' >"$S/handoff"
+echo freeze_at_handoff >"$S/iop_mode"
+run
+ok "handoff without iop_ok advance: FAIL" has 'FAIL: debug.nvaccel_iop_ok did not advance after the session handoff'
+ok "handoff without iop_ok advance: failure marker" there "$T/db/rdna3boot-failed"
+setup handoff_never   # gone and never respawned within HANDOFF_WAIT
+echo '2 999 0' >"$S/handoff"
+run
+ok "gone for good: FAIL" has 'FAIL: WindowServer pid [0-9]* -> none: no respawn within 5s'
+ok "gone for good: failure marker" there "$T/db/rdna3boot-failed"
+ok "gone for good: exactly one killall" eq "$(calls 'killall -9 WindowServer')" 1
 setup no_ws
 rm -f "$S/ws_pid"
 run

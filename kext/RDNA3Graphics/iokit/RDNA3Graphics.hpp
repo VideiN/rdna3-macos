@@ -52,6 +52,7 @@
 #include "amd/psp13.hpp"
 #include "amd/reg_base.hpp"
 #include "amd/sdma6.hpp"
+#include "amd/dcn32_flip.hpp"
 #include "amd/smu13_dal.hpp"
 #include "amd/smu13_pin.hpp"
 #include "amd/smu13_setup.hpp"
@@ -70,6 +71,13 @@ public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
 	void systemWillShutdown(IOOptionBits specifier) override;   // task 026: the live scanout torn down first
 	IOReturn setPowerState(unsigned long state, IOService *device) override;   // ack only (power plane membership)
+	// task 032: "rdna3-dcn-vbl-info" / "rdna3-dcn-flip" for PhxAMDFB (amd/rdna3_fb_abi.h); everything else to IOService
+	using IOService::callPlatformFunction;
+	IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+	// task 032: the same two calls for root-only N48N selector 100 (kIOReturnNotReady unless Stage E is live)
+	IOReturn dcnVblInfo(struct rdna3_vbl_info *out);
+	IOReturn dcnFlip(struct rdna3_flip_req *q);
+	IOReturn dcnFlipPrimeB(struct rdna3_flip_req *q);   // selector 100 action 3 only: A -> B in the slice, A latched
 
 	// ---- Phase 2.6 services for IOAccelRDNA3NativeClient (thread-safe: gpuLock_ inside; lock order client -> gpuLock_) ----
 	bool uvmReady() const { return uvmOk_; }
@@ -209,6 +217,18 @@ private:
 	void runVcn();                          // after runSmuPin, before runDcn32
 	void vcnStop(const char *why);          // shutdown order step 1: drain, stop_dpg, PowerDownVcn(0) (idempotent)
 	void mmhubRestore(const char *why);     // shutdown order: LAST (after the Stage E teardown / DAL release)
+	// task 032 (iokit/RDNA3DcnFlip.cpp): HUBP0 A/B flip state; flipStop is step 1 of dcnScanoutOff (back to A)
+	void flipStart();
+	void flipStop(const char *why);
+	void flipPublish(const char *st);
+	IOLock *flipLock_ = nullptr;
+	rdna3::dcnflip::State flip_{};
+	rdna3::dcnflip::Regs flipRegs_{};
+	bool flipLive_ = false;
+	const char *flipState_ = nullptr;
+	int flipLastRc_ = 0;
+	uint64_t flipCalls_ = 0, flipVblCalls_ = 0;
+	volatile uint64_t flipPlatformCalls_ = 0;
 	void mmhubBind(uint32_t vmid, uint64_t rootPde);   // gpuLock_ held; only while mmhubOn_
 	bool mmhubFlush(uint32_t vmid);                    // gpuLock_ held; false (and VCN stuck) on an ACK timeout
 	uint64_t readVcnFence();                            // gpuLock_ held; 64-bit view of the 32-bit VCN fence

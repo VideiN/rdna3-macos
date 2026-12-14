@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Tue, 15 Dec 2026 03:42:06 +0900
+Subject: [PATCH 14/14] accel: NMX_FB PhxAMDFB locks head 0's VBL and flips
+ through RDNA3Graphics
+
+rdna3-macos task 032. PhxAMDFB under NMX_FB has no BAR5, so its VBL tick
+free-ran against the panel and debug.phxfb_flip could not program HUBP0.
+RDNA3Graphics 0.15.1 now answers two platform functions (rdna3_fb_abi.h,
+MIT, copied verbatim):
+
+- rdna3-dcn-vbl-info: an OTG0 snapshot. Head 0's tick moves to OTG0's next
+  vblank start when it is within a quarter frame of the free-running
+  deadline (phxhead::lockedNextUs, as head 1's lockToPipe).
+  debug.phxfb_vbl_locked (default 1), debug.phxfb_vbl_locked_ticks and
+  debug.phxfb_vbl_info_fail; not live = the free-running tick, as before.
+- rdna3-dcn-flip: HUBP0 between A (the slice start) and B (slice + 16 MiB,
+  inside RDNA3Graphics' 48 MiB slice). debug.phxfb_flip (default 0) maps B
+  write-combined, copies A into it once, and flipBack / flipCommit flip
+  through RDNA3Graphics, which refuses while a flip is pending; stop puts
+  A back. debug.phxfb_flip_test (BAR5 bring-up steps) answers ENOTSUP.
+
+The BAR5 build (no NMX_FB) is unchanged.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 (accel/rdna3_fb_abi.h, added here, stays MIT)
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+---
+ accel/phxfb.cpp      | 182 +++++++++++++++++++++++++++++++++++++++++--
+ accel/rdna3_fb_abi.h |  72 +++++++++++++++++
+ 2 files changed, 249 insertions(+), 5 deletions(-)
+ create mode 100644 accel/rdna3_fb_abi.h
+
+diff --git a/accel/phxfb.cpp b/accel/phxfb.cpp
+index 725f92d..eb736e0 100644
+--- a/accel/phxfb.cpp
++++ b/accel/phxfb.cpp
+@@ -29,6 +29,9 @@
+ #include "phxrotate_k.h"                // rotation S1: rotated modes + the copy's angle (phxrotate_k.cpp, phxrotate.h), off by default
+ #include "phxoffer.h"                   // head 0's offer gate: only the lit mode until the daemon's restart (host-tested)
+ #include "phxhp0.h"                     // hot-plug hp0: head 0 (the AOC on DP) offline / online on its HPD (host-tested)
++#ifdef NMX_FB
++#include "rdna3_fb_abi.h"               // rdna3-macos task 032: RDNA3Graphics' OTG0 VBL info + HUBP0 A/B flip (MIT)
++#endif
+ 
+ void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
+ void phxAgdcRemove();
+@@ -200,6 +203,19 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gF
+ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_wait_us_sum, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipWaitUsSum, "microseconds frames waited for the previous flip, summed");
+ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_latch_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchUs, "the last test flip: microseconds from the write to the latch (-1 = never)");
+ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_latch_line, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchLine, "the last test flip: OTG0 line when the latch was seen");
++#ifdef NMX_FB
++// rdna3-macos task 032: no BAR5 here, so head 0's VBL tick is put on OTG0's vblank start from RDNA3Graphics'
++// "rdna3-dcn-vbl-info" (OTG0_STATUS_POSITION / V_BLANK_START / V_TOTAL, read in RDNA3Graphics), with the same quarter-
++// frame rule as head 1's lockToPipe. Default on; RDNA3Graphics not live (e.g. -rdna3-noscanout) = the free-running tick.
++static int gVblLock0 = 1;
++static SInt64 gVblLock0Ticks, gVblInfoFail;
++SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_locked, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblLock0, 0,
++           "1 = head 0's VBL tick on OTG0's vblank start (RDNA3Graphics rdna3-dcn-vbl-info, default), 0 = free-running");
++SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_locked_ticks, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblLock0Ticks,
++            "head 0 VBL ticks placed on OTG0's vblank start");
++SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_info_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblInfoFail,
++            "head 0 ticks whose rdna3-dcn-vbl-info call failed (free-running for that tick)");
++#endif
+ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
+                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
+                                               &sysctl__debug_phxfb_vbl_handlers, &sysctl__debug_phxfb_vbl_procs,
+@@ -207,6 +223,10 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
+                                               &sysctl__debug_phxfb_flip_timeouts, &sysctl__debug_phxfb_flip_waits,
+                                               &sysctl__debug_phxfb_flip_wait_us_sum, &sysctl__debug_phxfb_flip_latch_us,
+                                               &sysctl__debug_phxfb_flip_latch_line,
++#ifdef NMX_FB
++                                              &sysctl__debug_phxfb_vbl_locked, &sysctl__debug_phxfb_vbl_locked_ticks,
++                                              &sysctl__debug_phxfb_vbl_info_fail,
++#endif
+                                               &sysctl__debug_phxfb1_w, &sysctl__debug_phxfb1_h, &sysctl__debug_phxfb1_force,
+                                               &sysctl__debug_phxfb1_state, &sysctl__debug_phxfb1_online,
+                                               &sysctl__debug_phxfb1_edid_src, &sysctl__debug_phxfb1_edid_why,
+@@ -541,6 +561,9 @@ class PhxAMDFB : public IOFramebuffer {
+         const uint64_t now = mach_absolute_time();
+         me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+         if (me->fHead != 0) me->lockToPipe(now);   // M7 S3b: head 1's tick on OTG1's vblank start
++#ifdef NMX_FB
++        else me->lockToOtg0(now);                  // rdna3-macos task 032: head 0's on OTG0's (RDNA3Graphics)
++#endif
+         uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
+         thread_call_enter_delayed(me->fVblTimer, gVblStaged ? me->fVblNext - lead : me->fVblNext);
+     }
+@@ -603,12 +626,14 @@ class PhxAMDFB : public IOFramebuffer {
+     bool fFlipOk = false, fFrontB = false;
+ 
+     volatile uint32_t &R(uint32_t dw) { return ((volatile uint32_t *)fMmio->getVirtualAddress())[dw]; }
+-    void flipWrite(uint64_t mc, bool immediate) {
++#ifndef NMX_FB
++    bool flipWrite(uint64_t mc, bool immediate) {
+         const uint32_t fc = R(fFR.flipCtl);
+         R(fFR.flipCtl) = immediate ? (fc | kFlipImmediate) : (fc & ~kFlipImmediate);
+         R(fFR.addrHi) = (uint32_t)(mc >> 32) & 0xffff;
+         R(fFR.addrLo) = (uint32_t)mc;   // the low half arms the latch
+         fReq = mc;
++        return true;
+     }
+     bool flipPending() {
+         if (!fReq) return false;
+@@ -689,12 +714,133 @@ class PhxAMDFB : public IOFramebuffer {
+         for (unsigned i = 0; i < 500 && flipPending(); i++) IODelay(100);
+         fFrontB = false;
+     }
++#else
++    // rdna3-macos task 032 (NMX_FB): no BAR5. HUBP0's flip goes through RDNA3Graphics ("rdna3-dcn-flip",
++    // rdna3_fb_abi.h): A = the slice start (fBase, RDNA3Graphics' Stage E surface), B = slice + 16 MiB, both inside
++    // RDNA3Graphics' 48 MiB slice [976, 1024) MiB (never the TMR). RDNA3Graphics programs HUBPREQ0 in Linux's
++    // hubp2_program_surface_flip_and_addr order, refuses a flip while one is pending, and puts A back on its teardown.
++    IOService *fRdna3 = nullptr;
++    const OSSymbol *fSymVbl = nullptr, *fSymFlip = nullptr;
++    IOReturn rdnaFlip(uint32_t action, uint32_t index, rdna3_flip_req *q) {
++        bzero(q, sizeof *q);
++        q->version = RDNA3_FB_ABI_VERSION; q->size = sizeof *q; q->action = action; q->index = index;
++        return (fRdna3 && fSymFlip) ? fRdna3->callPlatformFunction(fSymFlip, false, q, nullptr, nullptr, nullptr) : kIOReturnNotAttached;
++    }
++    bool rdnaVbl(rdna3_vbl_info *v) {
++        bzero(v, sizeof *v);
++        v->version = RDNA3_FB_ABI_VERSION; v->size = sizeof *v;
++        return fRdna3 && fSymVbl && fRdna3->callPlatformFunction(fSymVbl, false, v, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
++               v->v_total > 100 && v->refresh_millihz;
++    }
++    bool flipWrite(uint64_t mc, bool) {   // always at VUPDATE; RDNA3Graphics' own teardown has the immediate fallback
++        rdna3_flip_req q;
++        const IOReturn r = rdnaFlip(RDNA3_FLIP_TO, (fBmc && mc == fBmc) ? 1u : 0u, &q);
++        if (r != kIOReturnSuccess) {
++            PFBLOG("flip: RDNA3Graphics refused the flip to 0x%llx (0x%x, front %u pending %u)", mc, r, q.front, q.pending);
++            return false;
++        }
++        fReq = mc;
++        return true;
++    }
++    bool flipPending() {
++        if (!fReq) return false;
++        rdna3_flip_req q;
++        return rdnaFlip(RDNA3_FLIP_QUERY, 0, &q) == kIOReturnSuccess && q.pending;   // not live = nothing to wait for
++    }
++    uint64_t usToVblank() {
++        rdna3_vbl_info v;
++        return rdnaVbl(&v) ? phxhead::usToVblank(v.v_pos, v.v_blank_start, v.v_total, fFrameNs / 1000) : 200;
++    }
++    // Called with fFlipLock held: true once the last flip has latched; past three frames the flip is given up.
++    bool flipWaitLocked() {
++        if (!flipPending()) return true;
++        const uint64_t t0 = mach_absolute_time();
++        uint64_t limit; nanoseconds_to_absolutetime(3 * fFrameNs, &limit);
++        while (flipPending()) {
++            if (mach_absolute_time() - t0 > limit) {
++                OSAddAtomic64(1, &gFlipTimeouts[fHead]);
++                PFBLOG("flip: 0x%llx never latched - flipping off (RDNA3Graphics puts A back at its teardown)", fReq);
++                gFlipOn[fHead] = 0;
++                if (fFrontB) flipWrite(fAmc, false);
++                fFrontB = false;
++                return false;
++            }
++            const uint64_t us = usToVblank();
++            if (us > 300) {
++                uint64_t d; clock_interval_to_deadline((uint32_t)(us - 150), kMicrosecondScale, &d);
++                IOLockSleepDeadline(fFlipLock, (event_t)&fReq, d, THREAD_UNINT);
++            } else {
++                IODelay(20);
++            }
++        }
++        uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++        OSAddAtomic64(1, &gFlipWaitN); OSAddAtomic64((SInt64)(ns / 1000), &gFlipWaitUsSum);
++        return true;
++    }
++    // Maps B (slice + 16 MiB) and fills it with A, once; only while RDNA3Graphics reports A latched.
++    bool flipSetupLocked() {
++        if (fFlipOk) return true;
++        if (!fRdna3 || !fSurfMap || !fRowBytes || !fHeight) return false;
++        const uint64_t size = (uint64_t)fRowBytes * fHeight;
++        rdna3_flip_req q;
++        const IOReturn r = rdnaFlip(RDNA3_FLIP_QUERY, 0, &q);
++        OSNumber *sz = OSDynamicCast(OSNumber, fPCI->getProperty("rdna3-fb-size"));
++        const uint64_t slice = sz ? sz->unsigned64BitValue() : 0;
++        PFBLOG("flip: RDNA3Graphics 0x%x: A MC 0x%llx B MC 0x%llx front %u pending %u request 0x%llx; surface %llu bytes, "
++               "slice %llu MiB at physical 0x%llx", r, q.buf_mc[0], q.buf_mc[1], q.front, q.pending, q.request_mc, size,
++               slice >> 20, (unsigned long long)fBase);
++        if (r != kIOReturnSuccess || q.front != 0 || q.pending || q.request_mc != q.buf_mc[0] ||
++            q.buf_mc[1] != q.buf_mc[0] + RDNA3_FB_BUF_STRIDE || size > RDNA3_FB_BUF_STRIDE || slice < 2 * RDNA3_FB_BUF_STRIDE) {
++            PFBLOG("flip: RDNA3Graphics' flip is not available - staying on the copy");
++            return false;
++        }
++        if (!fBackMap)
++            if (IODeviceMemory *dm = IODeviceMemory::withRange(fBase + RDNA3_FB_BUF_STRIDE, size)) { fBackMap = dm->map(kIOMapWriteCombineCache); dm->release(); }
++        if (!fBackMap) { PFBLOG("flip: B would not map"); return false; }
++        const volatile uint64_t *a = (const volatile uint64_t *)fSurfMap->getVirtualAddress();
++        volatile uint64_t *b = (volatile uint64_t *)fBackMap->getVirtualAddress();
++        for (uint64_t i = 0; i < size / 8; i++) b[i] = a[i];
++        __asm__ __volatile__("sfence" ::: "memory");
++        (void)b[size / 8 - 1];   // a read after the writes: the posted writes reach VRAM before any flip
++        fAmc = q.buf_mc[0]; fBmc = q.buf_mc[1]; fReq = fAmc;
++        fFlipOk = true;
++        return true;
++    }
++    void flipHomeLocked() {
++        if (!fFlipOk || (!fFrontB && (!fReq || fReq == fAmc))) { fFrontB = false; return; }
++        for (unsigned i = 0; i < 500 && flipPending(); i++) IODelay(100);   // RDNA3Graphics refuses while one is pending
++        flipWrite(fAmc, false);
++        for (unsigned i = 0; i < 500 && flipPending(); i++) IODelay(100);
++        fFrontB = false;
++    }
++    // head 0's VBL tick on OTG0's next vblank start (RDNA3Graphics' OTG0 snapshot), within a quarter frame of the
++    // free-running deadline (phxhead::lockedNextUs, as head 1's lockToPipe)
++    void lockToOtg0(uint64_t now) {
++        if (!__atomic_load_n(&gVblLock0, __ATOMIC_RELAXED) || !fRdna3 || fVblNext <= now) return;
++        rdna3_vbl_info v;
++        if (!rdnaVbl(&v)) { OSAddAtomic64(1, &gVblInfoFail); return; }
++        const uint64_t frameUs = 1000000000ull / v.refresh_millihz;
++        uint64_t candNs, skewNs = 0;
++        absolutetime_to_nanoseconds(fVblNext - now, &candNs);
++        if (v.abs_time > now) absolutetime_to_nanoseconds(v.abs_time - now, &skewNs);   // the position was read after now
++        const uint64_t posUs = phxhead::usToVblank(v.v_pos, v.v_blank_start, v.v_total, frameUs) + skewNs / 1000;
++        const uint64_t us = phxhead::lockedNextUs(candNs / 1000, posUs, frameUs);
++        if (us != posUs) return;
++        uint64_t d; nanoseconds_to_absolutetime(us * 1000, &d);
++        fVblNext = now + d;
++        OSAddAtomic64(1, &gVblLock0Ticks);
++    }
++#endif
+ 
+ public:
+     int head0Resync();   // debug.phxfb_resync (boot rate): the id OTG0's totals are now, or < 0 (the sysctl's codes)
+     // the flip bring-up sysctls (debug.phxfb_flip / _flip_test)
+     int flipEnable(int on) {
++#ifdef NMX_FB
++        if (!fFlipLock || !fRdna3) return ENXIO;   // task 032: RDNA3Graphics' flip, not BAR5
++#else
+         if (!fFlipLock || !fMmio) return ENXIO;
++#endif
+         IOLockLock(fFlipLock);
+         int err = 0;
+         if (on) { if (flipSetupLocked()) gFlipOn[fHead] = 1; else err = EIO; }
+@@ -704,6 +850,10 @@ public:
+         return err;
+     }
+     int flipTest(int what) {
++#ifdef NMX_FB
++        (void)what;
++        return ENOTSUP;   // task 032: the bring-up steps read BAR5; RDNA3Graphics' rdna3_fb_read --flip-test does this
++#endif
+         if (!fFlipLock || !fMmio) return ENXIO;
+         if (gFlipOn[fHead]) return EBUSY;   // the per-frame flip owns the buffers
+         IOLockLock(fFlipLock);
+@@ -761,10 +911,14 @@ public:
+         if (gFlipOn[fHead] && fFlipOk) {
+             const volatile uint32_t *back = (const volatile uint32_t *)(fFrontB ? fSurfMap : fBackMap)->getVirtualAddress();
+             (void)back[(uint64_t)fRowBytes / 4 * fHeight - 1];   // the copy's posted writes reach VRAM before the flip
+-            flipWrite(fFrontB ? fAmc : fBmc, false);
+-            fFrontB = !fFrontB;
+-            OSAddAtomic64(1, &gFlipN[fHead]);
+-            ret = kIOReturnSuccess;
++            if (flipWrite(fFrontB ? fAmc : fBmc, false)) {
++                fFrontB = !fFrontB;
++                OSAddAtomic64(1, &gFlipN[fHead]);
++                ret = kIOReturnSuccess;
++            } else {   // task 032 (NMX_FB): RDNA3Graphics refused (Stage E gone): no more flips, copies go to A
++                gFlipOn[fHead] = 0;
++                ret = kIOReturnNotReady;
++            }
+         }
+         IOLockUnlock(fFlipLock);
+         return ret;
+@@ -1505,6 +1659,21 @@ bool PhxAMDFB::start(IOService *provider)
+     if (fMmio && fMmio->getLength() < 0x5100u * 4) OSSafeReleaseNULL(fMmio);
+ #endif
+     fFlipLock = IOLockAlloc();
++#ifdef NMX_FB
++    // task 032: RDNA3Graphics (registered before NMXAccel matched, so before this nub) answers the VBL / flip calls
++    if (OSDictionary *m = serviceMatching("RDNA3Graphics")) { fRdna3 = copyMatchingService(m); m->release(); }
++    fSymVbl = OSSymbol::withCString(RDNA3_FN_DCN_VBL_INFO);
++    fSymFlip = OSSymbol::withCString(RDNA3_FN_DCN_FLIP);
++    {
++        rdna3_vbl_info v;
++        const bool live = rdnaVbl(&v);
++        PFBLOG("NMX_FB: RDNA3Graphics %s: VBL lock %s (debug.phxfb_vbl_locked=%d); flip %s (debug.phxfb_flip=0, A/B in the slice)",
++               fRdna3 ? "found" : "MISSING", live ? "on OTG0" : "not live - free-running tick", gVblLock0,
++               fRdna3 ? "available" : "unavailable");
++        if (live) PFBLOG("NMX_FB: OTG0 %ux%u totals, vblank %u..%u, %u.%03u Hz, line %u", v.h_total, v.v_total, v.v_blank_start,
++                         v.v_blank_end, v.refresh_millihz / 1000, v.refresh_millihz % 1000, v.v_pos);
++    }
++#endif
+     gPhxFB = this;
+     fVblTimer = thread_call_allocate(vblFire, this);
+     if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
+@@ -1933,6 +2102,9 @@ void PhxAMDFB::stop(IOService *provider)
+     if (fFlipLock) {   // the console and a panic screen draw into A: scan A out again before going
+         IOLockLock(fFlipLock); gFlipOn[0] = 0; flipHomeLocked(); IOLockUnlock(fFlipLock);
+         IOLockFree(fFlipLock); fFlipLock = nullptr;
++#ifdef NMX_FB
++        OSSafeReleaseNULL(fRdna3); OSSafeReleaseNULL(fSymVbl); OSSafeReleaseNULL(fSymFlip);   // task 032
++#endif
+     }
+     OSSafeReleaseNULL(fBackMap);
+     OSSafeReleaseNULL(fMmio);
+diff --git a/accel/rdna3_fb_abi.h b/accel/rdna3_fb_abi.h
+new file mode 100644
+index 0000000..6e0c0c1
+--- /dev/null
++++ b/accel/rdna3_fb_abi.h
+@@ -0,0 +1,72 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * RDNA3Graphics <-> PhxAMDFB (VermilionAccel NMX_FB) kernel ABI, task 032.
++ *
++ * PhxAMDFB never maps BAR5: it asks RDNA3Graphics, through IOService::callPlatformFunction on the RDNA3Graphics
++ * service, for OTG0's timing (VBL phase lock) and for HUBP0 flips between two buffers inside the 48 MiB framebuffer
++ * slice [976 MiB, 1024 MiB): A = slice + 0, B = slice + 16 MiB. The same calls back root-only N48N selector 100
++ * (RDNA3_SEL_DCN_FLIP) for tools/rdna3_fb_read --flip-test.
++ *
++ * The accelerator patch carries an identical copy of this header (MIT). Plain C, no kernel types, so the guest tool
++ * includes it too. Every struct starts with version + size; a caller fills both, the callee refuses a mismatch.
++ */
++#ifndef RDNA3_FB_ABI_H
++#define RDNA3_FB_ABI_H
++
++#include <stdint.h>
++
++#define RDNA3_FB_ABI_VERSION 1u
++
++/* callPlatformFunction names (p1 = the struct below, p2..p4 unused). kIOReturnNotReady while Stage E is not live. */
++#define RDNA3_FN_DCN_VBL_INFO "rdna3-dcn-vbl-info" /* p1: struct rdna3_vbl_info * (out) */
++#define RDNA3_FN_DCN_FLIP     "rdna3-dcn-flip"     /* p1: struct rdna3_flip_req * (in / out) */
++
++/* The two buffers, as offsets in the slice. 16 MiB each: 2560 x 1440 x 4 = 14.06 MiB fits, 3840 x 1080 x 4 too. */
++#define RDNA3_FB_BUF_STRIDE   (16ull << 20)
++#define RDNA3_FB_BUF_COUNT    2u
++
++struct rdna3_vbl_info {
++	uint32_t version;         /* in: RDNA3_FB_ABI_VERSION */
++	uint32_t size;            /* in: sizeof(struct rdna3_vbl_info) */
++	uint32_t frame_count;     /* OTG0_OTG_STATUS_FRAME_COUNT (24 bits) */
++	uint32_t v_pos;           /* OTG0_OTG_STATUS_POSITION.VERT_COUNT */
++	uint32_t h_pos;           /* OTG0_OTG_STATUS_POSITION.HORZ_COUNT */
++	uint32_t v_total;         /* OTG0_OTG_V_TOTAL + 1 (lines per frame) */
++	uint32_t h_total;         /* OTG0_OTG_H_TOTAL + 1 (pixels per line) */
++	uint32_t v_blank_start;   /* OTG0_OTG_V_BLANK_START_END.START (the line VUPDATE / the flip latch follows) */
++	uint32_t v_blank_end;     /* OTG0_OTG_V_BLANK_START_END.END */
++	uint32_t pclk_khz;        /* the mode Stage E programmed */
++	uint32_t refresh_millihz; /* the same mode's refresh, mHz (119998 for QHD120) */
++	uint32_t otg_control;     /* OTG0_OTG_CONTROL (bit 0 MASTER_EN) */
++	uint64_t abs_time;        /* mach_absolute_time() between the position and frame-count reads */
++	uint32_t front;           /* the buffer HUBP0 scans (0 = A, 1 = B) as last requested */
++	uint32_t pending;         /* 1 = the last flip has not latched yet */
++	uint64_t flips;           /* flips requested since Stage E went live */
++};
++
++enum {
++	RDNA3_FLIP_QUERY = 1,     /* pending / front / addresses only, 0 register writes */
++	RDNA3_FLIP_TO    = 2,     /* flip HUBP0 to buffer `index` at the next VUPDATE */
++	RDNA3_FLIP_PRIME_B = 3,   /* selector 100 only (the --flip-test): copy A's surface into B in the kernel, only while
++	                             A is the latched front, so a later flip to B shows the same picture */
++};
++
++/* Root-only N48N selector 100 (RDNA3_SEL_DCN_FLIP): scalar in [0] action (0 = vbl-info, else RDNA3_FLIP_*)
++ * [1] index; struct out = struct rdna3_vbl_info (action 0) or struct rdna3_flip_req (1..3), version / size filled by
++ * the kernel. */
++
++struct rdna3_flip_req {
++	uint32_t version;         /* in */
++	uint32_t size;            /* in: sizeof(struct rdna3_flip_req) */
++	uint32_t action;          /* in: RDNA3_FLIP_QUERY / RDNA3_FLIP_TO */
++	uint32_t index;           /* in: 0 = A, 1 = B (RDNA3_FLIP_TO) */
++	uint32_t pending;         /* out: SURFACE_FLIP_PENDING or EARLIEST_INUSE != the requested address */
++	uint32_t front;           /* out: the buffer last requested */
++	uint64_t request_mc;      /* out: PRIMARY_SURFACE_ADDRESS(_HIGH) as programmed */
++	uint64_t inuse_mc;        /* out: SURFACE_EARLIEST_INUSE(_HIGH) */
++	uint64_t buf_mc[2];       /* out: A's and B's MC addresses */
++	uint32_t flip_control;    /* out: HUBPREQ0_DCSURF_FLIP_CONTROL */
++	uint32_t writes;          /* out: register writes this call made */
++};
++
++#endif /* RDNA3_FB_ABI_H */
+-- 
+2.53.0
+

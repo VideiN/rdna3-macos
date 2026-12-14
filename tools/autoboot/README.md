@@ -25,6 +25,12 @@ brought up the GPU and its DCN scanout, and `NMXAccel` / `PhxAMDFB` (VermilionAc
     - WindowServer is back and keeps its pid for 5 s;
     - `debug.nvaccel_iop_ok` is above 0 and advancing;
     - there is no new `WindowServer*.ips`.
+
+    Task 032: loginwindow's auth / logout cycle can end the restarted WindowServer's session; it exits cleanly (no
+    `.ips`) and launchd starts another within seconds. Such a clean session handoff is waited out, not counted as a
+    crash: a pid change, or a gap of up to 15 s with no WindowServer, with no new `.ips` (at most two per boot). The
+    window grows to fit it, and the respawned WindowServer must then keep its pid for 5 s with `debug.nvaccel_iop_ok`
+    advancing after the handoff. A pid change with a new `.ips`, or no respawn within 15 s, still fails.
 11. Logs `SUCCESS` and stays asleep, so that launchd's shutdown TERM sets SHOWFULLNAME back to true for the next boot's
     first (non-Metal) WindowServer.
 

@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.15.0
+VERSION  = 0.15.1
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -24,7 +24,7 @@ GEN      = $(BUILD)/gen
 
 SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp amd/smu13_dal.cpp amd/gfx11_recover.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
            amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/gfx11_cp.cpp amd/mes11.cpp amd/gpuvm.cpp \
-           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp amd/dcn32_lowpower.cpp iokit/RDNA3Dcn32.cpp iokit/RDNA3LowPower.cpp \
+           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp amd/dcn32_lowpower.cpp amd/dcn32_flip.cpp iokit/RDNA3Dcn32.cpp iokit/RDNA3DcnFlip.cpp iokit/RDNA3LowPower.cpp \
            iokit/RDNA3FBSquatter.cpp iokit/RDNA3SmuPin.cpp iokit/RDNA3GfxCg.cpp amd/gfx11_cg.cpp \
            amd/vcn4.cpp amd/mmhub3.cpp iokit/RDNA3Vcn4.cpp
 SRCS_C   = iokit/kmod_info.c
@@ -118,9 +118,9 @@ GC_OFFSET_H = $(LINUX_REF)/gc_11_0_0_offset.h
 SMUIO_OFFSET_H = $(LINUX_REF)/smuio_13_0_6_offset.h
 DCN_OFFSET_H = $(LINUX_REF)/dcn_3_2_0_offset.h
 NBIO_OFFSET_H = $(LINUX_REF)/nbio_4_3_0_offset.h
-DCN_SRCS = tools/test_dcn.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp amd/dcn32_lowpower.cpp
+DCN_SRCS = tools/test_dcn.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp amd/dcn32_lowpower.cpp amd/dcn32_flip.cpp
 DMCUB_BIN = $(FW)/dcn_3_2_0_dmcub.bin
-$(BUILD)/test_dcn: $(DCN_SRCS) amd/dcn32.hpp amd/dcn32_regs.inc amd/vbios_obj.hpp amd/hwio.hpp amd/dmub32.hpp amd/dcn32_ddc.hpp amd/dcn32_dplink.hpp amd/dcn32_scanout.hpp amd/dcn32_dpwatch.hpp amd/dcn32_lowpower.hpp tools/test_dcn_bc.inc tools/test_dcn_dl.inc tools/test_dcn_so.inc tools/test_dcn_watch.inc tools/test_dcn_lowpower.inc
+$(BUILD)/test_dcn: $(DCN_SRCS) amd/dcn32.hpp amd/dcn32_regs.inc amd/vbios_obj.hpp amd/hwio.hpp amd/dmub32.hpp amd/dcn32_ddc.hpp amd/dcn32_dplink.hpp amd/dcn32_scanout.hpp amd/dcn32_dpwatch.hpp amd/dcn32_lowpower.hpp amd/dcn32_flip.hpp amd/rdna3_fb_abi.h tools/test_dcn_flip.inc tools/test_dcn_bc.inc tools/test_dcn_dl.inc tools/test_dcn_so.inc tools/test_dcn_watch.inc tools/test_dcn_lowpower.inc
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(DCN_SRCS) -o $@
 REC_SRCS = tools/test_recover.cpp amd/gfx11_recover.cpp
@@ -158,7 +158,7 @@ $(BUILD)/rdna3_recover_test: tools/rdna3_recover_test.c tools/fd3_shader.h amd/n
 	    -framework CoreFoundation -o $@
 recover_test: $(BUILD)/rdna3_recover_test
 # task 022: selector 99 framebuffer read-back (run with sudo) and the IOSurface Metal test (allow-listed by name)
-$(BUILD)/rdna3_fb_read: tools/rdna3_fb_read.c amd/n48n_abi.h
+$(BUILD)/rdna3_fb_read: tools/rdna3_fb_read.c amd/n48n_abi.h amd/rdna3_fb_abi.h
 	@mkdir -p $(BUILD)
 	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_fb_read.c -framework IOKit -framework CoreFoundation -o $@
 $(BUILD)/rdna3_iosurface_test: tools/rdna3_iosurface_test.m

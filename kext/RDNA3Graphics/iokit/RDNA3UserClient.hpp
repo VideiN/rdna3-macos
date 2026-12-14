@@ -89,4 +89,5 @@ private:
 	IOReturn doFbRead(IOExternalMethodArguments *a);
 	IOReturn doScanout(IOExternalMethodArguments *a);   // task 026: selector 98
 	IOReturn doSmuMetrics(IOExternalMethodArguments *a);   // task 026 R-f: selector 97
+	IOReturn doDcnFlip(IOExternalMethodArguments *a);      // task 032: selector 100
 };

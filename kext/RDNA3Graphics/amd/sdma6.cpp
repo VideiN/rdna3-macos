@@ -282,6 +282,30 @@ int submit(Queue &q, const uint32_t *dw, uint32_t n, SubmitInfo *info)
 	return kOk;
 }
 
+int waitRptrWb(const Queue &q, uint64_t want, uint64_t *rptr, uint32_t *polls)
+{
+	uint64_t v = 0;
+	uint32_t n = 0;
+	int st = kErrTimeout;
+	for (;;) {
+		if (!readRptrWb(q, &v)) {
+			st = kErrMem;
+			break;
+		}
+		if (v == want) {
+			st = kOk;
+			break;
+		}
+		if (n >= kRptrWbPolls)
+			break;
+		q.io.udelay(q.io.ctx, kRptrWbPollUs);
+		n++;
+	}
+	if (rptr) *rptr = v;
+	if (polls) *polls = n;
+	return st;
+}
+
 int pollDword(const Queue &q, uint64_t off, uint32_t expect, uint32_t timeoutUs, uint32_t *val, uint32_t *waitedUs)
 {
 	uint32_t waited = 0, v = 0;

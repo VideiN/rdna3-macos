@@ -67,6 +67,9 @@ enum {
                                  _HIGH, DPG0_CONTROL. Administrator only, register reads only (task 026) */
     RDNA3_SEL_FB_READ  = 99,  /* in [0] offset [1] length [2] user VA   out [0] bytes copied. Administrator only, read-only:
                                  copies [offset, offset + length) of the 48 MiB framebuffer slice (task 022) to the caller */
+    RDNA3_SEL_DCN_FLIP = 100, /* in [0] action (0 vbl-info, 1 query, 2 flip to [1] = 0 A / 1 B, 3 prime B from A)
+                                 struct out: rdna3_vbl_info (action 0) / rdna3_flip_req (amd/rdna3_fb_abi.h). Administrator
+                                 only: the same calls PhxAMDFB makes through callPlatformFunction (task 032) */
 };
 
 /* RDNA3_SEL_SMU_METRICS (task 026 R-f). smu[] = SmuMetrics_t from Linux smu13_driver_if_v13_0_0.h (368c8aaaef5e,

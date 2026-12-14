@@ -16,6 +16,7 @@
 #include "RDNA3Graphics.hpp"
 #include "amd/gpuvm.hpp"
 #include "amd/n48n_abi.h"
+#include "amd/rdna3_fb_abi.h"
 
 #define LOG(fmt, ...) IOLog("[RDNA3] " fmt "\n", ##__VA_ARGS__)
 
@@ -24,7 +25,7 @@ OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 1500;   // 0.15.0
+constexpr uint32_t kKextBuild = 1501;   // 0.15.1
 constexpr uint64_t kRecoverGraceNs = 250000000ull;   // task 029: after a soft recovery, up to 250 ms more for the target
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 // task 029 (d1): a waiter checks the stall clock this often while it waits, so the recovery fires near the 1 s
@@ -216,6 +217,7 @@ IOReturn IOAccelRDNA3NativeClient::externalMethod(uint32_t selector, IOExternalM
 		case RDNA3_SEL_FB_READ:  r = doFbRead(a); break;
 		case RDNA3_SEL_SCANOUT:  r = doScanout(a); break;
 		case RDNA3_SEL_SMU_METRICS: r = doSmuMetrics(a); break;
+		case RDNA3_SEL_DCN_FLIP: r = doDcnFlip(a); break;
 		default:                 r = kIOReturnBadArgument; break;
 		}
 	}
@@ -290,6 +292,37 @@ IOReturn IOAccelRDNA3NativeClient::doSmuMetrics(IOExternalMethodArguments *a)
 	if (!privileged_)
 		return kIOReturnNotPrivileged;
 	return owner_->smuMetrics(static_cast<rdna3_smu_sample *>(a->structureOutput));
+}
+
+// task 032: selector 100, root only. Action 0 = vbl-info, 1..3 = RDNA3_FLIP_QUERY / _TO / _PRIME_B.
+IOReturn IOAccelRDNA3NativeClient::doDcnFlip(IOExternalMethodArguments *a)
+{
+	if (a->scalarInputCount != 2 || a->scalarOutputCount != 0 || a->structureInputSize != 0 ||
+	    a->structureInputDescriptor || a->structureOutputDescriptor)
+		return kIOReturnBadArgument;
+	if (!privileged_)
+		return kIOReturnNotPrivileged;
+	const uint64_t action = a->scalarInput[0], index = a->scalarInput[1];
+	if (action == 0) {
+		if (a->structureOutputSize != sizeof(rdna3_vbl_info))
+			return kIOReturnBadArgument;
+		rdna3_vbl_info *v = static_cast<rdna3_vbl_info *>(a->structureOutput);
+		bzero(v, sizeof(*v));
+		v->version = RDNA3_FB_ABI_VERSION;
+		v->size = sizeof(*v);
+		return owner_->dcnVblInfo(v);
+	}
+	if (action > RDNA3_FLIP_PRIME_B || index > 0xffffffffull || a->structureOutputSize != sizeof(rdna3_flip_req))
+		return kIOReturnBadArgument;
+	rdna3_flip_req *q = static_cast<rdna3_flip_req *>(a->structureOutput);
+	bzero(q, sizeof(*q));
+	q->version = RDNA3_FB_ABI_VERSION;
+	q->size = sizeof(*q);
+	q->action = static_cast<uint32_t>(action);
+	q->index = static_cast<uint32_t>(index);
+	if (action == RDNA3_FLIP_PRIME_B)
+		return owner_->dcnFlipPrimeB(q);
+	return owner_->dcnFlip(q);
 }
 
 IOReturn IOAccelRDNA3NativeClient::doFbRead(IOExternalMethodArguments *a)
