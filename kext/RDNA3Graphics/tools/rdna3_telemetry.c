@@ -6,7 +6,9 @@
 // pins and the pipe-0 scanout status; the kext also logs each sample to serial) and reads the IOPowerManagement state
 // of the GPU's IOPCIDevice and of PhxAMDFB from the registry. Administrator only: run it with sudo.
 //   rdna3_telemetry [--interval MS] [--count N] [--tag TEXT] [--stop] [--max-hot C] [--max-power W] [--rate-hz HZ]
-//                   [--min-disp MHZ]
+//                   [--min-disp MHZ] [--detail]
+// --detail (task 036): after each sample line, one indented line from the same table: the GFX clock target and its
+//   averages before / after deep sleep, UCLK's, board power, and every nonzero ThrottlingPercentage[] by name.
 // One line per sample. The stop-rule flags are judged against the first sample:
 //   UCLK / FCLK  current clock below 95 % of its pin       PCIE  PcieRate / PcieWidth changed
 //   D3           a D3hot entry counter rose, or PMCSR left D0, or an IOPM state dropped
@@ -94,7 +96,8 @@ static uint32_t u32(const uint8_t *b) { return (uint32_t)b[0] | ((uint32_t)b[1] 
 struct m {
 	uint32_t clk[13], counter, d3e, d3x;
 	uint16_t memPost, fclkPost, gfxAct, uclkAct, busy, temp[13], power;
-	uint8_t rate, width, thr, thrIdx, fanPwm;
+	uint16_t gfxTgt, gfxPre, gfxPost, memPre, board;   // --detail
+	uint8_t rate, width, thr, thrIdx, fanPwm, thrAll[22], vmaxThr;
 	uint16_t fanRpm;
 };
 static void decode(const uint8_t *b, struct m *x)
@@ -113,6 +116,14 @@ static void decode(const uint8_t *b, struct m *x)
 	x->power = u16(b + RDNA3_SMU_M_SOCKET_POWER);
 	x->rate = b[RDNA3_SMU_M_PCIE_RATE];
 	x->width = b[RDNA3_SMU_M_PCIE_WIDTH];
+	x->gfxTgt = u16(b + RDNA3_SMU_M_GFXCLK_TARGET);
+	x->gfxPre = u16(b + RDNA3_SMU_M_GFXCLK_PREDS);
+	x->gfxPost = u16(b + RDNA3_SMU_M_GFXCLK_POSTDS);
+	x->memPre = u16(b + RDNA3_SMU_M_MEMCLK_PREDS);
+	x->board = u16(b + RDNA3_SMU_M_BOARD_POWER);
+	x->vmaxThr = b[RDNA3_SMU_M_VMAX_THROTTLING];
+	for (int i = 0; i < 22; i++)
+		x->thrAll[i] = b[RDNA3_SMU_M_THROTTLING + i];
 	for (int i = 0; i < 22; i++)
 		if (b[RDNA3_SMU_M_THROTTLING + i] > x->thr)
 			x->thr = b[RDNA3_SMU_M_THROTTLING + i], x->thrIdx = (uint8_t)i;
@@ -128,7 +139,7 @@ int main(int argc, char **argv)
 {
 	uint32_t interval = 1000, count = 0;
 	const char *tag = "";
-	int stop = 0, allowDpm = 0;
+	int stop = 0, allowDpm = 0, detail = 0;
 	uint32_t maxHot = 90, maxPower = 0, rateHz = 60, minDisp = 0;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--interval") && i + 1 < argc)
@@ -149,9 +160,11 @@ int main(int argc, char **argv)
 			allowDpm = 1;   // task 030: -rdna3-lowpower boots: the intended UCLK / FCLK drop is no flag
 		else if (!strcmp(argv[i], "--min-disp") && i + 1 < argc)
 			minDisp = (uint32_t)strtoul(argv[++i], NULL, 0);
+		else if (!strcmp(argv[i], "--detail"))
+			detail = 1;
 		else {
 			printf("usage: %s [--interval MS] [--count N] [--tag TEXT] [--stop] [--max-hot C] [--max-power W] [--rate-hz HZ] [--allow-dpm] "
-			       "[--min-disp MHZ]\n", argv[0]);
+			       "[--min-disp MHZ] [--detail]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -228,6 +241,21 @@ int main(int argc, char **argv)
 		       x.d3e, x.d3x, s.pmcsr, s.drv_pm_state, pciPm, fbPm, (unsigned long long)s.scan[0], hz,
 		       (unsigned long long)s.scan[2], (unsigned long long)s.scan[4], (unsigned long long)s.scan[8], s.pin,
 		       s.uclk_pin_mhz, s.fclk_pin_mhz, f[0] ? " -> FLAG" : "", f);
+		if (detail && !s.status) {
+			static const char *const thrName[22] = {"EDGE", "HOTSPOT", "HOTSPOT_G", "HOTSPOT_M", "MEM", "VR_GFX", "VR_MEM0",
+			                                        "VR_MEM1", "VR_SOC", "VR_U", "LIQUID0", "LIQUID1", "PLX", "TDC_GFX",
+			                                        "TDC_SOC", "TDC_U", "PPT0", "PPT1", "PPT2", "PPT3", "FIT", "APCC_PLUS"};
+			char t[400] = "";
+			for (int i = 0; i < 22; i++)
+				if (x.thrAll[i]) {
+					char one[24];
+					snprintf(one, sizeof(one), " %s %u%%", thrName[i], x.thrAll[i]);
+					strncat(t, one, sizeof(t) - strlen(t) - 1);
+				}
+			printf("    detail: GFX target %u preDs %u postDs %u MHz | UCLK preDs %u postDs %u MHz | board %u W socket %u W | "
+			       "throttling:%s%s | vmax %u%%\n",
+			       x.gfxTgt, x.gfxPre, x.gfxPost, x.memPre, x.memPost, x.board, x.power, t[0] ? t : " none", "", x.vmaxThr);
+		}
 		lastFrames = frames;
 		lastUs = s.uptime_us;
 		if (f[0]) {

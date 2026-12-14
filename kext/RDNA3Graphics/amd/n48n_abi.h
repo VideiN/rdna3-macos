@@ -77,19 +77,28 @@ enum {
 #define RDNA3_SMU_METRICS_BYTES       248u   /* sizeof(SmuMetrics_t) = 244, rounded up to dwords */
 #define RDNA3_SMU_M_CURR_CLOCK        0u     /* uint32_t[13], PPCLK order: GFX SOC UCLK FCLK DCLK0 VCLK0 DCLK1 VCLK1 DISP
                                                 DPP DPREF DCF DTB (MHz) */
+#define RDNA3_SMU_M_GFXCLK_TARGET     52u    /* uint16_t AverageGfxclkFrequencyTarget (task 036 --detail) */
+#define RDNA3_SMU_M_GFXCLK_PREDS      54u    /* uint16_t AverageGfxclkFrequencyPreDs */
+#define RDNA3_SMU_M_GFXCLK_POSTDS     56u    /* uint16_t AverageGfxclkFrequencyPostDs */
 #define RDNA3_SMU_M_FCLK_POSTDS       60u    /* uint16_t AverageFclkFrequencyPostDs */
+#define RDNA3_SMU_M_MEMCLK_PREDS      62u    /* uint16_t AverageMemclkFrequencyPreDs */
 #define RDNA3_SMU_M_MEMCLK_POSTDS     64u    /* uint16_t AverageMemclkFrequencyPostDs */
 #define RDNA3_SMU_M_PCIE_BUSY         74u    /* uint16_t PCIeBusy */
 #define RDNA3_SMU_M_COUNTER           80u    /* uint32_t MetricsCounter */
 #define RDNA3_SMU_M_GFX_ACTIVITY      104u   /* uint16_t AverageGfxActivity */
 #define RDNA3_SMU_M_UCLK_ACTIVITY     106u   /* uint16_t AverageUclkActivity */
 #define RDNA3_SMU_M_SOCKET_POWER      116u   /* uint16_t AverageSocketPower (W) */
+#define RDNA3_SMU_M_BOARD_POWER       118u   /* uint16_t AverageTotalBoardPower (W) */
 #define RDNA3_SMU_M_TEMPERATURE       120u   /* uint16_t[13] AvgTemperature: EDGE HOTSPOT HOTSPOT_G HOTSPOT_M MEM ... (C) */
 #define RDNA3_SMU_M_PCIE_RATE         148u   /* uint8_t PcieRate */
 #define RDNA3_SMU_M_PCIE_WIDTH        149u   /* uint8_t PcieWidth */
 #define RDNA3_SMU_M_FAN_PWM           150u   /* uint8_t AvgFanPwm (%) */
 #define RDNA3_SMU_M_FAN_RPM           152u   /* uint16_t AvgFanRpm */
-#define RDNA3_SMU_M_THROTTLING        154u   /* uint8_t[22] ThrottlingPercentage */
+#define RDNA3_SMU_M_THROTTLING        154u   /* uint8_t[22] ThrottlingPercentage, THROTTLER_*_BIT order: 0 TEMP_EDGE 1 TEMP_HOTSPOT
+                                                2 HOTSPOT_G 3 HOTSPOT_M 4 MEM 5 VR_GFX 6 VR_MEM0 7 VR_MEM1 8 VR_SOC 9 VR_U
+                                                10 LIQUID0 11 LIQUID1 12 PLX 13 TDC_GFX 14 TDC_SOC 15 TDC_U 16 PPT0 17 PPT1
+                                                18 PPT2 19 PPT3 20 FIT 21 GFX_APCC_PLUS */
+#define RDNA3_SMU_M_VMAX_THROTTLING   176u   /* uint8_t VmaxThrottlingPercentage */
 #define RDNA3_SMU_M_D3HOT_ENTRY       180u   /* uint32_t[4] D3HotEntryCountPerMode (BACO MSR BAMACO ULPS) */
 #define RDNA3_SMU_M_D3HOT_EXIT        196u   /* uint32_t[4] D3HotExitCountPerMode */
 #define RDNA3_SMU_SAMPLE_VERSION      1u
