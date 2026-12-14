@@ -158,7 +158,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Mesa RADV Darwin patches (MIT, as Mesa)
 
-`patches/mesa/0018`..`0021` (rdna3-macos, MIT) apply on top of Mesa `f5cb8ee0` plus Vermilion's
+`patches/mesa/0018`..`0022` (rdna3-macos, MIT) apply on top of Mesa `f5cb8ee0` plus Vermilion's
 `patches/mesa/0001..0017`, which this repository references but does not copy. Those 17 patches are MIT, as Mesa:
 `0001..0009` are Cobalt64's Navi48-MacOS RADV Darwin backend (`LICENSES/MIT-Cobalt64.txt`; the same work is in
 `twhippp/7000-macos` `mesa-patches/`), `0010..0017` are Vermilion's (`LICENSES/MIT-Vermilion.txt`). The Mesa tree and
@@ -222,7 +222,8 @@ They are distributed under the same PolyForm Noncommercial license with the Requ
 MacKernelSDK (acidanthera, `3f750085caa17ec3a7880f11c11bf4f48cd6a164`, BSD-3-Clause / APSL headers, not copied). The
 built kext is not committed. `userland/accel-kext/install_qhd120_accel.sh` (task 028, MIT) and `install_v3_accel.sh` (task 032, MIT) only copy a
 built bundle into `/Library/Extensions` (and, for v3, the built RADV dylib over its installed copies) and run `kmutil` /
-`codesign`; they contain none of that code.
+`codesign`; they contain none of that code. `install_radv_035.sh` (task 035, MIT) likewise only copies the built RADV
+dylib over its installed copies and re-signs the NVMTLDriver bundle.
 
 `kext/RDNA3Graphics/tools/kc_extract.py` (MIT, ours) reads Apple's kernel collections and the kext's own source to
 check vtable layouts; it copies nothing. `kext/RDNA3Graphics/tools/metaltest.m` and `rdna3_metal3d_test.m` (MIT, ours)

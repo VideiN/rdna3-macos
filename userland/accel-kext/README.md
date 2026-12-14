@@ -128,3 +128,14 @@ Afterwards, `debug.phxfb_vbl_locked_ticks` advances, and `RADV_DARWIN_PROXY=1 ~/
 (one stderr line says so). The A/B flip stays off until `sudo sysctl debug.phxfb_flip=1`. Roll back both with
 `sudo ROLLBACK=1 sh install_v3_accel.sh`, then Allow + restart. The installer was exercised end to end against copies
 in `/tmp`: install, idempotent re-run, rollback, and a tampered stage refused.
+
+**RADV only (task 035, Mesa 0022):** [`install_radv_035.sh`](install_radv_035.sh) (MIT) replaces the three installed
+copies of `libvulkan_radeon.dylib` (NVMTLDriver bundle, `PhxGPU/nvmtl`, `~/vk`) with the staged
+`~/rdna3-staging/libvulkan_radeon-035.dylib` (sha256 `c613405e…`, checked). Each copy is backed up once to
+`.pre-035`; the bundle's backup goes next to the bundle. The script then re-signs and verifies the bundle.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_radv_035.sh`. There is no kext change and no reboot: quit and reopen Safari
+  so its new WebKit GPU process loads the new dylib. WindowServer keeps the old dylib until logout or restart.
+- **Roll back:** `sudo ROLLBACK=1 sh install_radv_035.sh`.
+- **Tested** as root against copies in `/tmp`: install, idempotent re-run, rollback to the original bytes, and
+  `codesign --verify --strict`.

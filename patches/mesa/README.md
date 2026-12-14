@@ -20,6 +20,15 @@ Apply in order, with `git am`:
    `RDNA3Graphics` (a sandbox admitting only `IOAccelerator`, e.g. WebKit's GPU process) falls back to
    VermilionAccel's `'N48N'` proxy (`NMXAccel`, accel patch 0013) unless the kext answered ExclusiveAccess;
    `RADV_DARWIN_PROXY=1` forces it. One stderr line names the proxy path whenever it is taken.
+6. `0022-radv-darwin-place-cs-and-upload-buffers-in-gtt.patch` (task 035): on Darwin, `radv_amdgpu_cs_domain()`
+   returns GTT (VRAM only with `RADV_PERFTEST=sam`). Every CPU-written command-stream BO takes that domain: the IB
+   chunks, the command buffer's upload buffer, the fence / EOP-bug BOs, the shadow-register and gfx init preambles.
+   Application allocations are unchanged. Upstream chose VRAM ("SAM") here because visible VRAM was mostly free and the
+   Darwin winsys reports no PCIe bandwidth. But the CPU reaches VRAM through a write-combined BAR, where reads are
+   uncached, and clang stores zero dwords as `and $0, mem` (load + store): 1.8 us each into BAR VRAM, 0.4 ns into
+   cached GTT, measured (task 034). That was about a third of a CPU core inside `radv_CmdDrawIndexed` in Safari's GPU
+   process. The patch body carries no prose and the trailer `Generated-by: LLM`, as Mesa's `AGENTS.md` asks of
+   AI-written commits; this README is its description.
 
 ```
 git init mesa && cd mesa
@@ -32,4 +41,4 @@ Build (macOS x86_64; meson >= 1.4, Python >= 3.10 with mako / pyyaml / markupsaf
 glslangValidator): Vermilion `scripts/build/radv.sh` options (`-Dvulkan-drivers=amd -Dllvm=disabled
 -Dgallium-drivers= -Dplatforms= ...`), `ninja src/amd/vulkan/libvulkan_radeon.dylib`, `codesign -fs -`.
 
-License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0021; see `THIRD_PARTY_NOTICES.md`).
+License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0022; see `THIRD_PARTY_NOTICES.md`).

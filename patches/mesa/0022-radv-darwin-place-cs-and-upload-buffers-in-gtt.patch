@@ -1,0 +1,29 @@
+From 8568ee20a672ad69ee1191246b3376c1a86b2d78 Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Tue, 15 Dec 2026 04:54:57 +0900
+Subject: [PATCH] radv/darwin: place CS and upload buffers in GTT
+
+SPDX-License-Identifier: MIT
+Generated-by: LLM
+---
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+index 430ad0a..c2b6633 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -211,6 +211,10 @@ radv_amdgpu_cs_domain(const struct radeon_winsys *_ws)
+ {
+    const struct radv_amdgpu_winsys *ws = (const struct radv_amdgpu_winsys *)_ws;
+ 
++#ifdef __APPLE__
++   return (ws->perftest & RADV_PERFTEST_SAM) ? RADEON_DOMAIN_VRAM : RADEON_DOMAIN_GTT;
++#endif
++
+    bool enough_vram = ws->info.all_vram_visible || p_atomic_read_relaxed(&ws->alloc_tracker->allocated_vram_vis) * 2 <=
+                                                       (uint64_t)ws->info.vram_vis_size_kb * 1024;
+ 
+-- 
+2.53.0
+
