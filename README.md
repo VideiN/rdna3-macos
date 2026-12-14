@@ -9,7 +9,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 - **Guest OS**: macOS Tahoe `26.7.3` (Darwin `25.6.0`, Build `25G342`, `x86_64`), OpenCore KVM/VFIO passthrough (`BAR0 = 1 GiB`)
 - **Host OS**: Ubuntu `26.04.1 LTS` (Linux `7.0.0-48-generic`, KVM/QEMU + `vfio-pci`)
 
-## Current Status (`RDNA3Graphics 0.14.0`, build 1400)
+## Current Status (`RDNA3Graphics 0.15.0`, build 1500)
 
 - **Kernel driver (`kext/RDNA3Graphics/`, 100% MIT / BSD-3-Clause)**:
   - PCI BAR0/2/5 bring-up, IP Discovery (`61/61` instances verified against Linux golden dump), RSMU/SMN access
@@ -19,6 +19,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
   - `gfx_v11_0` GFX clock gating + SMU UCLK/FCLK pin + Linux DCHUBBUB watermarks (`~68 W` pinned default) and opt-in `b15` low-power idle (`-rdna3-lowpower`: `DET0=9` + `DAL TABLE_WATERMARKS` + DRAM stutter + UCLK/FCLK unpin + `SetFclkSwitchAllow(1)` + 200 ms kernel underflow watchdog → **`18.2 W` @ 1080p60**, **`19.2 W` @ 2560×1440 120 Hz**, 0 RPM fan, 42°C hotspot, 0 underflows)
   - Hardened DAL `0x09` stale hard-minimum release (`145 MHz` true DPM0 on idle/noscanout, `156 MHz` for `1080p60`, `521 MHz` for `1440p120`)
   - Per-VMID `SQ_CMD` soft GPU recovery (`VMID 1..7`, `CHECK_VMID`) recovering both latched VM faults and endless shaders in `~1.02 s` without crashing `WindowServer`
+  - Opt-in **VCN 4.0** hardware video engine (`-rdna3-vcn`: `vcn_4_0_0.bin` `0x09118010`, PSP `LOAD_IP_FW` 13/49, SMU `PowerUpVcn`/`PowerDownVcn`, DPG unified decode/encode ring + **MMHUB 3.0** user VM `VMID 1..7` + `N48N` `ip_type 7` submission — coexists with `b15` low-power & QHD 120 Hz at **`19.2 W` idle**, 0 MMHUB faults)
   - DCN 3.2 DMUB (`0x07002F00`), VBIOS board map, HPD/AUX/DDC live EDID (`256 B`) + DPCD discovery, native DP 8b/10b link training (`HBR ×4` and `HBR2 ×4`), live Pipe 0 (`OTG0/HUBP0/DPP0/MPC0/OPP0/DIG4`) physical scanout at `1920×1080 @ 60 Hz`, `2560×1440 @ 60 Hz`, and **`2560×1440 @ 120.0 Hz`** (`2-ppc`, `DET0=9`, `521 MHz`), plus active DP stream/HPD watchdog (`dcn32_dpwatch`)
   - MIT `RDNA3FBSquatter` (`IOFramebuffer` category on `1002:744c`) + live `rdna3-fb-edid` / `rdna3-fb-active-*` / `rdna3-fb-native-*` properties + PCI `model = "AMD Radeon RX 7900 XTX"`
 - **Userland & Desktop Stack (`userland/`, `patches/mesa/`, `tools/autoboot/`)**:
