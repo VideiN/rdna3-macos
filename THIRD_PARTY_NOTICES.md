@@ -181,9 +181,10 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 
 `userland/metal-plugin/` points at Vermilion `src/metal-plugin` (same commit): NullMoth Systems' NVIDIA Metal plugin
 with Vermilion's changes, PolyForm-Noncommercial-1.0.0 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`,
-`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0003` are
+`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0004` are
 rdna3-macos changes to that source (`NVMTL_RUNTIME_DIR`, a bundle-relative `libvulkan_radeon.dylib`, an RDNA3Graphics
-GPU selects RADV, the system GPUCompiler `libLLVM.dylib` as the in-memory bitcode reader; the last is loaded at run
+GPU selects RADV, the system GPUCompiler `libLLVM.dylib` as the in-memory bitcode reader, GPU copy-out of unaligned
+IOSurfaces; the last is loaded at run
 time from the dyld shared cache and is not redistributed) and are distributed under the same PolyForm Noncommercial license with the Required Notice. The
 built bundle is not committed. `kext/RDNA3Graphics/tools/rdna3_msl_test.m` reproduces two of the plugin's conventions
 (the 12-word `metal2vulkan_dispatch_region` push constant and SpecId 0..2 for the threadgroup size; the negative-height
@@ -223,7 +224,8 @@ MacKernelSDK (acidanthera, `3f750085caa17ec3a7880f11c11bf4f48cd6a164`, BSD-3-Cla
 built kext is not committed. `userland/accel-kext/install_qhd120_accel.sh` (task 028, MIT) and `install_v3_accel.sh` (task 032, MIT) only copy a
 built bundle into `/Library/Extensions` (and, for v3, the built RADV dylib over its installed copies) and run `kmutil` /
 `codesign`; they contain none of that code. `install_radv_035.sh` (task 035, MIT) likewise only copies the built RADV
-dylib over its installed copies and re-signs the NVMTLDriver bundle.
+dylib over its installed copies and re-signs the NVMTLDriver bundle. `install_nvmtl_036.sh` (task 036, MIT) only copies the built
+NVMTLDriver executable into the installed bundle and re-signs it.
 
 `kext/RDNA3Graphics/tools/kc_extract.py` (MIT, ours) reads Apple's kernel collections and the kext's own source to
 check vtable layouts; it copies nothing. `kext/RDNA3Graphics/tools/metaltest.m` and `rdna3_metal3d_test.m` (MIT, ours)

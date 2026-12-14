@@ -1,0 +1,165 @@
+From 5c179a5a74f236e8591d1312faa358e13ac4cd6c Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Tue, 15 Dec 2026 05:11:44 +0900
+Subject: [PATCH] metal-plugin: unaligned IOSurfaces copied out by the GPU at
+ each seal
+
+rdna3-macos (task 036, B1): a single-plane IOSurface whose row is not on
+RADV's 256-byte linear pitch alignment (WebKit's canvas: 1501x1154, 6016-byte
+rows) was a private image read back on the CPU after every command buffer
+that drew it: an extra submit, a wait and a 6.9 MB memcpy each time (1635
+readbacks per 1453 command buffers in Fish Bowl). Its pages are now imported
+for the GPU too (the multi-plane path's _planeHost). Each part that drew it
+copies the image to the pages at its seal, on the GPU; the completion only
+moves the seed (write lock + unlock), as the readback did, and records it.
+The copy-in is the existing in-command-buffer GPU copy, made only when the
+seed moved, so CPU or other-process writes are still picked up. A part
+sealed inside a render pass keeps the CPU readback. Not in WindowServer.
+Off: NVMTL_UNALIGNED_GPU_OUT=0, or the file /private/tmp/nvmtl-no-gpu-out.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ NVMTLDevice.m    | 27 ++++++++++++++++++++++++++-
+ NVMTLEventSync.m | 19 +++++++++++++++++--
+ NVMTLObjects.h   |  2 ++
+ NVMTLObjects.m   | 18 ++++++++++++++++++
+ 4 files changed, 63 insertions(+), 3 deletions(-)
+
+diff --git a/NVMTLDevice.m b/NVMTLDevice.m
+index 9be8549..aa816d8 100644
+--- a/NVMTLDevice.m
++++ b/NVMTLDevice.m
+@@ -1169,7 +1169,32 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
+               (plane != 0 || pplanes > 1) ? "more than one plane" : ((size_t)w * (bpp ? bpp : 4) > prow || h > IOSurfaceGetHeight(surf)) ? "image larger than the surface"
+               : (prow % 32) ? "the row is not a multiple of 32 bytes" : !nvmtl_vk_linear_pitch_ok(prow, bpp) ? "the row is not on the GPU's linear pitch alignment" : "the family VRAM could not be used", prow, pplanes);
+     }
+-    return nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
++    const int made = nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
++    // rdna3-macos task 036 (B1): a single-plane surface whose row is not on the linear pitch alignment (WebKit's canvas,
++    // 64-byte rows against RADV's 256) stays a private image, but its pages are imported for the GPU as well. Each part
++    // that drew it copies the image to the pages on the GPU at its seal (NVMTLEventSync.m); its completion only moves the
++    // seed, where it used to read the image back on the CPU through a separate submit. The copy-in is the GPU copy of
++    // nvmtl_surface_in_for_cb, made only when the seed moved (a CPU or other-process write). Not in WindowServer, whose
++    // surfaces follow its own ordering. Off: NVMTL_UNALIGNED_GPU_OUT=0, or the file /private/tmp/nvmtl-no-gpu-out.
++    if (!made && hostOn && surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && t->_i.bw <= 1) {
++        static int on = -1;
++        if (on < 0) { const char *e = getenv("NVMTL_UNALIGNED_GPU_OUT"), *me = getprogname();
++            on = !(e && e[0] == '0') && !(me && !strcmp(me, "WindowServer")); }
++        void *base = IOSurfaceGetBaseAddress(surf);
++        const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf), al = nvmtl_vk_host_import_align();
++        const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0, px = bpp ? bpp : 4;
++        if (on && access("/private/tmp/nvmtl-no-gpu-out", F_OK) != 0 && base && al && !((uintptr_t)base & (al - 1)) && alloc
++            && (size_t)w * px <= row && row % px == 0 && row <= UINT32_MAX && h <= sh && row * (h - 1) + (size_t)w * px <= alloc) {
++            nvk_buffer hb;
++            if (!nvmtl_vk_buffer_import_host(base, span, &hb)) {
++                t->_planeHost = hb; t->_planeHostOn = YES; t->_planeOff = 0; t->_planeRow = row; t->_gpuOut = YES;
++                static unsigned said; if (said++ < 8)
++                    nvlog("surface %u %ux%u row %zu -> private image, its pages imported: GPU copy-in on a new seed, GPU copy-out at each seal (task 036)",
++                          (unsigned)IOSurfaceGetID(surf), w, h, row);
++            }
++        }
++    }
++    return made;
+ }
+ 
+ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key;
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index 7a168a1..0241f1d 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -9,7 +9,7 @@
+ @interface NVMTLSubmissionPart : NSObject {
+ @public
+     nvk_cmdbuf commands;
+-    NSSet *resources, *surfaces;
++    NSSet *resources, *surfaces, *gpuOut;   // gpuOut: surfaces whose pages this part's own GPU copy updated (task 036)
+     NSArray *scratch;
+     id waitEvent, signalEvent;
+     uint64_t value;
+@@ -376,10 +376,24 @@ static int nvmtl_skip_empty_on(void) {
+                                                     (uint32_t)IOSurfaceGetBytesPerRow(t->_surf), 0)) {
+             static int said; if (said++ < 4) nvlog("scanout TILED: copy to the surface pages could not be encoded"); }
+     }
++    // rdna3-macos task 036: an unaligned surface (its private image, its pages imported) gets its pages from this part's own
++    // GPU copy; at completion only its seed moves (nvmtlSurfacePublishGpuOut). Inside a render pass the copy cannot be
++    // encoded: that part keeps the CPU readback (nvmtlSurfaceOut).
++    NSMutableSet *gpuOut = nil;
++    if (_c.cb && !_c.in_rp) for (NVMTLTexture *t in _surfDirty) if (t->_gpuOut && t->_planeHostOn && !t->_hostOn && t->_surf) {
++        if (nvmtl_vk_cmd_copy_image_to_buffer_layer(&_c, &t->_i, 0, 0, t->_i.w, t->_i.h, &t->_planeHost, t->_planeOff,
++                                                    (uint32_t)t->_planeRow, 0)) {
++            static int said; if (said++ < 4) nvlog("unaligned surface %u: GPU copy to its pages could not be encoded - CPU readback", (unsigned)IOSurfaceGetID(t->_surf));
++            continue;
++        }
++        if (!gpuOut) gpuOut = [NSMutableSet new];
++        [gpuOut addObject:t];
++    }
+     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
+     part->commands = _c;
+     memset(&_c, 0, sizeof(_c));
+     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
++    part->gpuOut = gpuOut;
+     nvmtl_surf_hold_seal(part);
+     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
+     static int after = -1; if (after < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
+@@ -785,7 +799,8 @@ static void nvmtl_gsub_ahead_pass1(void) {
+             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
+             // surface work below, which takes the surface's own lock
+             NSMutableArray *settled = [NSMutableArray new];
+-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
++            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled))
++                if (!([part->gpuOut containsObject:texture] ? [texture nvmtlSurfacePublishGpuOut] : [texture nvmtlSurfaceOut])) published = NO;
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
+diff --git a/NVMTLObjects.h b/NVMTLObjects.h
+index 61eeb81..64f4edb 100644
+--- a/NVMTLObjects.h
++++ b/NVMTLObjects.h
+@@ -50,6 +50,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return
+   nvk_buffer _scanVram; BOOL _scanOn;   // WindowServer's display surface drawn in VRAM, written back to _hostBuf at each seal
+   nvk_buffer _planeHost; BOOL _planeHostOn; size_t _planeOff, _planeRow;   // a plane the GPU cannot sample in place: its pages, GPU-copied into _i
+   BOOL _scanTiled;   // NVMTL_WS_SCANOUT_TILED: the display surface drawn into a tiled image _i, copied to _hostBuf at each seal
++  BOOL _gpuOut;   // rdna3-macos task 036: an unaligned surface's private image _i, copied to its pages (_planeHost) by the GPU at each seal
+   BOOL _stex;
+   uint64_t _resid;
+   NSUInteger _usage;
+@@ -62,6 +63,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return
+ - (void *)nvsampleview;
+ - (void)nvmtlSurfaceIn;
+ - (BOOL)nvmtlSurfaceOut;
++- (BOOL)nvmtlSurfacePublishGpuOut;   // rdna3-macos task 036: the part's GPU copy wrote the pages; move the seed only
+ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
+ @end
+ @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
+diff --git a/NVMTLObjects.m b/NVMTLObjects.m
+index ba32cd9..d745d77 100644
+--- a/NVMTLObjects.m
++++ b/NVMTLObjects.m
+@@ -1368,6 +1368,24 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
+     }
+ }
+ - (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
++// rdna3-macos task 036: the part that just completed copied this private image to the surface's pages on the GPU
++// (NVMTLEventSync.m, at its seal), so what nvmtlSurfaceOut would read back is already there. The write lock and unlock
++// move the seed as the readback's did (readers in other processes see a new seed after the GPU finished), and the new
++// seed is recorded, so the next copy-in is skipped unless someone else writes the surface.
++- (BOOL)nvmtlSurfacePublishGpuOut {
++    NVMTLTexture *r = _parent ? _parent : self;
++    if (!r->_surf) return YES;
++    @synchronized (nvmtl_surface_sync(r)) {
++        if (IOSurfaceLock(r->_surf, 0, NULL) != kIOReturnSuccess) { nvlog("surface-out (GPU copy): IOSurfaceLock FAILED"); return NO; }
++        uint32_t seed = 0;
++        if (IOSurfaceUnlock(r->_surf, 0, &seed) != kIOReturnSuccess) { nvlog("surface-out (GPU copy): IOSurfaceUnlock FAILED"); return NO; }
++        r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = nvmtl_vram_gen(r->_surf, r->_plane);
++        static unsigned long long n;
++        if (++n <= 4 || n % 5000 == 0) nvlog("surface-out #%llu by the GPU copy: %ux%u surface %u seed %u, no readback (task 036)", n,
++                                            r->_i.w, r->_i.h, (unsigned)IOSurfaceGetID(r->_surf), seed);
++    }
++    return YES;
++}
+ // A re-mark after the commit's (nvmtlSurfaceOutDirtied:) that found the accelerator lock taken is retried here, off the
+ // completion thread: a CPU lock that paged the surface off between the commit's two marks would otherwise leave its
+ // unfinished copy current until the surface is drawn again. Each retry is again a try that never waits for the lock,
+-- 
+2.53.0
+

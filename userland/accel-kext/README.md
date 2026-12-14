@@ -139,3 +139,13 @@ copies of `libvulkan_radeon.dylib` (NVMTLDriver bundle, `PhxGPU/nvmtl`, `~/vk`) 
 - **Roll back:** `sudo ROLLBACK=1 sh install_radv_035.sh`.
 - **Tested** as root against copies in `/tmp`: install, idempotent re-run, rollback to the original bytes, and
   `codesign --verify --strict`.
+
+**Metal plugin only (task 036, metal-plugin 0004):** [`install_nvmtl_036.sh`](install_nvmtl_036.sh) (MIT) replaces the
+`NVMTLDriver` executable of the installed bundle with the staged `~/rdna3-staging/NVMTLDriver-036` (sha256 `e99c9e49…`,
+checked). It keeps the bundle's dylibs and `Info.plist`, backs the executable up once next to the bundle
+(`NVMTLDriver.bundle-NVMTLDriver.pre-036`), and re-signs the bundle with `--verify --deep --strict`.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_nvmtl_036.sh`, then reopen Safari.
+- **Roll back:** `sudo ROLLBACK=1 sh install_nvmtl_036.sh`.
+- **Tested** against a copy: install, idempotent re-run, `rdna3_unaligned_surface_test --bundle` on the installed copy
+  (9/0), and rollback to the original bytes.
