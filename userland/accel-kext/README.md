@@ -39,9 +39,11 @@ above. The rest of this directory (`build.sh`, `SOURCE.sha256`, this README) is 
 | `0007-accel-NMX_FB-PhxAMDFB-on-RDNA3Graphics-slice-virtual.patch` | under `NMX_FB`, `PhxAMDFB` takes its surface from `rdna3-fb-phys` / `rdna3-fb-size` on the `IOPCIDevice` (1920×1080, row 7680) and refuses to start without them. It skips `phxfb-boot` arming and `getConsoleInfo`, serves the synthetic `RDNA3 Virtual` 1920×1080@60 EDID, never maps BAR5 (no OTG reads, no flips, no flip-B in the TMR) and has no VRAM pool, rotated modes, head 1 or hp0 hot-plug |
 | `0008-accel-NMX_FB-keeps-NMXHeadlessVram-as-the-VRAM-provi.patch` | `vramService()` prefers `NMXHeadlessVram` under `NMX_FB` |
 | `0009-accel-NMX_FB-leaves-debug.nmxaccel_headless-at-0.patch` | under `NMX_FB`, `debug.nmxaccel_headless` stays 0 and `NMXAccelHeadless = No` (WindowServer may use the device) |
-| `0010-accel-NMX_FB-arms-the-display-pipe-when-the-virtual-.patch` | under `NMX_FB`, 500 ms after head 0 publishes the accelerator runs `debug.nvaccelfb=3` and `debug.nvaccel_iop=1` itself, once; `-nmxfbnoarm` skips it. The AGDC stays off |
+| ~~`0010-accel-NMX_FB-arms-the-display-pipe-when-the-virtual-.patch`~~ | **withdrawn in task 028.** Its 500 ms auto-arm (`debug.nvaccelfb=3` + `debug.nvaccel_iop=1` from a thread call after head 0 published) ran before WindowServer had opened `PhxAMDFB` and panicked (task 025 `v1`, CR2 `0x120` in `getAttributeExt`); every later boot needed `-nmxfbnoarm`. The LaunchDaemon `local.rdna3boot` ([`../../tools/autoboot`](../../tools/autoboot)) now arms after WindowServer is up. The `debug.phxagdc`, `debug.nvaccel_iop` and `debug.nvaccelfb` sysctls are unchanged. `-nmxfbnoarm` is now a no-op for this kext (the 1080p60 build `908e6ad8…` still honours it) |
+| `0011-accel-NMX_FB-PhxAMDFB-takes-its-mode-from-rdna3-fb-a.patch` | task 028: `PhxAMDFB` takes width, height, row and refresh from `rdna3-fb-active-{width,height,pitch,refresh-mhz}` (RDNA3Graphics 0.12.1+: the mode its DCN pipe scans out). Accepted whole: width 640..7680 and even, height 480..4320, row >= 4 x width and 256-byte aligned, row x height inside `rdna3-fb-size`; refresh 30..240 Hz, or 60 Hz alone. Otherwise the 1920×1080 row 7680 60 Hz panel of 0007. Mode info (16.16 refresh, 119.998 Hz = `0x0077FF7C`), pixel info, the display pipe's surface description, `PhxFB*` for the AGDC and the software VBL period (8,333,472 ns at 119.998 Hz) all follow |
+| `0012-accel-NMX_FB-PhxAMDFB-serves-the-monitor-s-EDID-from.patch` | task 028: `loadEdid` serves `rdna3-fb-edid` (RDNA3Graphics 0.12.0+, the monitor's EDID over DP AUX) when `phxedid::check` accepts it (128 / 256 bytes, header, block checksums): `phx-edid-live` true. Otherwise 0007's "RDNA3 Virtual" EDID, `phx-edid-live` false |
 
-Without `NMX_FB`, 0006–0010 change nothing that is compiled: the headless bundle, signature included, is byte-identical
+Without `NMX_FB`, 0006–0012 change nothing that is compiled: the headless bundle, signature included, is byte-identical
 to task 021's (`f1bb7712…`, checked in task 022).
 
 ## The hand-off (`nmxgpu-claimed`)
@@ -89,3 +91,18 @@ The Metal plugin goes to `/Library/GPUBundles` (needs `CSR_ALLOW_UNRESTRICTED_FS
 - `nvmtl-allow.txt`, listing only the programs that may get the device.
 
 All files `root:wheel`, `go-w`.
+
+## Task 028: the QHD 120 Hz build, staged
+
+`NMX_FB=1 build.sh` with patches 0011 / 0012 gives the build that follows RDNA3Graphics 0.12.1's scanout
+(`rdna3-fb-active-*`: 2560×1440 @ 119.998 Hz with `rdna3-mode=native`, 1920×1080 @ 60 otherwise) and serves the
+monitor's EDID. It is **staged, not installed**: the installed, approved 1080p60 build `908e6ad8…` stays in
+`/Library/Extensions` until the user can click Allow. On the guest, `~/rdna3-staging/` holds `VermilionAccel-qhd120.kext`,
+`VermilionAccel-qhd120.sha256` and [`install_qhd120_accel.sh`](install_qhd120_accel.sh) (MIT):
+1. `sudo sh ~/rdna3-staging/install_qhd120_accel.sh`: it checks the staged hashes, backs up the installed kext once to
+   `VermilionAccel-1080p60-backup.kext`, copies the staged bundle in (root:wheel, 0755 / 0644) and runs `kmutil load -p`;
+2. System Settings > Privacy & Security > Allow, then restart;
+3. on the host, switch the OpenCore boot-args to `rdna3-mode=native` (snapshot / restore procedure).
+
+The LaunchDaemon in [`../../tools/autoboot`](../../tools/autoboot) arms the display pipe at every boot. Roll back with
+`sudo ROLLBACK=1 sh install_qhd120_accel.sh`, then Allow + restart.

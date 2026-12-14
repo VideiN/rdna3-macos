@@ -1281,6 +1281,31 @@ void RDNA3Graphics::dalRelease(const char *why)
 	    dal_.dead ? " (DEAD)" : "");
 }
 
+// ---- task 028: the mode the framebuffer client presents (the live Stage E mode, else the 1080p60 virtual panel) --------
+void RDNA3Graphics::publishFbActive()
+{
+	if (!pci_)
+		return;
+	const bool live = scanLive_ && scanRep_;
+	const scanout::FbActive a = scanout::fbActive(live, live ? scanRep_->mode : scanout::Mode{});
+	const struct {
+		const char *k;
+		uint32_t v;
+	} kv[] = {
+		{"rdna3-fb-active-width", a.width},
+		{"rdna3-fb-active-height", a.height},
+		{"rdna3-fb-active-refresh-mhz", a.refreshMhz},
+		{"rdna3-fb-active-pitch", a.pitch},
+	};
+	for (const auto &x : kv) {
+		pci_->setProperty(x.k, x.v, 32);
+		setProperty(x.k, x.v, 32);
+	}
+	fbActiveProps_ = true;
+	LOG("dcn: active mode for the framebuffer: %ux%u @ %u mHz, pitch %u (%s)", a.width, a.height, a.refreshMhz, a.pitch,
+	    live ? "Stage E live" : "not live: the 1080p60 virtual panel");
+}
+
 // ---- task 027: the EDID-best mode for the framebuffer clients (PhxAMDFB / the accelerator) --------------------
 void RDNA3Graphics::publishFbNative(OSDictionary *top)
 {

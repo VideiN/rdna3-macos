@@ -264,6 +264,8 @@ private:
 	void dalRelease(const char *why);
 	void publishFbNative(OSDictionary *top);   // rdna3-fb-edid / rdna3-fb-native-* on pci_ and this (after Stage C)
 	bool fbNativeProps_ = false;
+	void publishFbActive();   // task 028: rdna3-fb-active-* on pci_ and this (after runDcn32, before the slice / claim)
+	bool fbActiveProps_ = false;
 	bool modelSet_ = false;
 	OSObject *modelPrev_ = nullptr;
 	bool pmJoined_ = false;

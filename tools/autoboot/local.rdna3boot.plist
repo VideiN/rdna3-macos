@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: MIT
+     Copyright (c) 2026 rdna3-macos contributors
+     /Library/LaunchDaemons/local.rdna3boot.plist (task 028): runs /usr/local/libexec/rdna3boot.sh once per boot, as
+     root. The script stays resident (asleep) after its verdict so launchd's shutdown TERM reaches its trap; ExitTimeOut
+     gives that trap time to write SHOWFULLNAME. Kill switches: /var/db/rdna3boot-off, boot-arg -rdna3-noautoboot. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.rdna3boot</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>/usr/local/libexec/rdna3boot.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>LaunchOnlyOnce</key>
+	<true/>
+	<key>ExitTimeOut</key>
+	<integer>20</integer>
+	<key>StandardOutPath</key>
+	<string>/var/log/rdna3boot.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/rdna3boot.log</string>
+</dict>
+</plist>

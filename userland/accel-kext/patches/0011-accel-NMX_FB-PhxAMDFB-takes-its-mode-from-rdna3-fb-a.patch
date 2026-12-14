@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Mon, 14 Dec 2026 18:55:24 +0900
+Subject: [PATCH 11/12] accel: NMX_FB PhxAMDFB takes its mode from
+ rdna3-fb-active-*
+
+rdna3-macos (task 028). RDNA3Graphics 0.12.1 publishes the mode its DCN pipe
+scans out on the IOPCIDevice: rdna3-fb-active-{width,height,refresh-mhz,pitch}
+(the live mode, e.g. 2560x1440 at 119.998 Hz row 10240, else its own
+1920x1080@60 fallback). Under NMX_FB PhxAMDFB::start reads them and checks
+them whole: width 640..7680 and even, height 480..4320, row >= width x 4 and
+256-byte aligned, row x height inside rdna3-fb-size. The refresh must be
+30..240 Hz or it alone falls back to 60 Hz. Missing or refused values keep
+the 1920x1080 row 7680 60 Hz virtual panel of patch 0007, so an older
+RDNA3Graphics boots exactly as before.
+
+fWidth / fHeight / fRowBytes / fRefreshMilliHz / fFrameNs carry the mode, so
+every query that already read them follows: getInformationForDisplayMode
+(nominal size, refresh in 16.16, 119.998 Hz = 0x0077FF7C), getPixelInformation
+(row bytes, active size), the surface descriptions for the display pipe's
+copy, PhxFBWidth / Height / RefreshMilliHz for the AGDC, and the software VBL
+tick (8,333,472 ns at 119.998 Hz, 16,666,667 ns at 60 Hz). BAR5 stays
+unmapped: no DCN access, no flips, no head 1.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ accel/phxfb.cpp | 47 ++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 42 insertions(+), 5 deletions(-)
+
+diff --git a/accel/phxfb.cpp b/accel/phxfb.cpp
+index 4671286..3b28947 100644
+--- a/accel/phxfb.cpp
++++ b/accel/phxfb.cpp
+@@ -251,8 +251,40 @@ static const uint8_t kRdna3VirtualEDID[128] = {
+     0x44, 0x4e, 0x41, 0x33, 0x20, 0x56, 0x69, 0x72, 0x74, 0x75, 0x61, 0x6c, 0x00, 0x00, 0x00, 0x10,
+     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+ };
+-// RDNA3Graphics' slice (rdna3-fb-*): 48 MiB at the top of BAR0; the virtual panel's mode
+-static constexpr uint32_t kNmxFbWidth = 1920, kNmxFbHeight = 1080, kNmxFbRowBytes = 1920 * 4;
++// RDNA3Graphics' slice (rdna3-fb-*): 48 MiB at the top of BAR0; the virtual panel's mode when RDNA3Graphics publishes
++// no usable rdna3-fb-active-* (before 0.12.1, or a value out of range): 1920x1080 at 60.000 Hz, row 7680
++static constexpr uint32_t kNmxFbWidth = 1920, kNmxFbHeight = 1080, kNmxFbRowBytes = 1920 * 4, kNmxFbMilliHz = 60000;
++// rdna3-macos task 028: the mode RDNA3Graphics 0.12.1+ scans out (rdna3-fb-active-{width,height,refresh-mhz,pitch} on the
++// IOPCIDevice: the live DCN mode, else its own 1920x1080@60 fallback). Accepted only whole and inside the slice; the
++// refresh alone may fall back to 60 Hz.
++struct NmxFbActive { uint32_t width, height, rowBytes, milliHz; bool fromProps, rateFromProps; };
++static uint32_t nmxFbProp32(IOService *pci, const char *key)
++{
++    OSNumber *n = pci ? OSDynamicCast(OSNumber, pci->getProperty(key)) : nullptr;
++    return n ? n->unsigned32BitValue() : 0;
++}
++static constexpr bool nmxFbGeomOk(uint32_t w, uint32_t h, uint32_t row, uint64_t size)
++{
++    return w >= 640 && w <= 7680 && !(w & 1) && h >= 480 && h <= 4320 && row >= w * 4 && !(row & 255) &&
++           (uint64_t)row * h <= size;
++}
++static constexpr bool nmxFbRateOk(uint32_t mhz) { return mhz >= 30000 && mhz <= 240000; }
++static NmxFbActive nmxFbActive(IOService *pci, uint64_t size)
++{
++    const uint32_t w = nmxFbProp32(pci, "rdna3-fb-active-width"), h = nmxFbProp32(pci, "rdna3-fb-active-height");
++    const uint32_t row = nmxFbProp32(pci, "rdna3-fb-active-pitch"), mhz = nmxFbProp32(pci, "rdna3-fb-active-refresh-mhz");
++    NmxFbActive a{kNmxFbWidth, kNmxFbHeight, kNmxFbRowBytes, kNmxFbMilliHz, false, false};
++    if (!nmxFbGeomOk(w, h, row, size)) return a;
++    a.width = w; a.height = h; a.rowBytes = row; a.fromProps = true;
++    if (nmxFbRateOk(mhz)) { a.milliHz = mhz; a.rateFromProps = true; }
++    return a;
++}
++static_assert(nmxFbGeomOk(1920, 1080, 7680, 48ull << 20) && nmxFbGeomOk(2560, 1440, 10240, 48ull << 20), "1080p / QHD fit");
++static_assert(!nmxFbGeomOk(2560, 1440, 10248, 48ull << 20) && !nmxFbGeomOk(7680, 4320, 30720, 48ull << 20) &&
++              !nmxFbGeomOk(1921, 1080, 7936, 48ull << 20) && !nmxFbGeomOk(1920, 1080, 7424, 48ull << 20), "refusals");
++static_assert(((119998ull << 16) / 1000ull) == 0x0077FF7Cull && ((60000ull << 16) / 1000ull) == 0x003C0000ull, "16.16 rates");
++static constexpr uint64_t nmxFbFrameNs(uint32_t mhz) { return (1000000000000ull + mhz / 2) / mhz; }   // rounded
++static_assert(nmxFbFrameNs(119998) == 8333472ull && nmxFbFrameNs(60000) == 16666667ull, "VBL periods (60 Hz = kFrameNs)");
+ #endif
+ static const uint8_t kPhxEDID[256] = {
+     0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x04, 0x72, 0x4d, 0x07,
+@@ -1345,7 +1377,10 @@ bool PhxAMDFB::start(IOService *provider)
+         OSNumber *ph = OSDynamicCast(OSNumber, fPCI->getProperty("rdna3-fb-phys"));
+         OSNumber *sz = OSDynamicCast(OSNumber, fPCI->getProperty("rdna3-fb-size"));
+         const uint64_t phys = ph ? ph->unsigned64BitValue() : 0, size = sz ? sz->unsigned64BitValue() : 0;
+-        fWidth = kNmxFbWidth; fHeight = kNmxFbHeight; fRowBytes = kNmxFbRowBytes;
++        // task 028: the scanned-out mode RDNA3Graphics publishes (rdna3-fb-active-*), else the 1080p60 virtual panel
++        const NmxFbActive act = nmxFbActive(fPCI, size);
++        fWidth = act.width; fHeight = act.height; fRowBytes = act.rowBytes;
++        fRefreshMilliHz = act.milliHz; fFrameNs = nmxFbFrameNs(act.milliHz);   // the software VBL tick's period
+         if (!phys || (phys & PAGE_MASK) || size < (uint64_t)fRowBytes * fHeight) {
+             PFBLOG("NMX_FB: no usable rdna3-fb slice (phys 0x%llx size 0x%llx): not starting", phys, size);
+             return false;
+@@ -1355,8 +1390,10 @@ bool PhxAMDFB::start(IOService *provider)
+             fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
+         }
+         if (!fSurfMap) { PFBLOG("NMX_FB: the slice at 0x%llx would not map write-combined", phys); return false; }
+-        PFBLOG("NMX_FB: virtual panel %ux%u row %u on RDNA3Graphics' slice at physical 0x%llx (%llu MiB)", fWidth, fHeight,
+-               fRowBytes, phys, size >> 20);
++        PFBLOG("NMX_FB: panel %ux%u@%u.%03u Hz row %u on RDNA3Graphics slice at physical 0x%llx (%llu MiB), %s%s, VBL %llu ns",
++               fWidth, fHeight, fRefreshMilliHz / 1000, fRefreshMilliHz % 1000, fRowBytes, phys, size >> 20,
++               act.fromProps ? "rdna3-fb-active-*" : "no usable rdna3-fb-active-*: the 1080p60 virtual panel",
++               act.fromProps && !act.rateFromProps ? " (refresh out of range: 60 Hz)" : "", fFrameNs);
+     }
+ #else
+     PE_Video v;
+-- 
+2.53.0
+

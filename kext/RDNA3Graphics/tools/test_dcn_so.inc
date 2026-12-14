@@ -1086,3 +1086,33 @@ static void testModelMap()
 	CHECK(!navi31Model(0x1002, 0x7448, 0xc8) && !navi31Model(0x1022, 0x744c, 0xc8) && !navi31Model(0, 0, 0xc8),
 	      "other devices / vendors: none");
 }
+
+// task 028: rdna3-fb-active-* (the surface PhxAMDFB presents)
+static void testFbActive()
+{
+	using namespace scanout;
+	std::printf("fb active (task 028)\n");
+	dplink::Sink sink{};
+	CHECK(dplink::parseSink(kG93Caps, kG93Ext, true, &sink), "G93 sink");
+	Mode n{}, q{}, d{};
+	const char *why = nullptr;
+	CHECK(pickWant(kWantNative, kG93Edid, 256, sink, &n, &why) && pickWant(kWantQhd60, kG93Edid, 256, sink, &q, &why) &&
+	          pickWant(kWantDefault, kG93Edid, 256, sink, &d, &why),
+	      "the three wants pick a mode (%s)", why ? why : "");
+	const FbActive an = fbActive(true, n), aq = fbActive(true, q), ad = fbActive(true, d);
+	CHECK(an.width == 2560 && an.height == 1440 && an.refreshMhz == 119998 && an.pitch == 10240,
+	      "native live: 2560/1440/119998/10240 (%u/%u/%u/%u)", an.width, an.height, an.refreshMhz, an.pitch);
+	CHECK(aq.width == 2560 && aq.height == 1440 && aq.refreshMhz == 59951 && aq.pitch == 10240,
+	      "qhd60 live: 2560/1440/59951/10240 (%u/%u/%u/%u)", aq.width, aq.height, aq.refreshMhz, aq.pitch);
+	CHECK(ad.width == 1920 && ad.height == 1080 && ad.refreshMhz == 60000 && ad.pitch == 7680,
+	      "default live: 1920/1080/60000/7680 (%u/%u/%u/%u)", ad.width, ad.height, ad.refreshMhz, ad.pitch);
+	const FbActive f = fbActive(false, n), z = fbActive(true, Mode{});
+	CHECK(f.width == 1920 && f.height == 1080 && f.refreshMhz == 60000 && f.pitch == 7680, "not live: 1080p60 fallback");
+	CHECK(z.width == 1920 && z.pitch == 7680, "live with an empty mode: the fallback");
+	Mode big = n;
+	big.hActive = 7680;
+	big.vActive = 4320;   // 132 MB > the 48 MiB slice
+	CHECK(fbActive(true, big).width == 1920, "a mode over the slice: the fallback");
+	CHECK(static_cast<uint64_t>(an.pitch) * an.height <= kSliceBytes && !(an.pitch & 255) && !(ad.pitch & 255),
+	      "pitch 256-byte aligned, surface inside the slice");
+}

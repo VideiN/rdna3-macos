@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Mon, 14 Dec 2026 18:55:49 +0900
+Subject: [PATCH 12/12] accel: NMX_FB PhxAMDFB serves the monitor's EDID from
+ rdna3-fb-edid
+
+rdna3-macos (task 028). RDNA3Graphics 0.12.0+ reads the monitor's EDID over
+DP AUX and publishes it as rdna3-fb-edid on the IOPCIDevice. Under NMX_FB
+PhxAMDFB::loadEdid serves it when phxedid::check accepts it (128 or 256
+bytes, the 00 FF FF FF FF FF FF 00 header, each 128-byte block summing to 0
+mod 256): phx-edid holds those bytes and phx-edid-live is true, and the log
+names the manufacturer, product and length. Absent or refused, the 128-byte
+"RDNA3 Virtual" EDID of patch 0007 is served as before, phx-edid-live false,
+phx-edid-why the reason (kWhyNoProvider when absent).
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ accel/phxfb.cpp | 28 +++++++++++++++++++++-------
+ 1 file changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/accel/phxfb.cpp b/accel/phxfb.cpp
+index 3b28947..725f92d 100644
+--- a/accel/phxfb.cpp
++++ b/accel/phxfb.cpp
+@@ -928,13 +928,27 @@ public:
+     // source too (phxhead::fallbackForHead; it kept kPhxEDID, the Acer's, even for the AOC on pipe 0).
+     void loadEdid() {
+ #ifdef NMX_FB
+-        // rdna3-macos NMX_FB: no PhxBringup to read a monitor: always the virtual panel's EDID
+-        memcpy(fEdid, kRdna3VirtualEDID, sizeof kRdna3VirtualEDID);
+-        fEdidLen = sizeof kRdna3VirtualEDID;
+-        if (OSData *d = OSData::withBytes(fEdid, fEdidLen)) { setProperty("phx-edid", d); d->release(); }
+-        setProperty("phx-edid-live", kOSBooleanFalse);
+-        setProperty("phx-edid-why", (unsigned long long)phxedid::kWhyDisabled, 32);
+-        PFBLOG("EDID: NMX_FB virtual panel \"RDNA3 Virtual\" 1920x1080@60, %u bytes", fEdidLen);
++        // rdna3-macos NMX_FB: no PhxBringup. Task 028: the monitor's EDID RDNA3Graphics 0.12.0+ read over DP AUX
++        // (rdna3-fb-edid on the IOPCIDevice) when it is well formed (128 or 256 bytes, header, every block's checksum:
++        // phxedid::check), else the virtual panel's own
++        {
++            OSData *ld = fPCI ? OSDynamicCast(OSData, fPCI->getProperty("rdna3-fb-edid")) : nullptr;
++            const uint8_t *le = ld ? (const uint8_t *)ld->getBytesNoCopy() : nullptr;
++            const size_t ll = ld ? ld->getLength() : 0;
++            const int why = ld ? phxedid::check(le, ll) : (int)phxedid::kWhyNoProvider;
++            const bool live = ld && why == phxedid::kLive;
++            if (live) { memcpy(fEdid, le, ll); fEdidLen = (uint32_t)ll; }
++            else { memcpy(fEdid, kRdna3VirtualEDID, sizeof kRdna3VirtualEDID); fEdidLen = sizeof kRdna3VirtualEDID; }
++            if (OSData *d = OSData::withBytes(fEdid, fEdidLen)) { setProperty("phx-edid", d); d->release(); }
++            setProperty("phx-edid-live", live ? kOSBooleanTrue : kOSBooleanFalse);
++            setProperty("phx-edid-why", (unsigned long long)why, 32);
++            const uint16_t mfg = (uint16_t)(fEdid[8] << 8 | fEdid[9]);
++            const char m[4] = {(char)('@' + (mfg >> 10 & 31)), (char)('@' + (mfg >> 5 & 31)), (char)('@' + (mfg & 31)), 0};
++            if (live) PFBLOG("EDID: NMX_FB live from RDNA3Graphics (rdna3-fb-edid): manufacturer %s product 0x%04x, %u bytes", m,
++                             (unsigned)(fEdid[10] | fEdid[11] << 8), fEdidLen);
++            else PFBLOG("EDID: NMX_FB virtual panel \"RDNA3 Virtual\" 1920x1080@60, %u bytes (rdna3-fb-edid %s, why %d)", fEdidLen,
++                        ld ? "refused" : "absent", why);
++        }
+         return;
+ #endif
+         const bool second = fHead != 0;
+-- 
+2.53.0
+

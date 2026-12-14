@@ -171,6 +171,7 @@ bool RDNA3Graphics::start(IOService *provider)
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
+	publishFbActive();   // task 028: right after runDcn32 (or without it: the fallback), before the slice and the claim
 
 	// task 026 (answer #7): join the power plane so systemWillShutdown reaches us (the live scanout's teardown); one
 	// always-on power state, setPowerState acks without touching the GPU
@@ -217,6 +218,15 @@ void RDNA3Graphics::stop(IOService *provider)
 		                                        "rdna3-fb-native-htotal", "rdna3-fb-native-vtotal",
 		                                        "rdna3-fb-native-pclk-khz"};
 		for (const char *k : kFbNative) {
+			pci_->removeProperty(k);
+			removeProperty(k);
+		}
+	}
+	if (fbActiveProps_ && pci_) {   // task 028
+		fbActiveProps_ = false;
+		static const char *const kFbActive[] = {"rdna3-fb-active-width", "rdna3-fb-active-height",
+		                                        "rdna3-fb-active-refresh-mhz", "rdna3-fb-active-pitch"};
+		for (const char *k : kFbActive) {
 			pci_->removeProperty(k);
 			removeProperty(k);
 		}

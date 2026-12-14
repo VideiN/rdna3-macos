@@ -67,6 +67,19 @@ const char *wantName(uint8_t w);
 // the sink's link under pickScanLink, and whose H timing is even (two pixels per clock); ppc = 2.
 // qhd60: the 2560x1440 detailed timing at 59..61 Hz under the same rules; ppc = 2. default: pickMode (ppc = 1).
 bool pickWant(uint8_t want, const uint8_t *edid, unsigned len, const dplink::Sink &s, Mode *m, const char **why);
+// task 028: the surface the framebuffer client (PhxAMDFB) presents, published as rdna3-fb-active-*: the live Stage E
+// mode (its active size, refresh in mHz, pitch = width x 4), else the 1920x1080@60 virtual panel the 0.10 / 0.11
+// slice layout has always had. A live mode whose surface would not fit the slice also gets the fallback.
+struct FbActive {
+	uint32_t width, height, refreshMhz, pitch;
+};
+constexpr FbActive kFbActiveFallback{kSurfW, kSurfH, 60000u, kSurfPitchPx * kSurfBpp};
+inline FbActive fbActive(bool live, const Mode &m)
+{
+	if (!live || !m.hActive || !m.vActive || static_cast<uint64_t>(m.hActive) * kSurfBpp * m.vActive > kSliceBytes)
+		return kFbActiveFallback;
+	return FbActive{m.hActive, m.vActive, refreshMhz(m), static_cast<uint32_t>(m.hActive) * kSurfBpp};
+}
 
 // ---- DLG / TTU (HUBP0 request / deadline) --------------------------------------------------------------------------
 // Closed-form, from the mode and the DCHUB reference clock (DCHUBBUB_GLOBAL_TIMER refclk):

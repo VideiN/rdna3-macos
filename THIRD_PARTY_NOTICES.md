@@ -25,6 +25,7 @@ Source: the Vermilion project, `src/vermilion-boot` and `tools/phxctl` (MIT part
 | `kext/RDNA3Graphics/amd/dcn32_scanout.{hpp,cpp}` (`kWmValues`, `wmRegs`), `amd/smu13_pin.{hpp,cpp}`, `iokit/RDNA3SmuPin.cpp` | `tools/phxctl/wm144.sh` (`linux` mode), `uclk.sh` | adapted: task 026 Stage R — the DCHUBBUB watermark sets A..D (Linux DTN values for one display at a 50 MHz DCHUB refclk), their B, C, D, A write order and the stutter-off guard; the UCLK hard-minimum pin (main MP1 mailbox `SetHardMinByFreq`) |
 | `kext/RDNA3Graphics/amd/gfx11_cg.{hpp,cpp}`, `amd/navi31_regs.hpp` (`kGfxCgRegDefs`, `kSdma1RegDefs`, SDMA1 layout), `iokit/RDNA3GfxCg.cpp`, `amd/sdma6.{hpp,cpp}` (`ctxEmpty`) | `tools/phxctl/gfx_cg.sh`, `sdma_idle.sh` | adapted: task 026 answer 5 (idle power) — the GFX clock-gating register values and order inside RLC safe mode (from a Linux register trace), and the SDMA1 empty-ring resume so the RLC sees both SDMA engines idle (`RLC_RLCS_SDMA_INT_STAT` 0x3) |
 | `kext/RDNA3Graphics/amd/navi31_ids.hpp`, `amd/dcn32_scanout.{hpp,cpp}` (2-ppc DIG / DP values, `stageDet`), `amd/smu13_dal.{hpp,cpp}` | `src/vermilion-boot/phx_core.cpp` (PCI `model` by revision), `PhxDpLink.h` (two-pixels-per-clock DP stream values), `tools/phxctl/det.sh`, `hubp_dlg.sh`, its DAL-mailbox hazard notes (b76, `0x14`) | adapted: task 027 — the Navi31 revision → marketing-name map, the 2-ppc `DP_PIXEL_FORMAT` / FIFO / `VID_TIMING` values, the DET0 resize checks (CRB budget, CONFIG_ERROR, size / current), the 1080p144 `SURF0_TTU_CNTL0` / DLG cross-check values, and the DAL-mailbox hardening (pre-poll, dead latch, `0x14` never sent) |
+| `tools/autoboot/rdna3boot.sh`, `tools/autoboot/local.rdna3boot.plist`, `tools/autoboot/test_rdna3boot.sh` | `tools/phxctl/phxboot-navi31.sh` (the login-window guard `b21_on` / `b21_off`, the TERM-interruptible `nap`, the allow-list DENY entries, the arm order and the one-restart rule), `tools/phxctl/local.phxboot.plist.in` | adapted: task 028 unattended desktop bring-up — the SHOWFULLNAME save / set / restore around the one WindowServer restart (defaults first, the plist on disk when cfprefsd is gone), the `debug.phxagdc` → `nvaccel_iop` → `nvaccelfb` arm sequence with the AGDC read-back, and the env-overridable paths that let a shim harness test every path; the kill switches, the pending / failure markers (no reboot ever) and the verify window are ours |
 
 Not used in the kext, by design: the PolyForm-Noncommercial parts (`src/vermilion-accel`, `src/metal-plugin`,
 `nvrm_surfshare_abi.h`) and the LGPL `src/translator`. They are referenced from `userland/` below, not copied.
@@ -190,7 +191,8 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 NullMoth Systems' `IOGraphicsAccelerator2` subclass with Vermilion's AMD changes, PolyForm-Noncommercial-1.0.0
 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`, `userland/accel-kext/LICENSE.PolyForm-NC`). Noncommercial use only. It
 also includes four MIT headers of Vermilion `src/vermilion-boot` (`PhxDdc.h`, `PhxEdid.h`, `PhxGamma.h`,
-`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0010` are rdna3-macos changes to that source:
+`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0009`, `0011`, `0012` are rdna3-macos changes
+to that source (`0010` was withdrawn in task 028):
 - the headless `Info.plist`;
 - no `PhxDisplay` nub;
 - `NMXHeadlessVram`, a VRAM / GPU-VA provider without a framebuffer (new `accel/nmx_headless.h`);
@@ -198,11 +200,14 @@ also includes four MIT headers of Vermilion `src/vermilion-boot` (`PhxDdc.h`, `P
 - the `'N48N'` proxy refused;
 - under `NMX_FB` (0006..0010): the `PhxDisplay` nub again, `PhxAMDFB` on RDNA3Graphics' framebuffer slice with a
   synthetic "RDNA3 Virtual" EDID and no DCN access, `NMXHeadlessVram` kept as the VRAM provider,
-  `debug.nmxaccel_headless = 0`, and automatic display-pipe arming.
+  `debug.nmxaccel_headless = 0`;
+- under `NMX_FB`, task 028 (0011, 0012): the mode RDNA3Graphics scans out (`rdna3-fb-active-*`) and the monitor's EDID
+  (`rdna3-fb-edid`) instead of the fixed 1920×1080 virtual panel and its synthetic EDID (each falls back to them).
 
 They are distributed under the same PolyForm Noncommercial license with the Required Notice. Built against
 MacKernelSDK (acidanthera, `3f750085caa17ec3a7880f11c11bf4f48cd6a164`, BSD-3-Clause / APSL headers, not copied). The
-built kext is not committed.
+built kext is not committed. `userland/accel-kext/install_qhd120_accel.sh` (task 028, MIT) only copies a built bundle into
+`/Library/Extensions` and runs `kmutil`; it contains none of that code.
 
 `kext/RDNA3Graphics/tools/kc_extract.py` (MIT, ours) reads Apple's kernel collections and the kext's own source to
 check vtable layouts; it copies nothing. `kext/RDNA3Graphics/tools/metaltest.m` and `rdna3_metal3d_test.m` (MIT, ours)

@@ -6,6 +6,8 @@
 #   build.sh <Vermilion src dir> <MacKernelSDK dir> <output dir>
 # NMX_FB=1 in the environment (task 022) adds -DNMX_FB to every compile: PhxAMDFB drives the virtual panel on
 # RDNA3Graphics' framebuffer slice and WindowServer composites on the accelerator. Unset, the 021 headless build.
+# Task 028: patch 0010 (the 500 ms auto-arm) is withdrawn; 0011 / 0012 take the mode (rdna3-fb-active-*) and the EDID
+# (rdna3-fb-edid) from RDNA3Graphics. tools/autoboot (local.rdna3boot) arms the display pipe after WindowServer starts.
 # The source is Vermilion's src/vermilion-accel plus four MIT headers of src/vermilion-boot it includes (SOURCE.sha256).
 # Output: <out>/VermilionAccel.kext. Nothing is installed.
 set -eu
