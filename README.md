@@ -1,0 +1,57 @@
+# rdna3-macos
+
+Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, and DCN 3.2 physical DisplayPort scanout driver for **AMD Radeon RX 7900 XTX** (RDNA 3 / Navi 31, `gfx1100`, PCI `1002:744C`).
+
+## Verified Target Environment
+
+- **GPU**: Sapphire NITRO+ AMD Radeon RX 7900 XTX (`1002:744c`, `subsys 1da2:e471`, `rev c8`, 96 CU, 384-bit, 24 GiB)
+- **Display**: Samsung Odyssey OLED G9 (`G93SC`) over DisplayPort (`HBR ×4` / `HBR2 ×4`)
+- **Guest OS**: macOS Tahoe `26.7.3` (Darwin `25.6.0`, Build `25G342`, `x86_64`), OpenCore KVM/VFIO passthrough (`BAR0 = 1 GiB`)
+- **Host OS**: Ubuntu `26.04.1 LTS` (Linux `7.0.0-48-generic`, KVM/QEMU + `vfio-pci`)
+
+## Current Status (`RDNA3Graphics 0.12.1`, build 1201)
+
+- **Kernel driver (`kext/RDNA3Graphics/`, 100% MIT / BSD-3-Clause)**:
+  - PCI BAR0/2/5 bring-up, IP Discovery (`61/61` instances verified against Linux golden dump), RSMU/SMN access
+  - PSP 13.0.0 (`sOS`, KM ring, TOC, SMC FW, TMR, non-PSP IP FW autoload), SMU 13.0.0 (`78.131.0`), IH 6.0 MSI
+  - SDMA 6.0 (SDMA0 copy/trap + SDMA1 empty-ring idle), RS64 CP + Doorbells + MES 11.0 + KCQ0/KGQ0
+  - 4-level GFXHUB GPUVM (`VMID 1..7`) + `N48N` `IOUserClient` (selectors `0..8, 21, 99`, root-only telemetry selector `97`)
+  - `gfx_v11_0` GFX clock gating + SMU UCLK/FCLK pin + Linux DCHUBBUB watermarks (`~62–74 W` idle, `0–3%` idle GFX load)
+  - DCN 3.2 DMUB (`0x07002F00`), VBIOS board map, HPD/AUX/DDC live EDID (`256 B`) + DPCD discovery, native DP 8b/10b link training (`HBR ×4` and `HBR2 ×4`), live Pipe 0 (`OTG0/HUBP0/DPP0/MPC0/OPP0/DIG4`) physical scanout at `1920×1080 @ 60 Hz`, `2560×1440 @ 60 Hz`, and **`2560×1440 @ 120.0 Hz`** (`2-ppc`, `DET0=9`, hardened DAL `0x09` `SetHardMinByFreq` `521 MHz`)
+  - MIT `RDNA3FBSquatter` (`IOFramebuffer` category on `1002:744c`) + live `rdna3-fb-edid` / `rdna3-fb-active-*` / `rdna3-fb-native-*` properties + PCI `model = "AMD Radeon RX 7900 XTX"`
+- **Userland & Desktop Stack (`userland/`, `patches/mesa/`, `tools/autoboot/`)**:
+  - Mesa RADV Darwin backend patches (`patches/mesa/`) + Apple MSL / Metal shader translation (`userland/translator/`) + `NVMTLDriver.bundle` patches (`userland/metal-plugin/`)
+  - `VermilionAccel.kext` (`NMX_FB`) patches (`userland/accel-kext/`) with dynamic `rdna3-fb-active-*` mode / `120 Hz` VBL and live EDID support
+  - `tools/autoboot/` (`local.rdna3boot.plist` + `rdna3boot.sh`): unattended cold-boot `LaunchDaemon` arming `PhxAGDC` + `WindowServer` with fail-safe pending/kill-switch guards, `pmset` sleep-off defaults, and `SHOWFULLNAME` loginwindow guard
+
+## Repository Layout
+
+| Path | Description |
+|---|---|
+| `kext/RDNA3Graphics/` | Native macOS kernel driver (`RDNA3Graphics.kext`), userspace diagnostic tools, and host unit test suite (`make test`) |
+| `tools/autoboot/` | Unattended macOS `LaunchDaemon` (`local.rdna3boot`) + host/guest bash mock test suite (`97/0`) |
+| `patches/mesa/` | Mesa RADV Darwin patches for Navi 31 |
+| `userland/translator/` | Build instructions and provenance pointer for `libnvmtl_translate.dylib` (LGPL-3.0-or-later) |
+| `userland/metal-plugin/` | Patches and build script for `NVMTLDriver.bundle` (PolyForm-Noncommercial-1.0.0) |
+| `userland/accel-kext/` | Patches, ABI checks, build script, and staged installer for `VermilionAccel.kext` (PolyForm-Noncommercial-1.0.0) |
+| `docs/` | Architecture plan and Linux VFIO host setup guide |
+| `vm/` | QEMU/VFIO launch, BAR0 resize, and kext deployment scripts |
+| `golden-dump/` | Linux `amdgpu` reference register/IP Discovery dumps from the target RX 7900 XTX |
+| `LICENSES/`, `LICENSE`, `THIRD_PARTY_NOTICES.md` | Full license texts and per-file provenance/attribution |
+
+## Running Host Unit Tests
+
+```bash
+make -C kext/RDNA3Graphics test
+bash tools/autoboot/test_rdna3boot.sh
+```
+
+## Licensing & Third-Party Notices
+
+This repository combines original MIT-licensed code with patches and pointers for third-party components under separate licenses. See [`LICENSE`](LICENSE), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and [`LICENSES/`](LICENSES/) for full details:
+
+- **`kext/RDNA3Graphics/` and `tools/autoboot/`**: MIT (with BSD-3-Clause ABI credit on `amd/n48n_abi.h`). Contains no LGPL or PolyForm-Noncommercial code.
+- **`userland/translator/`**: Pointer/build recipe for LGPL-3.0-or-later shader translator (`libnvmtl_translate.dylib`, not copied).
+- **`userland/accel-kext/patches/*` and `userland/metal-plugin/patches/*`**: PolyForm-Noncommercial-1.0.0 (**Noncommercial use only**).
+  - **Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)**
+- **Not included in this repository**: AMD firmware binaries (`*.bin`), compiled `.kext`/`.dylib`/`.bundle` artifacts, Apple `air-opt`, Mesa source checkout, or upstream reference checkouts.
