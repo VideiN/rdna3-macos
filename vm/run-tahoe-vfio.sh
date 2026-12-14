@@ -125,10 +125,10 @@ ARGS=(
   -device virtio-net-pci,netdev=net0,id=net0,mac=ac:bc:32:fd:92:f0,addr=0x3
   -device qemu-xhci,id=xhci,addr=0x5
   -device usb-kbd,id=kbd,bus=xhci.0
-  -device usb-tablet,id=tablet,bus=xhci.0
 )
 
 if [[ $INPUT_EVDEV -eq 1 ]]; then
+  # Use relative usb-mouse ONLY (never alongside usb-tablet, whose (0,0) abs state teleports clicks to top-left)
   ARGS+=( -device usb-mouse,id=mouse_rel,bus=xhci.0 )
   _ev_idx=0
   for _ev in /dev/input/by-id/*-event-kbd; do
@@ -142,6 +142,8 @@ if [[ $INPUT_EVDEV -eq 1 ]]; then
     _ev_idx=$((_ev_idx + 1))
     ARGS+=( -object "input-linux,id=mouse${_ev_idx},evdev=${_ev}" )
   done
+else
+  ARGS+=( -device usb-tablet,id=tablet,bus=xhci.0 )
 fi
 
 if [[ $STD_VGA -eq 1 ]]; then
