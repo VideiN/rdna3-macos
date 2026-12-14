@@ -937,7 +937,7 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 			st = "refused:sink-caps";
 		} else if (!scanout::pickWant(scanWant_, d.edid, d.edidLen, sink, &m, &why)) {
 			st = "refused:no-mode";
-		} else if (!dalRaise(m.pclkKhz, sd, &why)) {   // task 027: DISPCLK / DPPCLK first, before any DCN write
+		} else if (dalStaleBoot(top, true, m.pclkKhz), !dalRaise(m.pclkKhz, sd, &why)) {   // task 027: DISPCLK / DPPCLK first
 			st = "refused:clock";
 			dalRelease("clock raise failed");
 		} else {
@@ -1004,6 +1004,8 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 		dBool(sd, "h_neg", m.hNeg);
 		dBool(sd, "v_neg", m.vNeg);
 	}
+	if (!dalStaleDone_)
+		dalStaleBoot(top, false, 0);   // task 029 (H7): Stage E ended before a mode was chosen (no sink / no mode)
 	dStr(sd, "state", st);
 	dStr(sd, "why", why ? why : "");
 	dBool(sd, "scanbars", bars);
@@ -1138,6 +1140,7 @@ void RDNA3Graphics::dcnStageE(OSDictionary *top, const vbios::Connector *conn, u
 
 void RDNA3Graphics::dcnScanoutOff(const char *why)
 {
+	dpwStop(why);   // task 029 (D2): the watch timer cancelled and drained before anything is torn down
 	if (!scanLive_ || !scanRep_ || !dcnRegs_)
 		return;
 	scanLive_ = false;
@@ -1267,8 +1270,12 @@ bool RDNA3Graphics::dalRaise(uint32_t pclkKhz, OSDictionary *sd, const char **wh
 
 void RDNA3Graphics::dalRelease(const char *why)
 {
-	if (!dalRaised_ || !dalMbOk_ || !mmio_)
+	if (!dalRaised_ || !dalMbOk_ || !mmio_) {
+		if (dalRaised_)
+			LOG("dcn: DAL release (%s) skipped: mailbox %s, MMIO %s", why, dalMbOk_ ? "ok" : "UNRESOLVED",
+			    mmio_ ? "ok" : "gone");
 		return;
+	}
 	dalRaised_ = false;
 	const RegIo io = makeIo();
 	if (smuLock_)
@@ -1279,6 +1286,237 @@ void RDNA3Graphics::dalRelease(const char *why)
 		IOLockUnlock(smuLock_);
 	LOG("dcn: DAL release (%s): DISPCLK %s, DPPCLK %s%s", why, dal::statusName(a), dal::statusName(b),
 	    dal_.dead ? " (DEAD)" : "");
+}
+
+// ---- task 029 (D2): DP stream / HPD watch + gated stream recovery (amd/dcn32_dpwatch) ------------------------------
+void RDNA3Graphics::dpwPublish(const char *state)
+{
+	if (state)
+		strlcpy(dpwState_, state, sizeof(dpwState_));
+	OSDictionary *d = OSDictionary::withCapacity(24);
+	if (!d)
+		return;
+	const bool active = dpwTimer_ && !dpwStopping_;
+	dBool(d, "active", active);
+	dStr(d, "state", dpwState_);
+	if (dpw_) {
+		const dpwatch::Watch &w = *dpw_;
+		dBool(d, "recover_enabled", w.recoverOn);
+		dNum(d, "dig", scanConn_.dig, 8);
+		dNum(d, "hpd", scanConn_.hpd, 8);
+		dNum(d, "reg_hpd_status", w.r.hpd);
+		dNum(d, "reg_dp_vid_stream_cntl", w.r.vid);
+		dNum(d, "period_ms", dpwatch::kPeriodMs);
+		dNum(d, "samples", w.c.samples);
+		dNum(d, "plugs", w.c.plugs);
+		dNum(d, "unplugs", w.c.unplugs);
+		dNum(d, "stuck_events", w.c.stuckEvents);
+		dNum(d, "fifo_err_events", w.c.fifoErrEvents);
+		dNum(d, "recover_attempts", w.c.recoverAttempts);
+		dNum(d, "recover_ok", w.c.recoverOk);
+		dNum(d, "recover_failed", w.c.recoverFailed);
+		dNum(d, "recover_deferred", w.c.recoverDeferred);
+		dNum(d, "writes", w.c.writes);
+		dNum(d, "refused_reads", w.c.refusedReads);
+		dNum(d, "refused_writes", w.c.refusedWrites);
+		dNum(d, "last_hpd_status", w.last.hpd);
+		dNum(d, "last_dp_vid_stream_cntl", w.last.vid);
+		dNum(d, "last_dig_fifo_ctrl0", w.last.fifo);
+		dNum(d, "last_dp_link_cntl", w.last.link);
+		dpwPub_ = w.c;
+	}
+	setProperty("RDNA3DcnWatch", d);
+	d->release();
+	dpwProps_ = true;
+}
+
+void RDNA3Graphics::dpwStart(OSDictionary *top)
+{
+	const char *why = nullptr;
+	dpwatch::Regs r{};
+	if (bootArg("-rdna3-nodpwatch"))
+		why = "disabled:-rdna3-nodpwatch";
+	else if (!scanLive_)
+		why = "inactive:stage-e-not-live";
+	else if (!workLoop_)
+		why = "inactive:no-work-loop";
+	else if (!dcnRegs_ || !dpwatch::regsFrom(*dcnRegs_, scanConn_.dig, scanConn_.hpd, &r))
+		why = "refused:registers";
+	else if (!allowWriteDcn(r.vid) || !allowWriteDcn(r.steer) || !allowWriteDcn(r.fifo))
+		why = "refused:allow-list";
+	if (!why) {
+		dpw_ = static_cast<dpwatch::Watch *>(IOMalloc(sizeof(dpwatch::Watch)));
+		dpwLock_ = IOLockAlloc();
+		dpwTimer_ = IOTimerEventSource::timerEventSource(
+		    this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &RDNA3Graphics::dpwTick));
+		if (!dpw_ || !dpwLock_ || !dpwTimer_ || workLoop_->addEventSource(dpwTimer_) != kIOReturnSuccess) {
+			why = "failed:allocation";
+			if (dpwTimer_) dpwTimer_->release();
+			if (dpwLock_) IOLockFree(dpwLock_);
+			if (dpw_) IOFree(dpw_, sizeof(dpwatch::Watch));
+			dpwTimer_ = nullptr;
+			dpwLock_ = nullptr;
+			dpw_ = nullptr;
+		}
+	}
+	if (why) {
+		LOG("dcn: DP watch not started: %s", why);
+		dStr(top, "dpwatch", why);
+		dpwPublish(why);
+		return;
+	}
+	dpwStopping_ = false;
+	dpwatch::init(dpw_, r, true);
+	dpwT0Ms_ = monoUs(nullptr) / 1000u;
+	dStr(top, "dpwatch", "active");
+	dpwPublish("active");
+	LOG("dcn: DP watch active on DIG%u / HPD%u (HPD_STATUS 0x%x, DP_VID_STREAM_CNTL 0x%x, every %u ms, recovery on: "
+	    "max %u / %u s, %u s cooldown)",
+	    scanConn_.dig, scanConn_.hpd, r.hpd, r.vid, dpwatch::kPeriodMs, dpwatch::kMaxPerWindow,
+	    dpwatch::kWindowMs / 1000u, dpwatch::kCooldownMs / 1000u);
+	dpwTimer_->setTimeoutMS(dpwatch::kPeriodMs);
+}
+
+void RDNA3Graphics::dpwTick(IOTimerEventSource *)
+{
+	if (!dpwLock_)
+		return;
+	IOLockLock(dpwLock_);
+	if (dpwStopping_ || !scanLive_ || !dpw_ || !dpwTimer_) {
+		IOLockUnlock(dpwLock_);
+		return;
+	}
+	dpwatch::Watch &w = *dpw_;
+	const dpwatch::Io io{this, ioRead, ioWrite, ioUdelay};
+	const uint64_t now = monoUs(nullptr) / 1000u;
+	const dpwatch::Counters c0 = w.c;
+	dpwatch::Raw x{};
+	dpwatch::sample(io, w, &x);
+	if (dpwatch::step(w, x, now)) {
+		dpwatch::FixReport f{};
+		const int rc = dpwatch::recoverStream(io, w, now, &f);
+		LOG("dcn: DP watch: STUCK stream on DIG%u (DP_VID_STREAM_CNTL 0x%08x, HPD 0x%08x) -> recovery %s: %s, %u writes, "
+		    "STATUS wait %u ms, after 0x%08x / FIFO 0x%08x%s%s (attempt %u, ok %u, failed %u)",
+		    scanConn_.dig, f.pre, x.hpd, rc == dpwatch::kFixOk ? "OK" : rc == dpwatch::kFixFailed ? "FAILED" : "refused",
+		    f.why ? f.why : "-", f.writes, f.waitMs, f.post, f.fifoPost, f.warnFeOff ? ", FE symclk off" : "",
+		    f.warnDone ? ", reset-done timeout" : "", w.c.recoverAttempts, w.c.recoverOk, w.c.recoverFailed);
+	}
+	if (w.c.plugs != c0.plugs || w.c.unplugs != c0.unplugs || w.c.stuckEvents != c0.stuckEvents ||
+	    w.c.fifoErrEvents != c0.fifoErrEvents)
+		LOG("dcn: DP watch: plugs %u unplugs %u stuck %u fifo-err %u (HPD 0x%08x VID 0x%08x FIFO 0x%08x LINK 0x%08x, "
+		    "t+%llu ms)",
+		    w.c.plugs, w.c.unplugs, w.c.stuckEvents, w.c.fifoErrEvents, x.hpd, x.vid, x.fifo, x.link, now - dpwT0Ms_);
+	// the IORegistry follows any counter change, and every 10 s for the sample count
+	const bool changed = memcmp(&w.c.plugs, &dpwPub_.plugs, sizeof(dpwatch::Counters) - sizeof(uint32_t)) != 0;
+	if (changed || w.c.samples % 20 == 0)
+		dpwPublish(nullptr);
+	dpwTimer_->setTimeoutMS(dpwatch::kPeriodMs);   // re-armed under the lock: dpwStop's second cancel catches it
+	IOLockUnlock(dpwLock_);
+}
+
+void RDNA3Graphics::dpwStop(const char *why)
+{
+	if (!dpwTimer_)
+		return;
+	dpwStopping_ = true;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	dpwTimer_->cancelTimeout();
+	IOLockLock(dpwLock_);   // waits for a tick (and a recovery) in progress
+	dpwTimer_->cancelTimeout();
+	IOLockUnlock(dpwLock_);
+	if (workLoop_)
+		workLoop_->removeEventSource(dpwTimer_);   // takes the work-loop gate: no tick can still be running
+	IOTimerEventSource *t = dpwTimer_;
+	char st[48];
+	snprintf(st, sizeof(st), "stopped:%s", why ? why : "?");
+	dpwTimer_ = nullptr;
+	dpwPublish(st);
+	t->release();
+	if (dpw_)
+		LOG("dcn: DP watch stopped (%s) before the teardown: %u samples, plugs %u unplugs %u stuck %u fifo-err %u, "
+		    "recoveries %u (ok %u failed %u), %u writes",
+		    why ? why : "?", dpw_->c.samples, dpw_->c.plugs, dpw_->c.unplugs, dpw_->c.stuckEvents, dpw_->c.fifoErrEvents,
+		    dpw_->c.recoverAttempts, dpw_->c.recoverOk, dpw_->c.recoverFailed, dpw_->c.writes);
+	IOLockFree(dpwLock_);
+	dpwLock_ = nullptr;
+	if (dpw_)
+		IOFree(dpw_, sizeof(dpwatch::Watch));
+	dpw_ = nullptr;
+}
+
+// ---- task 029 (H7): a hard minimum left by an earlier boot (QMP quit + VFIO bus reset keep it in the PMFW) ----------
+void RDNA3Graphics::dalStaleBoot(OSDictionary *top, bool live, uint32_t pclkKhz)
+{
+	if (dalStaleDone_)
+		return;
+	dalStaleDone_ = true;
+	OSDictionary *d = OSDictionary::withCapacity(12);
+	if (!d)
+		return;
+	const bool noRel = bootArg("-rdna3-nodalrel");
+	uint32_t disp = 0, dpp = 0;
+	const bool clk = !noRel && smuClocks(&disp, &dpp);
+	const RegIo io = makeIo();
+	const uint32_t dentDw = dcnRegs_ ? dcnRegs_->dw[dcn32::DENTIST_DISPCLK_CNTL] : 0;
+	const uint32_t dent0 = dentDw ? io.rreg(io.ctx, dentDw) : 0;
+	int a = noRel ? dal::kStaleOff : clk ? dal::staleDecide(false, live, pclkKhz, disp, dpp) : dal::kStaleNone;
+	dBool(d, "live", live);
+	dNum(d, "pclk_khz", pclkKhz);
+	dBool(d, "clocks_read", clk);
+	dNum(d, "disp_before_mhz", disp);
+	dNum(d, "dpp_before_mhz", dpp);
+	dNum(d, "dentist_before", dent0);
+	if (a == dal::kStaleRelease) {
+		if (!dalResolve()) {
+			dStr(d, "status", "DAL mailbox unresolved");
+			LOG("dcn: DAL stale release: mailbox unresolved, DISPCLK %u / DPPCLK %u MHz kept", disp, dpp);
+		} else {
+			int rd0 = 0, rd1 = 0;
+			if (smuLock_)
+				IOLockLock(smuLock_);
+			const int rc = dal::releaseBoth(io, dalMb_, &dal_, &rd0, &rd1);
+			if (smuLock_)
+				IOLockUnlock(smuLock_);
+			uint32_t d1 = disp, p1 = dpp, dent1 = dent0;
+			bool ok = false;
+			for (unsigned i = 0; rc == dal::kOk && i < 20 && !ok; i++) {   // the metrics follow within their period
+				dent1 = dentDw ? io.rreg(io.ctx, dentDw) : 0;
+				ok = smuClocks(&d1, &p1) && dal::releaseVerified(d1, p1);
+				if (!ok)
+					IOSleep(25);
+			}
+			dStr(d, "status", dal::statusName(rc));
+			dStr(d, "disp_status", dal::statusName(rd0));
+			dStr(d, "dpp_status", dal::statusName(rd1));
+			dNum(d, "disp_after_mhz", d1);
+			dNum(d, "dpp_after_mhz", p1);
+			dNum(d, "dentist_after", dent1);
+			dBool(d, "verified", ok);
+			LOG("dcn: DAL stale release (%s, pclk %u kHz): DISPCLK %u -> %u / DPPCLK %u -> %u MHz, DENTIST 0x%08x -> "
+			    "0x%08x: %s / %s, %s%s",
+			    live ? "live mode needs no raise" : "no live mode", pclkKhz, disp, d1, dpp, p1, dent0, dent1,
+			    dal::statusName(rd0), dal::statusName(rd1), ok ? "verified" : "NOT verified", dal_.dead ? " (DEAD)" : "");
+		}
+	} else if (a == dal::kStaleAdopt) {
+		// the PMFW holds a minimum this mode needs: no message now, the teardown releases it (dalRelease needs the
+		// mailbox resolved: the raise path resolves it only when it sends)
+		if (dalResolve()) {
+			dalRaised_ = true;
+			LOG("dcn: DAL stale minimum adopted (pclk %u kHz needs a raise; DISPCLK %u / DPPCLK %u MHz, DENTIST 0x%08x): "
+			    "no message now, released at teardown",
+			    pclkKhz, disp, dpp, dent0);
+		} else {
+			dStr(d, "status", "DAL mailbox unresolved");
+			LOG("dcn: DAL stale minimum NOT adopted: mailbox unresolved (DISPCLK %u / DPPCLK %u MHz)", disp, dpp);
+		}
+	} else {
+		LOG("dcn: DAL stale check: %s (DISPCLK %u / DPPCLK %u MHz%s): no message", dal::staleName(a), disp, dpp,
+		    clk || noRel ? "" : ", SMU metrics unavailable");
+	}
+	dStr(d, "action", dal::staleName(a));
+	dBool(d, "teardown_release", dalRaised_);
+	top->setObject("dal_stale", d);
+	d->release();
 }
 
 // ---- task 028: the mode the framebuffer client presents (the live Stage E mode, else the 1080p60 virtual panel) --------
@@ -1473,6 +1711,7 @@ void RDNA3Graphics::runDcn32()
 				// answer 026-3 #1: Stage E only when the Stage R pins (runSmuPin) answered OK; otherwise Stage D as
 				// with -rdna3-noscanout (fail closed)
 				if (noscanout || !smuPinOk_) {
+					dalStaleBoot(top, false, 0);   // task 029 (H7): no Stage E: a stale hard minimum goes now
 					dcnStageD(top, conn, nconn, nodplink);
 					if (OSDictionary *sd = OSDictionary::withCapacity(2)) {
 						dStr(sd, "state", noscanout ? "disabled:-rdna3-noscanout" : "disabled:smu-pin");
@@ -1495,6 +1734,7 @@ void RDNA3Graphics::runDcn32()
 	}
 	if (img)
 		IOFree(img, dcn32::kRomMax);
+	dpwStart(top);   // task 029 (D2): only with Stage E live
 	dStr(top, "state", st);
 	dNum(top, "dcn_writes_allowed", dcnAllowN_);
 	dNum(top, "dcn_write_budget", kDcnWriteBudget);

@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.12.1
+VERSION  = 0.13.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -22,9 +22,9 @@ GFX_OBJS = $(GFX_FW:%=$(BUILD)/obj/gen/%_fw.o)
 GEN      = $(BUILD)/gen
 .DEFAULT_GOAL := all
 
-SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp amd/smu13_dal.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
+SRCS_CXX = iokit/RDNA3Graphics.cpp amd/discovery.cpp amd/reg_base.cpp amd/psp_ucode.cpp amd/smu_ucode.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cpp amd/smu13_dal.cpp amd/gfx11_recover.cpp amd/sdma6.cpp amd/gfxhub3.cpp \
            amd/psp13.cpp amd/gfx_ucode.cpp amd/ih6.cpp amd/gfx11_cp.cpp amd/mes11.cpp amd/gpuvm.cpp \
-           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp iokit/RDNA3Dcn32.cpp \
+           iokit/RDNA3UserVm.cpp iokit/RDNA3UserClient.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp iokit/RDNA3Dcn32.cpp \
            iokit/RDNA3FBSquatter.cpp iokit/RDNA3SmuPin.cpp iokit/RDNA3GfxCg.cpp amd/gfx11_cg.cpp
 SRCS_C   = iokit/kmod_info.c
 OBJS     = $(SRCS_CXX:%.cpp=$(BUILD)/obj/%.o) $(SRCS_C:%.c=$(BUILD)/obj/%.o) $(BUILD)/obj/gen/psp_13_0_0_sos_fw.o \
@@ -117,11 +117,15 @@ GC_OFFSET_H = $(LINUX_REF)/gc_11_0_0_offset.h
 SMUIO_OFFSET_H = $(LINUX_REF)/smuio_13_0_6_offset.h
 DCN_OFFSET_H = $(LINUX_REF)/dcn_3_2_0_offset.h
 NBIO_OFFSET_H = $(LINUX_REF)/nbio_4_3_0_offset.h
-DCN_SRCS = tools/test_dcn.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp
+DCN_SRCS = tools/test_dcn.cpp amd/dcn32.cpp amd/dmub32.cpp amd/dcn32_ddc.cpp amd/dcn32_dplink.cpp amd/dcn32_scanout.cpp amd/dcn32_dpwatch.cpp
 DMCUB_BIN = $(FW)/dcn_3_2_0_dmcub.bin
-$(BUILD)/test_dcn: $(DCN_SRCS) amd/dcn32.hpp amd/dcn32_regs.inc amd/vbios_obj.hpp amd/hwio.hpp amd/dmub32.hpp amd/dcn32_ddc.hpp amd/dcn32_dplink.hpp amd/dcn32_scanout.hpp tools/test_dcn_bc.inc tools/test_dcn_dl.inc tools/test_dcn_so.inc
+$(BUILD)/test_dcn: $(DCN_SRCS) amd/dcn32.hpp amd/dcn32_regs.inc amd/vbios_obj.hpp amd/hwio.hpp amd/dmub32.hpp amd/dcn32_ddc.hpp amd/dcn32_dplink.hpp amd/dcn32_scanout.hpp amd/dcn32_dpwatch.hpp tools/test_dcn_bc.inc tools/test_dcn_dl.inc tools/test_dcn_so.inc tools/test_dcn_watch.inc
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(DCN_SRCS) -o $@
+REC_SRCS = tools/test_recover.cpp amd/gfx11_recover.cpp
+$(BUILD)/test_recover: $(REC_SRCS) amd/gfx11_recover.hpp amd/gpuvm.hpp amd/hwio.hpp
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(HOSTFLAGS) $(REC_SRCS) -o $@
 VM_SRCS = tools/test_vm.cpp amd/gpuvm.cpp amd/gfx11_cp.cpp
 $(BUILD)/test_vm: $(VM_SRCS) amd/gpuvm.hpp amd/vm_tables.hpp amd/n48n_abi.h $(CP_HDRS)
 	@mkdir -p $(BUILD)
@@ -132,6 +136,12 @@ $(BUILD)/rdna3_submit_test: tools/rdna3_submit_test.c tools/fd3_shader.h amd/n48
 	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_submit_test.c -framework IOKit \
 	    -framework CoreFoundation -o $@
 submit_test: $(BUILD)/rdna3_submit_test
+# task 029 (W4): live fault injection + SQ_CMD soft recovery (run with sudo)
+$(BUILD)/rdna3_recover_test: tools/rdna3_recover_test.c tools/fd3_shader.h amd/n48n_abi.h
+	@mkdir -p $(BUILD)
+	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_recover_test.c -framework IOKit \
+	    -framework CoreFoundation -o $@
+recover_test: $(BUILD)/rdna3_recover_test
 # task 022: selector 99 framebuffer read-back (run with sudo) and the IOSurface Metal test (allow-listed by name)
 $(BUILD)/rdna3_fb_read: tools/rdna3_fb_read.c amd/n48n_abi.h
 	@mkdir -p $(BUILD)
@@ -190,7 +200,7 @@ mtl_probe: $(BUILD)/rdna3_mtl_probe
 metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosurface_test
 .PHONY: msl_test mtl_probe metal_tests
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma $(BUILD)/test_cg \
-      $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn
+      $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover
 	python3 tools/check_infoplist.py Info.plist
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
 	./$(BUILD)/test_gfx $(FW)
@@ -200,6 +210,7 @@ test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_
 	./$(BUILD)/test_cp $(FW)
 	./$(BUILD)/test_mes
 	./$(BUILD)/test_vm $(GC_OFFSET_H) $(SMUIO_OFFSET_H)
+	./$(BUILD)/test_recover $(GC_OFFSET_H)
 	./$(BUILD)/test_dcn $(DCN_OFFSET_H) $(SMUIO_OFFSET_H) $(NBIO_OFFSET_H) $(DMCUB_BIN)
 	./$(BUILD)/test_discovery $(GOLDEN)
 	./$(BUILD)/test_discovery $(GOLDEN) --emit > $(BUILD)/emit_selftest.log

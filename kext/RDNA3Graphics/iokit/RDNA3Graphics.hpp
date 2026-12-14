@@ -35,6 +35,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 
 #include "amd/dcn32.hpp"
+#include "amd/dcn32_dpwatch.hpp"
 #include "amd/dcn32_scanout.hpp"
 #include "amd/vbios_obj.hpp"
 #include "amd/gfx11_cg.hpp"
@@ -105,6 +106,10 @@ public:
 	void uvmClientEvent(int what);                            // 0 open, 1 close, 2 leak, 3 refused (stats)
 	void uvmPublish(const char *when);
 	void uvmDiag(const char *why);   // read-only stall dump, once per boot
+	// task 029 (W4): the WAITSEQ timeout path. retiredSeen = the retired value the waiter saw last, stalledNs = how long
+	// it stayed there. Returns recover::Result (kRecovered = 0) or -1 when nothing was attempted (disabled, the queue
+	// moved, idle, the stall shorter than kRecoverStallNs, or this stall already had its recovery).
+	int uvmRecoverStall(uint64_t retiredSeen, uint64_t stalledNs);
 	bool uvmGttFlush() const { return uvmGttFlush_; }
 
 private:
@@ -175,6 +180,24 @@ private:
 	bool vmFlushTlb(uint32_t vmid);                      // gpuLock_ held
 	uint32_t vmBind(uint32_t h);                         // gpuLock_ held; hardware VMID or 0 (timeout)
 	uint64_t uvmRetiredLocked();
+	// task 029 (W4): per-VMID SQ_CMD soft recovery (amd/gfx11_recover)
+	void recoverInit();
+	void recoverPublish();
+	static bool recFenceMoved(void *ctx);
+	static constexpr uint64_t kRecoverStallNs = 1000000000ull;   // the queue must sit still this long first
+	bool recEnabled_ = false;
+	uint32_t recSqCmdDw_ = 0;
+	uint32_t recAttempts_ = 0, recOk_ = 0, recFailed_ = 0, recRefused_ = 0, recLastVmid_ = 0, recLastCid_ = 0,
+	         recLastTries_ = 0, recLastStatus_ = 0, recLastCntl_ = 0;
+	int recLastResult_ = -1, recLastTrigger_ = 0, recLastJobQ_ = -1;
+	uint32_t recLastJobVmid_ = 0, recLastWrites_ = 0;
+	bool recLastMismatch_ = false;
+	uint64_t recLastJobSeq_ = 0;
+	uint32_t recDumpDw_[16] = {};                   // recover::kDump order, resolved (0 = dump off)
+	uint32_t recDump_[2][18] = {};                  // before / after the recovery: kDump, then IH_RB_RPTR, IH_RB_WPTR
+	void recoverDump(uint32_t *out);
+	uint64_t recLastAddr_ = 0, recStallRetired_ = ~0ull, recStallSinceNs_ = 0, recActedRetired_ = ~0ull,
+	         recLastRetired_[2] = {0, 0};
 	uint64_t readQueueFence(uint32_t qi);
 	bool poolZero(uint64_t off, uint32_t len);           // PT / BO pools only (checkCpuWrite pools + inPtPool/inBoPool)
 	IOReturn uvmMapCommon(uint32_t h, uint64_t va, uint64_t size, bool vram, IOMemoryDescriptor *md, uint64_t off,
@@ -243,6 +266,20 @@ private:
 	// task 026 Stage E: pipe 0 live scanout of the framebuffer slice on the first DP sink Stage C read
 	void dcnStageE(OSDictionary *top, const rdna3::vbios::Connector *conn, unsigned n, bool bars);
 	void dcnScanoutOff(const char *why);   // the teardown (stop / systemWillShutdown), once
+	// task 029 (D2): the DP stream / HPD watch on the live Stage E connector (amd/dcn32_dpwatch), a 500 ms work-loop
+	// timer; dpwStop() cancels and drains it before any teardown (dcnScanoutOff calls it first)
+	void dpwStart(OSDictionary *top);
+	void dpwStop(const char *why);
+	void dpwTick(IOTimerEventSource *);
+	void dpwPublish(const char *state);
+	IOTimerEventSource *dpwTimer_ = nullptr;
+	IOLock *dpwLock_ = nullptr;
+	volatile bool dpwStopping_ = false;
+	bool dpwProps_ = false;
+	rdna3::dpwatch::Watch *dpw_ = nullptr;
+	rdna3::dpwatch::Counters dpwPub_{};
+	uint64_t dpwT0Ms_ = 0;
+	char dpwState_[48] = "not-run";
 	rdna3::scanout::Report *scanRep_ = nullptr;   // IOMalloc'd by Stage E, freed in stop()
 	rdna3::scanout::Pre scanPre_{};
 	rdna3::dplink::Conn scanConn_{};
@@ -262,6 +299,9 @@ private:
 	bool smuClocks(uint32_t *dispMhz, uint32_t *dppMhz);
 	bool dalRaise(uint32_t pclkKhz, OSDictionary *sd, const char **why);
 	void dalRelease(const char *why);
+	// task 029 (H7): the stale hard minimum, once per boot (live = Stage E selected a mode with pclkKhz)
+	void dalStaleBoot(OSDictionary *top, bool live, uint32_t pclkKhz);
+	bool dalStaleDone_ = false;
 	void publishFbNative(OSDictionary *top);   // rdna3-fb-edid / rdna3-fb-native-* on pci_ and this (after Stage C)
 	bool fbNativeProps_ = false;
 	void publishFbActive();   // task 028: rdna3-fb-active-* on pci_ and this (after runDcn32, before the slice / claim)

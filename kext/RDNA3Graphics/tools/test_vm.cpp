@@ -506,6 +506,38 @@ static void testRingWrap()
 	gpuvm::trackRetire(h, 1);
 	CHECK(gpuvm::trackHasSpace(h, 0, 8, 256, 1u << 20));
 	CHECK_EQ(gpuvm::trackRetiredUpTo(h, 1, 100), 1u);
+	// task 029: the oldest entry in flight and its VMID (Linux job->vmid)
+	{
+		gpuvm::Track o;
+		gpuvm::trackInit(o, 0);
+		uint64_t sq = 0;
+		uint32_t vm = 99;
+		CHECK(!gpuvm::trackOldest(o, 0, &sq, &vm));
+		CHECK_EQ(vm, 99u);
+		gpuvm::trackPush(o, 10, 256, 3);
+		gpuvm::trackPush(o, 12, 512, 5);
+		gpuvm::trackPush(o, 13, 768);   // not recorded: 0
+		CHECK(gpuvm::trackOldest(o, 9, &sq, &vm) && sq == 10 && vm == 3);
+		CHECK(gpuvm::trackOldest(o, 10, &sq, &vm) && sq == 12 && vm == 5);   // fence 10: entry 10 done
+		CHECK(gpuvm::trackOldest(o, 11, &sq, &vm) && sq == 12 && vm == 5);
+		CHECK(gpuvm::trackOldest(o, 12, &sq, &vm) && sq == 13 && vm == 0);
+		CHECK(!gpuvm::trackOldest(o, 13, &sq, &vm));
+		CHECK(gpuvm::trackOldest(o, 11, nullptr, nullptr));
+		// it agrees with trackRetiredUpTo: the oldest in flight is retired + 1
+		CHECK_EQ(gpuvm::trackRetiredUpTo(o, 10, 13), 11u);
+		gpuvm::trackRetire(o, 12);
+		CHECK(gpuvm::trackOldest(o, 0, &sq, &vm) && sq == 13);   // retired entries are gone even for an old fence
+		// wrap: 200 pushes through the 64-entry history keep the VMID of each slot
+		gpuvm::Track w;
+		gpuvm::trackInit(w, 0);
+		for (uint64_t i = 1; i <= 200; i++) {
+			gpuvm::trackPush(w, i, i * 256, (uint32_t)(i % 7) + 1);
+			if (i > 40) gpuvm::trackRetire(w, i - 40);
+			CHECK(gpuvm::trackOldest(w, i > 40 ? i - 40 : 0, &sq, &vm));
+			CHECK_EQ(sq, i > 40 ? i - 39 : 1);
+			CHECK_EQ(vm, (uint32_t)(sq % 7) + 1);
+		}
+	}
 	CHECK_EQ(gpuvm::padTo(768, 24, 256), 232u);
 	CHECK_EQ(gpuvm::padTo(1024, 256, 256), 0u);
 }

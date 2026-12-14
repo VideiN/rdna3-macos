@@ -24,8 +24,12 @@ OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 1201;   // 0.12.1
+constexpr uint32_t kKextBuild = 1300;   // 0.13.0
+constexpr uint64_t kRecoverGraceNs = 250000000ull;   // task 029: after a soft recovery, up to 250 ms more for the target
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
+// task 029 (d1): a waiter checks the stall clock this often while it waits, so the recovery fires near the 1 s
+// threshold instead of at the end of a long WAITSEQ timeout (a stalled wave keeps the GPU at ~145 W)
+constexpr uint64_t kRecoverCheckNs = 50000000ull;
 
 uint64_t nowNs()
 {
@@ -765,20 +769,44 @@ IOReturn IOAccelRDNA3NativeClient::doWaitSeq(IOExternalMethodArguments *a)
 		timeout = PHXN_WAIT_CAP_NS;
 	uint64_t retired = owner_->uvmRetired();
 	const uint64_t w0 = nowNs();
-	while (retired < target) {
-		const uint64_t waited = nowNs() - w0;
-		if (waited >= timeout)
-			break;
-		if (waited < (uint64_t)kWaitSpinUs * 1000) {
-			IODelay(5);
-		} else {
-			uint64_t dl;
-			clock_interval_to_deadline(kWaitStepUs, kMicrosecondScale, &dl);
-			IOLockLock(sleepLock_);
-			IOLockSleepDeadline(sleepLock_, &sleepLock_, dl, THREAD_UNINT);
-			IOLockUnlock(sleepLock_);
+	uint64_t moved = w0;   // task 029: when retired last changed during this wait (the stall clock)
+	int rec = -1;
+	uint64_t lastCheck = 0;
+	auto waitUntil = [&](uint64_t start, uint64_t limit, bool check) {
+		while (retired < target) {
+			const uint64_t waited = nowNs() - start;
+			if (waited >= limit)
+				break;
+			if (waited < (uint64_t)kWaitSpinUs * 1000) {
+				IODelay(5);
+			} else {
+				uint64_t dl;
+				clock_interval_to_deadline(kWaitStepUs, kMicrosecondScale, &dl);
+				IOLockLock(sleepLock_);
+				IOLockSleepDeadline(sleepLock_, &sleepLock_, dl, THREAD_UNINT);
+				IOLockUnlock(sleepLock_);
+			}
+			const uint64_t r = owner_->uvmRetired();
+			const uint64_t n = nowNs();
+			if (r != retired)
+				moved = n;
+			retired = r;
+			// task 029 (W4): the stall clock, checked while waiting (uvmRecoverStall acts once per stall, >= 1 s)
+			if (check && rec < 0 && retired < target && n - moved >= kRecoverCheckNs && n - lastCheck >= kRecoverCheckNs) {
+				lastCheck = n;
+				rec = owner_->uvmRecoverStall(retired, n - moved);
+				if (rec >= 0)
+					retired = owner_->uvmRetired();
+			}
 		}
+	};
+	waitUntil(w0, timeout, true);
+	// a user VMID stall -> SQ_CMD soft recovery (-rdna3-norecover: never); once more at the timeout if not yet acted
+	if (retired < target && rec < 0)
+		rec = owner_->uvmRecoverStall(retired, nowNs() - moved);
+	if (retired < target && rec == 0) {
 		retired = owner_->uvmRetired();
+		waitUntil(nowNs(), kRecoverGraceNs, false);   // what was queued behind the killed waves
 	}
 	const bool reached = retired >= target;
 	if (reached) {

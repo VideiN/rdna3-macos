@@ -85,5 +85,30 @@ bool clockPlan(uint32_t pclkKhz, uint32_t curDispKhz, uint32_t curDppKhz, ClockP
 // After the raise: DENTIST must show both dividers <= maxDid with both CHG_DONE bits, and the metrics >= minMhz.
 bool raiseVerified(const ClockPlan &p, uint32_t dentist, uint32_t dispMhz, uint32_t dppMhz);
 
+// ---- task 029 (H7): the stale hard minimum ----------------------------------------------------------------------
+// A VFIO bus reset after a QMP quit does not clear the PMFW's DAL hard minimums: a 1440p120 boot's 521 MHz stays on
+// the next 1080p60 / -rdna3-noscanout boot (tasks 027 / 028). At boot, before the Stage E clock selection (or on a path
+// that never selects a mode), staleDecide() says what to do with the clocks found:
+//   kStaleRelease: the mode needs no raise (not live, or pclk x 1.01 <= DPM0 268 MHz) and DISPCLK or DPPCLK > 300 MHz
+//                  -> SetHardMinByFreq(DISPCLK, 0) and (DPPCLK, 0) once (releaseBoth)
+//   kStaleAdopt:   the mode needs a raise and a clock is already > 300 MHz -> no message now, but the hard minimum is
+//                  treated as ours (dalRaised_): the teardown releases it
+//   kStaleNone:    everything <= 300 MHz (the cold boot): zero DAL messages
+//   kStaleOff:     -rdna3-nodalrel: zero DAL messages from this path
+constexpr uint32_t kDpm0Khz = 268000;   // metrics CurrClock DPM0 (DENTIST DID 0x40 = 268.75 MHz, task 027 q0)
+constexpr uint32_t kStaleMhz = 300;
+inline bool needsRaise(bool live, uint32_t pclkKhz)
+{
+	return live && pclkKhz && static_cast<uint64_t>(pclkKhz) * 101u / 100u > kDpm0Khz;
+}
+enum Stale : int { kStaleNone = 0, kStaleRelease, kStaleAdopt, kStaleOff };
+int staleDecide(bool noRel, bool live, uint32_t pclkKhz, uint32_t dispMhz, uint32_t dppMhz);
+const char *staleName(int a);
+// DISPCLK 0 then DPPCLK 0, each once (release = true; a dead latch refuses both with zero writes). Returns kOk only
+// when both answered OK; *rcDisp / *rcDpp get each status.
+int releaseBoth(const RegIo &io, const Mailbox &mb, State *st, int *rcDisp, int *rcDpp);
+// After a release: both clocks back at or below 300 MHz
+inline bool releaseVerified(uint32_t dispMhz, uint32_t dppMhz) { return dispMhz <= kStaleMhz && dppMhz <= kStaleMhz; }
+
 }  // namespace dal
 }  // namespace rdna3

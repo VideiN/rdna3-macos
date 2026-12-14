@@ -151,5 +151,35 @@ bool raiseVerified(const ClockPlan &p, uint32_t v, uint32_t dispMhz, uint32_t dp
 	       (v & done) == done && dispMhz >= p.minMhz && dppMhz >= p.minMhz;
 }
 
+int staleDecide(bool noRel, bool live, uint32_t pclkKhz, uint32_t dispMhz, uint32_t dppMhz)
+{
+	if (noRel)
+		return kStaleOff;
+	const bool high = dispMhz > kStaleMhz || dppMhz > kStaleMhz;
+	if (!high)
+		return kStaleNone;
+	return needsRaise(live, pclkKhz) ? kStaleAdopt : kStaleRelease;
+}
+
+const char *staleName(int a)
+{
+	switch (a) {
+	case kStaleNone: return "none";
+	case kStaleRelease: return "release";
+	case kStaleAdopt: return "adopt";
+	case kStaleOff: return "off:-rdna3-nodalrel";
+	default: return "?";
+	}
+}
+
+int releaseBoth(const RegIo &io, const Mailbox &mb, State *st, int *rcDisp, int *rcDpp)
+{
+	const int a = send(io, mb, kMsgSetHardMinByFreq, hardMinArg(kClkDispclk, 0), true, st);
+	const int b = send(io, mb, kMsgSetHardMinByFreq, hardMinArg(kClkDppclk, 0), true, st);
+	if (rcDisp) *rcDisp = a;
+	if (rcDpp) *rcDpp = b;
+	return a != kOk ? a : b;
+}
+
 }  // namespace dal
 }  // namespace rdna3

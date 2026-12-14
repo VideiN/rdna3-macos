@@ -26,6 +26,7 @@
 
 #include "RDNA3UserClient.hpp"
 #include "amd/cp_layout.hpp"
+#include "amd/gfx11_recover.hpp"
 #include "amd/n48n_abi.h"
 #include "amd/navi31_regs.hpp"
 
@@ -381,8 +382,215 @@ void RDNA3Graphics::runUserVm()
 	d->release();
 	LOG("uvm done: %s (VMIDs %u..%u, %u boot writes, allowlist %u/%u)", err ? err : "ok", gpuvm::kFirstVmid,
 	    gpuvm::kFirstVmid + gpuvm::kNumVmids - 1, uvmBootWrites_, wrAllowN_, kMaxWriteAllow);
-	if (uvmOk_)
+	if (uvmOk_) {
 		uvmPublish("boot");
+		recoverInit();
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// task 029 (W4): per-VMID SQ_CMD soft recovery of a user queue stalled by a shader VM fault (amd/gfx11_recover)
+// ---------------------------------------------------------------------------------------------------------------
+void RDNA3Graphics::recoverInit()
+{
+	recEnabled_ = false;
+	const char *why = nullptr;
+	uint32_t sq = 0;
+	if (bootArg("-rdna3-norecover"))
+		why = "disabled:-rdna3-norecover";
+	else if (!resolve(*regs_, hwid::kGc, 0, recover::kSqCmdLocal, recover::kSqCmdDw, &sq))
+		why = "SQ_CMD offset check failed";
+	else if (uvmFaultCntlDw_ != recover::kCntlDw || uvmFaultDw_ != recover::kStatusDw)
+		why = "fault CNTL / STATUS offsets differ";
+	else if (!allowWrite(sq) || !allowWrite(uvmFaultCntlDw_))
+		why = "write allow-list full";
+	const uint32_t cntl = rreg32(recover::kCntlDw);
+	if (!why && ((cntl & recover::kCntlEnableDefault) != recover::kCntlEnableDefault || (cntl & recover::kCntlCrash)))
+		why = "fault default page not enabled";
+	static_assert(recover::kDumpCount <= sizeof(recDumpDw_) / sizeof(recDumpDw_[0]) &&
+	              recover::kDumpCount + 2 <= sizeof(recDump_[0]) / sizeof(recDump_[0][0]), "recDump");
+	bool dumpOk = true;
+	for (uint32_t i = 0; i < recover::kDumpCount; i++)
+		dumpOk &= resolve(*regs_, hwid::kGc, 0, recover::kDump[i].local, recover::kDump[i].local + recover::kGcBase0,
+		                  &recDumpDw_[i]);
+	if (!dumpOk) {
+		for (uint32_t i = 0; i < recover::kDumpCount; i++) recDumpDw_[i] = 0;
+		LOG("uvm: soft recovery stall dump off (a register did not resolve to its golden dword)");
+	}
+	recSqCmdDw_ = why ? 0 : sq;
+	recEnabled_ = !why;
+	recLastCntl_ = cntl;
+	LOG("uvm: soft recovery %s (SQ_CMD dword 0x%x, FAULT_CNTL 0x%08x, default page %s)", why ? why : "enabled", sq, cntl,
+	    (cntl & recover::kCntlEnableDefault) == recover::kCntlEnableDefault ? "on" : "OFF");
+	recoverPublish();
+}
+
+void RDNA3Graphics::recoverPublish()
+{
+	OSDictionary *d = OSDictionary::withCapacity(16);
+	if (!d)
+		return;
+	dBool(d, "enabled", recEnabled_ && uvmOk_);
+	dNum(d, "attempts", recAttempts_);
+	dNum(d, "ok", recOk_);
+	dNum(d, "failed", recFailed_);
+	dNum(d, "refused", recRefused_);
+	dNum(d, "last_vmid", recLastVmid_);
+	dNum(d, "last_addr", recLastAddr_, 64);
+	dNum(d, "last_cid", recLastCid_);
+	dNum(d, "last_tries", recLastTries_);
+	dHex(d, "last_status", recLastStatus_);
+	dStr(d, "last_result", recLastResult_ < 0 ? "none" : recover::resultName(recLastResult_));
+	dNum(d, "last_retired_before", recLastRetired_[0], 64);
+	dNum(d, "last_retired_after", recLastRetired_[1], 64);
+	dHex(d, "fault_cntl", recLastCntl_);
+	dNum(d, "stall_threshold_ms", kRecoverStallNs / 1000000u);
+	dStr(d, "last_trigger", recover::triggerName(recLastTrigger_));
+	dNum(d, "last_job_vmid", recLastJobVmid_);
+	dNum(d, "last_job_queue", (uint32_t)(recLastJobQ_ + 1));   // 0 none, 1 kcq, 2 kgq
+	dNum(d, "last_job_seq", recLastJobSeq_, 64);
+	dBool(d, "last_mismatch", recLastMismatch_);
+	dNum(d, "last_writes", recLastWrites_);
+	if (recDumpDw_[0]) {
+		for (int w = 0; w < 2; w++) {
+			OSDictionary *x = OSDictionary::withCapacity(recover::kDumpCount + 2);
+			if (!x) continue;
+			for (uint32_t i = 0; i < recover::kDumpCount; i++) dHex(x, recover::kDump[i].name, recDump_[w][i]);
+			dHex(x, "IH_RB_RPTR", recDump_[w][recover::kDumpCount]);
+			dHex(x, "IH_RB_WPTR", recDump_[w][recover::kDumpCount + 1]);
+			d->setObject(w ? "stall_dump_after" : "stall_dump_before", x);
+			x->release();
+		}
+	}
+	setProperty("RDNA3Recover", d);
+	d->release();
+}
+
+namespace {
+struct RecCtx {
+	RDNA3Graphics *g;
+	uint64_t base;
+};
+}  // namespace
+
+// read only (answer 029-2): recover::kDump, then IH_RB_RPTR / WPTR
+void RDNA3Graphics::recoverDump(uint32_t *out)
+{
+	if (!recDumpDw_[0])
+		return;
+	for (uint32_t i = 0; i < recover::kDumpCount; i++) out[i] = rreg32(recDumpDw_[i]);
+	out[recover::kDumpCount] = ihRegs_.rbRptr ? rreg32(ihRegs_.rbRptr) : 0;
+	out[recover::kDumpCount + 1] = ihRegs_.rbWptr ? rreg32(ihRegs_.rbWptr) : 0;
+}
+
+bool RDNA3Graphics::recFenceMoved(void *ctx)
+{
+	RecCtx *c = static_cast<RecCtx *>(ctx);
+	return c->g->uvmRetiredLocked() > c->base;
+}
+
+int RDNA3Graphics::uvmRecoverStall(uint64_t retiredSeen, uint64_t stalledNs)
+{
+	if (!recEnabled_ || !uvmOk_ || !gpuLock_ || !recSqCmdDw_)
+		return -1;
+	const uint64_t now = nowNs();
+	IOLockLock(gpuLock_);
+	const uint64_t retired = uvmRetiredLocked();
+	if (retired != retiredSeen || retired >= gSeq_) {   // it moved, or nothing is pending: not a stall
+		IOLockUnlock(gpuLock_);
+		return -1;
+	}
+	// the stall clock: the longest time any waiter has seen this retired value (waiters may use short timeouts)
+	const uint64_t since = stalledNs < now ? now - stalledNs : 0;
+	if (recStallRetired_ != retired || since < recStallSinceNs_) {
+		recStallRetired_ = retired;
+		recStallSinceNs_ = since;
+	}
+	if (now - recStallSinceNs_ < kRecoverStallNs || recActedRetired_ == retired) {
+		IOLockUnlock(gpuLock_);
+		return -1;
+	}
+	recActedRetired_ = retired;   // one recovery per stall
+	// the VMIDs a live context holds with work not yet retired
+	uint32_t active = 0;
+	for (uint32_t i = 0; i < gpuvm::kNumVmids; i++) {
+		const gpuvm::HwVmid &h = hwv_[i];
+		if (h.ctx && h.ctx <= kMaxVmCtx && vmCtx_[h.ctx - 1].busy && h.lastSeq > retired)
+			active |= 1u << (gpuvm::kFirstVmid + i);
+	}
+	// Linux job->vmid: the stalled queue's oldest submission in flight is retired + 1 (uvmRetiredLocked is the minimum
+	// over the queues of oldest in flight - 1)
+	uint32_t jobVmid = 0;
+	int jobQ = -1;
+	uint64_t jobSeq = 0;
+	for (uint32_t qi = 0; qi < 2 && jobQ < 0; qi++) {
+		if (!uq_[qi].ready || uq_[qi].tr.head == uq_[qi].tr.tail)
+			continue;
+		uint64_t sq = 0;
+		uint32_t vm = 0;
+		if (gpuvm::trackOldest(uq_[qi].tr, readQueueFence(qi), &sq, &vm) && sq == retired + 1) {
+			jobQ = (int)qi;
+			jobSeq = sq;
+			jobVmid = vm;
+		}
+	}
+	uint32_t lo = 0, hi = 0;
+	(void)uvmFaultStatus(&lo, &hi);
+	recoverDump(recDump_[0]);
+	RecCtx rc{this, retired};
+	recover::Env e{};
+	e.io = makeIo();
+	e.r = recover::Regs{recSqCmdDw_, uvmFaultCntlDw_, uvmFaultDw_};
+	e.activeMask = active;
+	e.jobVmid = jobVmid;
+	e.ctx = &rc;
+	e.fenceMoved = recFenceMoved;
+	recover::Report r{};
+	const int res = recover::softRecover(e, &r);
+	const uint64_t after = uvmRetiredLocked();
+	recoverDump(recDump_[1]);
+	if (res == recover::kRecovered || res == recover::kFailed) {
+		recAttempts_++;
+		if (res == recover::kRecovered)
+			recOk_++;
+		else
+			recFailed_++;
+	} else {
+		recRefused_++;
+	}
+	recLastResult_ = res;
+	recLastTrigger_ = r.trigger;
+	recLastJobVmid_ = jobVmid;
+	recLastJobQ_ = jobQ;
+	recLastJobSeq_ = jobSeq;
+	recLastMismatch_ = r.mismatch;
+	recLastWrites_ = r.writes;
+	recLastVmid_ = r.vmid ? r.vmid : r.fault.vmid;
+	recLastCid_ = r.fault.cid;
+	recLastStatus_ = r.fault.raw;
+	recLastTries_ = r.tries;
+	recLastAddr_ = recover::faultAddr(lo, hi);
+	recLastRetired_[0] = retired;
+	recLastRetired_[1] = after;
+	recLastCntl_ = r.cntlAfter ? r.cntlAfter : r.cntlBefore;
+	const uint64_t emitted = gSeq_;
+	IOLockUnlock(gpuLock_);
+	LOG("uvm: soft recovery: %s (trigger %s) - target VMID %u (job: %s seq %llu VMID %u%s), fault VMID %u CID 0x%x %s "
+	    "VA 0x%llx status 0x%08x (active VMIDs 0x%02x), %u SQ_CMD kill(s) 0x%08x, %u write(s), retired %llu -> %llu of "
+	    "%llu, stalled %llu ms, FAULT_CNTL 0x%08x -> pulse 0x%08x -> 0x%08x, status after 0x%08x",
+	    recover::resultName(res), recover::triggerName(r.trigger), r.vmid, jobQ < 0 ? "none" : (jobQ ? "kgq" : "kcq"),
+	    jobSeq, jobVmid, r.mismatch ? ", fault of another VMID left latched" : "", r.fault.vmid, r.fault.cid,
+	    r.fault.rw ? "write" : "read", recLastAddr_, r.fault.raw, active, r.tries, r.kill, r.writes, retired, after,
+	    emitted, (now - recStallSinceNs_) / 1000000u, r.cntlBefore, r.cntlPulse, r.cntlAfter, r.statusAfter);
+	if (recDumpDw_[0])
+		for (int w = 0; w < 2; w++)
+			LOG("uvm: stall dump %s: GRBM 0x%08x / 0x%08x CPC 0x%08x busy 0x%08x L2 0x%08x UTCL2_RET 0x%08x PF_CNTL "
+			    "0x%08x CNTL2 0x%08x STATUS 0x%08x ADDR 0x%x_%08x IH rptr 0x%x wptr 0x%x",
+			    w ? "after" : "before", recDump_[w][0], recDump_[w][1], recDump_[w][2], recDump_[w][3], recDump_[w][4],
+			    recDump_[w][5], recDump_[w][6], recDump_[w][7], recDump_[w][8], recDump_[w][10], recDump_[w][9],
+			    recDump_[w][11], recDump_[w][12]);
+	recoverPublish();
+	return res;
 }
 
 // N48N user client (answer 018): only when the user VM is up and -rdna3-nouc is absent.
@@ -797,7 +1005,7 @@ IOReturn RDNA3Graphics::uvmSubmit(uint32_t h, bool gfx, const gpuvm::Ib *ibs, ui
 	q.lastStart = startW;
 	q.lastIbVa = ibs[0].va;
 	q.lastCtx = h;
-	gpuvm::trackPush(q.tr, seq, q.ring->wptr);
+	gpuvm::trackPush(q.tr, seq, q.ring->wptr, vmid);
 	q.submits++;
 	IOLockUnlock(gpuLock_);
 	*seqOut = seq;

@@ -160,3 +160,134 @@ static void test_dal()
 	CHECK(!D::raiseVerified(p, 0x40194040u, 268, 268));              // nothing moved
 	CHECK(D::statusName(D::kErrDead)[0] == 'd' && D::statusName(12345)[0] == '?');
 }
+
+// task 029 (H7): the stale hard minimum at boot, and its release at teardown
+static void test_dal_stale()
+{
+	using namespace daltest;
+	// the boot-time model the kext runs (dalStaleBoot + dalRaise + dalRelease), against the simulator: returns the
+	// number of DAL messages the boot sent; *teardown = the teardown would release
+	struct Boot {
+		unsigned msgs;
+		bool teardown;
+		int action;
+	};
+	auto boot = [](DalSim &s, D::State &st, bool noRel, bool live, uint32_t pclk, uint32_t disp, uint32_t dpp) {
+		Boot b{0, false, D::staleDecide(noRel, live, pclk, disp, dpp)};
+		const unsigned m0 = s.msgs;
+		if (b.action == D::kStaleRelease)
+			D::releaseBoth(io(s), D::kMailbox, &st, nullptr, nullptr);
+		if (b.action == D::kStaleAdopt)
+			b.teardown = true;
+		D::ClockPlan p{};
+		if (live && D::clockPlan(pclk, disp * 1000u, dpp * 1000u, &p) && p.raise) {
+			if (D::send(io(s), D::kMailbox, 0x09, D::hardMinArg(8, p.targetMhz), false, &st) == D::kOk)
+				b.teardown = true;
+		}
+		b.msgs = s.msgs - m0;
+		return b;
+	};
+	CHECK(D::kDpm0Khz == 268000 && D::kStaleMhz == 300);
+	CHECK(!D::needsRaise(false, 497750) && !D::needsRaise(true, 0));
+	CHECK(!D::needsRaise(true, 148500) && !D::needsRaise(true, 241500));   // 1080p60, 1440p60 (pclk x 1.01 <= 268)
+	CHECK(!D::needsRaise(true, 265347) && D::needsRaise(true, 265348));    // the 268 MHz edge: 265347 x 1.01 = 268000.47
+	CHECK(D::needsRaise(true, 497750));                                     // 1440p120
+	// stale 521 on a 1080p60 boot -> DISPCLK 0 and DPPCLK 0, exactly two messages
+	{
+		DalSim s;
+		D::State st;
+		const Boot b = boot(s, st, false, true, 148500, 521, 521);
+		CHECK(b.action == D::kStaleRelease && b.msgs == 2 && !b.teardown);
+		CHECK(s.lastMsg == 0x09 && s.lastArg == 0x00090000 && st.sent == 2 && s.stray == 0);
+	}
+	// releaseBoth: the order (DISPCLK first) and its argument
+	{
+		DalSim s;
+		D::State st;
+		int a = -1, b = -1;
+		CHECK(D::releaseBoth(io(s), D::kMailbox, &st, &a, &b) == D::kOk && a == D::kOk && b == D::kOk);
+		CHECK(s.msgs == 2 && s.writes == 6 && s.lastArg == 0x00090000);
+		DalSim s2;
+		D::State st2;
+		D::send(io(s2), D::kMailbox, 0x09, D::hardMinArg(8, 0), true, &st2);
+		CHECK(s2.lastArg == 0x00080000);
+	}
+	// one stale clock is enough (DPPCLK only), and a not-live boot (-rdna3-noscanout / no monitor) releases too
+	{
+		DalSim s;
+		D::State st;
+		CHECK(boot(s, st, false, true, 148500, 268, 521).msgs == 2);
+		DalSim s2;
+		D::State st2;
+		const Boot b = boot(s2, st2, false, false, 0, 521, 521);
+		CHECK(b.action == D::kStaleRelease && b.msgs == 2);
+		DalSim s3;
+		D::State st3;
+		CHECK(boot(s3, st3, false, true, 241500, 521, 268).msgs == 2);   // 1440p60
+	}
+	// already 268 MHz (the cold boot) -> zero messages, for every mode
+	{
+		DalSim s;
+		D::State st;
+		CHECK(boot(s, st, false, true, 148500, 268, 268).msgs == 0 && s.writes == 0);
+		CHECK(boot(s, st, false, false, 0, 268, 268).msgs == 0 && s.writes == 0);
+		CHECK(boot(s, st, false, true, 148500, 300, 300).msgs == 0);   // 300 is not stale
+		CHECK(D::staleDecide(false, true, 148500, 268, 268) == D::kStaleNone);
+	}
+	// 1440p120 found at 521 -> no message at boot, but the teardown releases
+	{
+		DalSim s;
+		D::State st;
+		const Boot b = boot(s, st, false, true, 497750, 521, 521);
+		CHECK(b.action == D::kStaleAdopt && b.msgs == 0 && b.teardown && s.writes == 0);
+		CHECK(D::releaseBoth(io(s), D::kMailbox, &st, nullptr, nullptr) == D::kOk && s.msgs == 2 && s.lastArg == 0x00090000);
+		// 1440p120 found at 573 (the GOP's clock): adopted too
+		DalSim s2;
+		D::State st2;
+		const Boot b2 = boot(s2, st2, false, true, 497750, 573, 573);
+		CHECK(b2.action == D::kStaleAdopt && b2.msgs == 0 && b2.teardown);
+		// 1440p120 cold (268): the 027 raise, one message, then the teardown releases
+		DalSim s3;
+		D::State st3;
+		const Boot b3 = boot(s3, st3, false, true, 497750, 268, 268);
+		CHECK(b3.action == D::kStaleNone && b3.msgs == 1 && b3.teardown && s3.lastArg == 0x00080209);
+		// 1440p120 with one clock stale and one at DPM0: adopted and raised (the raise needs both)
+		DalSim s4;
+		D::State st4;
+		const Boot b4 = boot(s4, st4, false, true, 497750, 521, 268);
+		CHECK(b4.action == D::kStaleAdopt && b4.msgs == 1 && b4.teardown);
+	}
+	// -rdna3-nodalrel -> zero messages from the stale path
+	{
+		DalSim s;
+		D::State st;
+		const Boot b = boot(s, st, true, true, 148500, 521, 521);
+		CHECK(b.action == D::kStaleOff && b.msgs == 0 && s.writes == 0 && !b.teardown);
+		CHECK(boot(s, st, true, false, 0, 521, 521).msgs == 0);
+		CHECK(D::staleDecide(true, true, 497750, 521, 521) == D::kStaleOff);
+	}
+	// dead latch: a hung first release latches dead, the second is refused with zero writes; a dead mailbox at boot
+	// sends nothing at all
+	{
+		DalSim s;
+		s.hang = true;
+		D::State st;
+		int a = 0, b = 0;
+		CHECK(D::releaseBoth(io(s), D::kMailbox, &st, &a, &b) == D::kErrTimeout);
+		CHECK(a == D::kErrTimeout && b == D::kErrDead && st.dead && s.msgs == 1);
+		const unsigned w0 = s.writes;
+		CHECK(D::releaseBoth(io(s), D::kMailbox, &st, &a, &b) == D::kErrDead && s.writes == w0 && s.msgs == 1);
+		DalSim s2;
+		s2.busyPre = true;
+		D::State st2;
+		CHECK(D::releaseBoth(io(s2), D::kMailbox, &st2, &a, &b) == D::kErrPreTimeout && s2.writes == 0 && b == D::kErrDead);
+	}
+	// release only ever as message 0x09 with MHz 0 (0x14 and other clocks refused in the release form too)
+	CHECK(D::allowed(0x09, D::hardMinArg(8, 0), true) && D::allowed(0x09, D::hardMinArg(9, 0), true));
+	CHECK(!D::allowed(0x14, D::hardMinArg(8, 0), true) && !D::allowed(0x09, D::hardMinArg(7, 0), true));
+	CHECK(!D::allowed(0x09, D::hardMinArg(8, 268), true));
+	// the verify after a release
+	CHECK(D::releaseVerified(268, 268) && D::releaseVerified(300, 268) && !D::releaseVerified(521, 268) &&
+	      !D::releaseVerified(268, 521));
+	CHECK(D::staleName(D::kStaleRelease)[0] == 'r' && D::staleName(D::kStaleAdopt)[0] == 'a' && D::staleName(99)[0] == '?');
+}

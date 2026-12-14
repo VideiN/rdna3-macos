@@ -394,6 +394,7 @@ int main()
 	test_gate();
 	test_pin();
 	test_dal();
+	test_dal_stale();
 	std::printf("test_smu: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }

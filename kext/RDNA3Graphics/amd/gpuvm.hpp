@@ -261,6 +261,7 @@ constexpr uint32_t kHist = 64;
 struct Track {
 	uint64_t fseq[kHist];   // global seqno of entry i
 	uint64_t fend[kHist];   // ring wptr (dwords) right after entry i
+	uint32_t fvmid[kHist];  // VMID entry i ran in (task 029: Linux job->vmid for the soft recovery; 0 = not recorded)
 	uint32_t head, tail;    // [head, tail) in flight
 	uint64_t doneEnd;       // ring wptr after the newest retired entry
 };
@@ -270,7 +271,9 @@ void trackRetire(Track &t, uint64_t fence);
 // Does a submission of n dwords, padded to align (power of two) at wptr, fit without passing doneEnd?
 // (the ring is never filled completely: at least `align` dwords stay free)
 bool trackHasSpace(const Track &t, uint64_t wptr, uint32_t n, uint32_t align, uint32_t ringDw);
-void trackPush(Track &t, uint64_t seq, uint64_t endWptr);
+void trackPush(Track &t, uint64_t seq, uint64_t endWptr, uint32_t vmid = 0);
+// task 029: the oldest entry still in flight given the queue's fence (its seqno and VMID); false when none is
+bool trackOldest(const Track &t, uint64_t fence, uint64_t *seq, uint32_t *vmid);
 // Newest seqno retired on this queue given `global` (the newest emitted overall): oldest in flight - 1, else global.
 uint64_t trackRetiredUpTo(const Track &t, uint64_t fence, uint64_t global);
 constexpr uint32_t padTo(uint64_t wptr, uint32_t n, uint32_t align)

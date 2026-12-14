@@ -222,6 +222,10 @@ void RDNA3Graphics::stop(IOService *provider)
 			removeProperty(k);
 		}
 	}
+	if (dpwProps_) {   // task 029 (D2): the watch was stopped by dcnStop() above
+		dpwProps_ = false;
+		removeProperty("RDNA3DcnWatch");
+	}
 	if (fbActiveProps_ && pci_) {   // task 028
 		fbActiveProps_ = false;
 		static const char *const kFbActive[] = {"rdna3-fb-active-width", "rdna3-fb-active-height",

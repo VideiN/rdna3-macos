@@ -65,7 +65,10 @@ uint32_t buildSubmission(uint32_t *out, uint32_t maxDw, const Ib *ibs, uint32_t 
 
 void trackInit(Track &t, uint64_t wptr)
 {
-	for (uint32_t i = 0; i < kHist; i++) t.fseq[i] = t.fend[i] = 0;
+	for (uint32_t i = 0; i < kHist; i++) {
+		t.fseq[i] = t.fend[i] = 0;
+		t.fvmid[i] = 0;
+	}
 	t.head = t.tail = 0;
 	t.doneEnd = wptr;
 }
@@ -88,11 +91,23 @@ bool trackHasSpace(const Track &t, uint64_t wptr, uint32_t n, uint32_t align, ui
 	return end - t.doneEnd <= (uint64_t)ringDw - align;
 }
 
-void trackPush(Track &t, uint64_t seq, uint64_t endWptr)
+void trackPush(Track &t, uint64_t seq, uint64_t endWptr, uint32_t vmid)
 {
 	t.fseq[t.tail % kHist] = seq;
 	t.fend[t.tail % kHist] = endWptr;
+	t.fvmid[t.tail % kHist] = vmid;
 	t.tail++;
+}
+
+bool trackOldest(const Track &t, uint64_t fence, uint64_t *seq, uint32_t *vmid)
+{
+	for (uint32_t i = t.head; i != t.tail; i++)
+		if (t.fseq[i % kHist] > fence) {
+			if (seq) *seq = t.fseq[i % kHist];
+			if (vmid) *vmid = t.fvmid[i % kHist];
+			return true;
+		}
+	return false;
 }
 
 uint64_t trackRetiredUpTo(const Track &t, uint64_t fence, uint64_t global)
