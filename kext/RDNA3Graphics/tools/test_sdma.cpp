@@ -67,6 +67,8 @@ struct Sim {
 	bool hang = false;                   // F32 never consumes the ring
 	unsigned traps = 0;
 	uint32_t trapCtx = 0;
+	struct Fill { uint64_t off; uint32_t bytes, value; };
+	std::vector<Fill> fills;             // task 044: CONST_FILL packets, recorded (Hi-VRAM is not simulated)
 	unsigned badPkt = 0, shadowMismatch = 0, tmrTouched = 0;
 	uint64_t rptrBytes = 0;
 	unsigned wbDelayReads = 0;           // task 032: the RPTR write-back lands only after this many reads of it
@@ -113,6 +115,11 @@ struct Sim {
 				if (h != fenceHeader() || (a & 3)) badPkt++;
 				wr32(a, at(rp + 3));
 				rp += kFenceDw;
+			} else if (op == kOpConstFill) {
+				const uint64_t dst = mcToOff((uint64_t)at(rp + 2) << 32 | at(rp + 1));
+				if (h != 0x8000000Bu || (dst & 3) || ((at(rp + 4) + 1) & 3) || at(rp + 4) >= 0x400000u) badPkt++;
+				fills.push_back({dst, at(rp + 4) + 1, at(rp + 3)});
+				rp += kFillDw;
 			} else if (op == kOpTrap) {
 				traps++;
 				trapCtx = at(rp + 1);
@@ -329,6 +336,69 @@ static void test_nop_fence_copy_trap()
 	const uint32_t crcDst = psp::crc32(&s.vram[regs::kSdmaDstVramOffset], regs::kSdmaBufSize);
 	CHECK(crcDst == crcSrc);
 	CHECK(s.tmrTouched == 0 && s.badPkt == 0 && s.shadowMismatch == 0);
+}
+
+// Task 044: CONST_FILL packets, the fill window, whole batches, a hang
+static void test_fill()
+{
+	constexpr uint64_t kG = 1ull << 30;
+	const Layout l = layout();
+	const FillWindow w{kG, 23 * kG};
+	uint32_t p[8] = {};
+	int st = -1;
+	CHECK(buildConstFill(l, w, p, kFb + kG, 0x400000, 0, &st) == 5 && st == kOk);
+	const uint32_t exp[5] = {0x8000000B, 0x40000000, 0x80, 0, 0x3FFFFF};
+	CHECK(std::memcmp(p, exp, sizeof(exp)) == 0);
+	CHECK(buildConstFill(l, w, p, kFb + 23 * kG - 4096, 4096, 0xA5A5A5A5u, &st) == 5 && p[1] == 0xBFFFF000u && p[2] == 0x85 &&
+	      p[3] == 0xA5A5A5A5u && p[4] == 4095);
+	// never below 1 GiB, never in the top GiB, not across an edge, no wrap, no odd sizes
+	CHECK(buildConstFill(l, w, p, kFb + kG - 4096, 8192, 0, &st) == 0 && st == kErrRange);
+	CHECK(buildConstFill(l, w, p, kFb + 23 * kG - 4096, 8192, 0, &st) == 0 && st == kErrRange);
+	CHECK(buildConstFill(l, w, p, kFb + 23 * kG, 4096, 0, &st) == 0 && st == kErrRange);
+	CHECK(buildConstFill(l, w, p, kFb, 4096, 0, &st) == 0 && st == kErrRange);
+	CHECK(buildConstFill(l, w, p, kG, 4096, 0, &st) == 0 && st == kErrRange);                 // an offset, not an MC address
+	CHECK(buildConstFill(l, w, p, ~0ull - 4095, 4096, 0, &st) == 0 && st == kErrRange);
+	CHECK(buildConstFill(l, FillWindow{0, 23 * kG}, p, kFb + regs::kTmrVramOffset, 4096, 0, &st) == 0 && st == kErrTmr);
+	CHECK(buildConstFill(l, w, p, kFb + kG, 0, 0, &st) == 0 && st == kErrSize);
+	CHECK(buildConstFill(l, w, p, kFb + kG, 0x400004, 0, &st) == 0 && st == kErrSize);
+	CHECK(buildConstFill(l, w, p, kFb + kG + 2, 4096, 0, &st) == 0 && st == kErrAlign);
+	CHECK(buildConstFill(l, w, p, kFb + kG, 4098, 0, &st) == 0 && st == kErrAlign);
+	CHECK(buildConstFill(l, w, nullptr, kFb + kG, 4096, 0, &st) == 0 && st == kErrArgs);
+
+	Sim s;
+	hwDefaults(s);
+	Queue q = queueOf(s);
+	ResumeResult rr{};
+	CHECK(resume(q, &rr) == kOk);
+	const uint64_t fence = regs::kSdmaFenceVramOffset;
+	// 200 full batches: the ring wraps (128 dw each, 16384 dw), each range covered once without gap or overlap
+	uint32_t seq = 0, us = 0;
+	bool ok = true;
+	for (uint32_t b = 0; b < 200 && ok; b++) {
+		s.fills.clear();
+		const uint64_t off = kG + (uint64_t)b * kFillBatchBytes;
+		ok = fillBatch(q, w, off, kFillBatchBytes, 0, fence, 0x5F000000u | ++seq, 1000, &us) == kOk && s.fills.size() == 24;
+		uint64_t at = off;
+		for (const auto &f : s.fills) { ok = ok && f.off == at && f.value == 0; at += f.bytes; }
+		ok = ok && at == off + kFillBatchBytes;
+	}
+	CHECK(ok);
+	CHECK(q.wptr == 200ull * 128 && s.badPkt == 0 && s.shadowMismatch == 0 && s.tmrTouched == 0 && s.vramRefused == 0);
+	// a short tail
+	s.fills.clear();
+	CHECK(fillBatch(q, w, 2 * kG, 2 * kFillMaxBytes + 4096, 7, fence, 0x5F000000u | ++seq, 1000, &us) == kOk);
+	CHECK(s.fills.size() == 3 && s.fills[2].off == 2 * kG + 2 * kFillMaxBytes && s.fills[2].bytes == 4096 && s.fills[2].value == 7);
+	// refused as a whole before anything is queued
+	const uint64_t w0 = q.wptr;
+	CHECK(fillBatch(q, w, 23 * kG - kFillMaxBytes, 2 * kFillMaxBytes, 0, fence, ++seq, 1000, &us) == kErrRange);
+	CHECK(fillBatch(q, w, kG, 0, 0, fence, ++seq, 1000, &us) == kErrSize);
+	CHECK(fillBatch(q, w, kG, kFillBatchBytes + 4, 0, fence, ++seq, 1000, &us) == kErrSize);
+	CHECK(fillBatch(q, w, kG, 4096, 0, kG, ++seq, 1000, &us) == kErrRange);   // the fence stays in the engine's window
+	CHECK(q.wptr == w0);
+	s.hang = true;
+	CHECK(fillBatch(q, w, kG, 4096, 0, fence, 0x5F000000u | ++seq, 3000, &us) == kErrTimeout && us >= 3000);
+	stop(q);
+	CHECK(fillBatch(q, w, kG, 4096, 0, fence, ++seq, 1000, &us) == kErrNotRunning);
 }
 
 static void test_wrap()
@@ -577,6 +647,7 @@ int main()
 	test_packets();
 	test_resume_sequence();
 	test_nop_fence_copy_trap();
+	test_fill();
 	test_wrap();
 	test_negatives();
 	test_gfxhub();

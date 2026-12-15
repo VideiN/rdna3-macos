@@ -57,10 +57,18 @@ constexpr bool gttFits(uint64_t used, uint64_t size)
 // BO_CREATE placement (task 033, Vermilion b70 pattern): VRAM is tried first when asked for; when the visible pool is
 // full the BO spills to GTT whatever the flags (NO_CPU_ACCESS included: GTT is GPU-mapped the same way), as long as it
 // fits the GTT budget. kPlaceSpill = asked for VRAM, placed in GTT (counted, reported CPU_MAPPABLE | ZEROED).
-enum Place : uint32_t { kPlaceVram = 0, kPlaceGtt = 1, kPlaceSpill = 2, kPlaceRefuse = 3 };
+// clientMemoryForType: no CPU mapping of a Hi-VRAM BO (PHXN_PLACED_HI_POOL: no CPU address exists) or of a host import
+// (PHXN_PLACED_HOST_IMPORT: the caller has the pages already).
+constexpr bool boMmapAllowed(uint32_t placedBits) { return !(placedBits & ((1u << 2) | (1u << 3))); }
+// Task 044: a BO that Hi-VRAM took (wantHiVram) is kPlaceHi; if Hi-VRAM had no room the rules above apply.
+enum Place : uint32_t { kPlaceVram = 0, kPlaceGtt = 1, kPlaceSpill = 2, kPlaceRefuse = 3, kPlaceHi = 4 };
 constexpr Place placeBo(bool wantVram, bool vramOk, uint64_t size, uint64_t gttUsed)
 {
 	return wantVram && vramOk ? kPlaceVram : !gttFits(gttUsed, size) ? kPlaceRefuse : wantVram ? kPlaceSpill : kPlaceGtt;
+}
+constexpr Place placeBo(bool wantVram, bool hiOk, bool vramOk, uint64_t size, uint64_t gttUsed)
+{
+	return wantVram && hiOk ? kPlaceHi : placeBo(wantVram, vramOk, size, gttUsed);
 }
 // Selector 21 host imports (answer 021 D2): pinned caller pages, counted apart from the GTT budget.
 constexpr uint64_t kHostPinCap = 1024ull << 20;              // per client and for all clients together
@@ -94,6 +102,36 @@ constexpr bool accelClaimAllowed(bool uvmOk, bool novm, bool nouc, bool noaccel)
 	return uvmOk && !novm && !nouc && !noaccel;
 }
 constexpr uint32_t kBoGranules = (uint32_t)((kBoPoolHi - kBoPoolLo) / kBoGranule);
+// ---- Hi-VRAM (task 044): VRAM above the 1 GiB BAR0, reached by the GPU only -------------------------------------
+// [1 GiB, fbSize - 1 GiB): the bottom is the end of BAR0 (scan-out slice included), the top 1 GiB is never touched
+// (IP discovery, PSP / VBIOS tails). 24 GiB card: [1, 23) GiB = 22528 MiB. 256 KiB granules: 90112 bits, 11 KiB; a
+// private texture wastes 128 KiB on average, and 4095 handles of one client at most ~1 GiB.
+constexpr uint64_t kGiB = 1024 * kMiB;
+constexpr uint64_t kHiVramLo = 1 * kGiB, kHiVramTopGuard = 1 * kGiB, kHiVramMaxHi = 23 * kGiB;
+constexpr uint32_t kHiGranule = 256u << 10;
+constexpr uint32_t kHiGranules = (uint32_t)((kHiVramMaxHi - kHiVramLo) / kHiGranule);
+static_assert(kHiGranules == 90112 && kHiVramLo == kFbHi && kHiVramLo % kHiGranule == 0, "22 GiB / 256 KiB, above BAR0");
+// End of the pool for an FB aperture of fbSize bytes; kHiVramLo = no pool (small card, or -rdna3-nohivram).
+constexpr uint64_t hiPoolHi(uint64_t fbSize, bool off)
+{
+	return off || fbSize < 3 * kGiB ? kHiVramLo
+	       : (fbSize - kHiVramTopGuard < kHiVramMaxHi ? fbSize - kHiVramTopGuard : kHiVramMaxHi) & ~(uint64_t)(kHiGranule - 1);
+}
+static_assert(hiPoolHi(24 * kGiB, false) == 23 * kGiB && hiPoolHi(24 * kGiB, true) == kHiVramLo &&
+              hiPoolHi(16 * kGiB, false) == 15 * kGiB && hiPoolHi(3 * kGiB, false) == 2 * kGiB &&
+              hiPoolHi(3 * kGiB - 1, false) == kHiVramLo && hiPoolHi(48 * kGiB, false) == 23 * kGiB, "Hi-VRAM pool end");
+constexpr uint64_t kMapPiece = 64 * kMiB;   // PTE writes per gpuLock_ hold
+constexpr bool inHiPool(uint64_t off, uint64_t len, uint64_t hiEnd)
+{
+	return len && off + len > off && off >= kHiVramLo && off + len <= hiEnd && hiEnd <= kHiVramMaxHi;
+}
+static_assert(inHiPool(kHiVramLo, kHiGranule, 23 * kGiB) && !inHiPool(kHiVramLo - 4096, 8192, 23 * kGiB) &&
+              !inHiPool(23 * kGiB - 4096, 8192, 23 * kGiB) && !inHiPool(kHiVramLo, 4096, kHiVramLo), "Hi-VRAM edges");
+// GEM_CREATE flags (amdgpu_drm.h bits 0 and 1): only a BO the caller will never map goes to Hi-VRAM.
+constexpr bool wantHiVram(bool wantVram, uint64_t flags, bool hiOn)
+{
+	return hiOn && wantVram && (flags & 2u) && !(flags & 1u);
+}
 static_assert(kPtTables == 16384 && kPtTables < 0xFFFF, "pool table numbers fit vmt::kNil links");
 static_assert(kBoGranules == 13312, "832 MiB / 64 KiB");
 static_assert(kPtPoolLo >= 80 * kMiB && kPtPoolHi <= kBoPoolLo, "PT pool above the CP arena, below the BO pool");
@@ -342,6 +380,31 @@ int32_t granAlloc(Granules &g, uint32_t n);
 bool granFree(Granules &g, uint32_t first, uint32_t n);   // false if any granule was not allocated
 constexpr uint64_t granOff(uint32_t i) { return kBoPoolLo + (uint64_t)i * kBoGranule; }
 constexpr uint32_t granCount(uint64_t bytes) { return (uint32_t)((bytes + kBoGranule - 1) / kBoGranule); }
+
+// ---- Hi-VRAM granules (task 044): the same first fit over the first `total` (<= kHiGranules) granules -----------
+struct HiGranules {
+	uint64_t bits[(kHiGranules + 63) / 64];
+	uint32_t total, used, highWater;
+};
+void hiInit(HiGranules &g, uint64_t hiEnd);               // hiEnd = hiPoolHi(...); kHiVramLo: an empty pool
+int32_t hiAlloc(HiGranules &g, uint32_t n);
+bool hiFree(HiGranules &g, uint32_t first, uint32_t n);   // false (and no change) if any granule was not allocated
+constexpr uint64_t hiOff(uint32_t i) { return kHiVramLo + (uint64_t)i * kHiGranule; }
+constexpr uint64_t hiRound(uint64_t bytes) { return (bytes + kHiGranule - 1) & ~(uint64_t)(kHiGranule - 1); }
+static_assert(hiOff(kHiGranules) == kHiVramMaxHi, "the bitmap covers the pool exactly");
+
+// ---- page-table chunk pool (task 044) --------------------------------------------------------------------------
+// Chunks a closed context gives back go out again before fresh ones. Before, a context slot kept its chunks for the
+// whole boot; with several GiB mapped per process (512 tables per GiB) that would use the 64 MiB pool up.
+struct ChunkPool {
+	uint32_t next;       // chunks ever handed out (the high water)
+	uint32_t freeN;
+	uint16_t free[kPtChunks];
+};
+static_assert(kPtChunks <= 0xFFFF, "chunk numbers fit 16 bits");
+int32_t chunkTake(ChunkPool &p);                // a chunk number, -1 when the pool is used up
+bool chunkGive(ChunkPool &p, uint32_t chunk);   // false for a chunk never handed out
+constexpr uint32_t kCtxKeepChunks = 4;          // a context slot keeps its first chunks (256 KiB) for its next owner
 
 }  // namespace gpuvm
 }  // namespace rdna3

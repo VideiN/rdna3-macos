@@ -29,13 +29,16 @@ public:
 
 private:
 	struct Bo {
-		IOMemoryDescriptor *md;   // GTT: IOBufferMemoryDescriptor (prepared); VRAM: physical BAR0 range
-		uint64_t size;
+		IOMemoryDescriptor *md;   // GTT: IOBufferMemoryDescriptor (prepared); VRAM: physical BAR0 range; Hi-VRAM: none
+		uint64_t size;            // what it occupies (VRAM: whole granules)
+		uint64_t len;             // what may be mapped (the size asked for, whole pages)
 		uint32_t domain, bits;
 		uint8_t *kva;             // GTT only (kernel mapping)
 		uint64_t vramOff;         // VRAM only
 		uint64_t freeSeq;         // deferred BOFREE: released once this seqno retired
+		bool live;                // the handle is in use
 		bool vram;
+		bool hi;                  // task 044: vram above BAR0, GPU only
 		bool host;                // selector 21: caller pages pinned with withAddressRange + prepare()
 	};
 	struct Map {

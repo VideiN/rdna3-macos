@@ -167,6 +167,7 @@ bool RDNA3Graphics::start(IOService *provider)
 		runCp11();         // RS64 CP + doorbells + MES 11 + KIQ / KCQ / KGQ ring tests
 		runUserVm();       // GFXHUB VMIDs 1..7, PT / BO pools, KCQ0 / KGQ0 handed to the N48N user client
 		runGfxCg();        // task 026 answer 5 R-CG2: GFX clock gating (GC idle after CP / MES / user VM init)
+		runHiVram();       // task 044: VRAM above BAR0, after the clock gating SDMA0 will live with (-rdna3-nohivram: off)
 		runSmuPin();       // task 026 Stage R: UCLK / FCLK hard min = max, PCIe freeze (Stage E needs it)
 		runVcn();          // task 031: opt-in -rdna3-vcn: MMHUB user VM + VCN0 (default: RDNA3Vcn4 "disabled", 0 access)
 		runDcn32();        // task 023: DCN 3.2 survey (read-only) -> VBIOS -> DMUB -> HPD / AUX / DDC
@@ -292,12 +293,17 @@ void RDNA3Graphics::stop(IOService *provider)
 		faultPage_ = nullptr;
 	}
 	gfxCgStop();          // task 026 answer 5: CG off + SDMA1 halted before SDMA0 and the IH
+	hiOk_ = false;        // task 044: no fill after this; one in flight finishes under sdmaLock_
+	if (sdmaLock_)
+		IOLockLock(sdmaLock_);
 	if (sdmaQ_.running && mmio_) {
 		// sdma_v6_0_hw_fini(): trap / ctxempty off, RB_ENABLE 0, IB_ENABLE 0, F32 HALT 1 (before the IH goes away)
 		const uint32_t w = rdna3::sdma6::stop(sdmaQ_);
 		LOG("stop: SDMA0 halted (%u writes) F32_CNTL 0x%08x RB_CNTL 0x%08x", w, rreg32(sdmaQ_.r.f32Cntl),
 		    rreg32(sdmaQ_.r.rbCntl));
 	}
+	if (sdmaLock_)
+		IOLockUnlock(sdmaLock_);
 	ihTeardown("stop");   // ih_v6_0_irq_disable() before the interrupt source goes away
 	detachMsi();
 	if (km_.created && mmio_) {
@@ -337,6 +343,18 @@ void RDNA3Graphics::free()
 	if (gran_) {
 		IOFree(gran_, sizeof(*gran_));
 		gran_ = nullptr;
+	}
+	if (hiGran_) {   // task 044
+		IOFree(hiGran_, sizeof(*hiGran_));
+		hiGran_ = nullptr;
+	}
+	if (ptPool_) {
+		IOFree(ptPool_, sizeof(*ptPool_));
+		ptPool_ = nullptr;
+	}
+	if (sdmaLock_) {
+		IOLockFree(sdmaLock_);
+		sdmaLock_ = nullptr;
 	}
 	if (flipLock_) {   // task 032
 		IOLockFree(flipLock_);

@@ -95,6 +95,35 @@ uint32_t buildTrap(uint32_t *out, uint32_t intCtx)
 	return kTrapDw;
 }
 
+uint32_t buildConstFill(const Layout &l, const FillWindow &w, uint32_t *out, uint64_t dstMc, uint32_t bytes,
+                        uint32_t value, int *st)
+{
+	const uint64_t off = dstMc - l.fbBase;
+	int s = kOk;
+	if (!out)
+		s = kErrArgs;
+	else if (bytes == 0 || bytes > kFillMaxBytes)
+		s = kErrSize;
+	else if ((dstMc | bytes) & 3)
+		s = kErrAlign;
+	else if (dstMc < l.fbBase || off + bytes < off)
+		s = kErrRange;
+	else if (l.tmrHi > l.tmrLo && overlaps(off, bytes, l.tmrLo, l.tmrHi))
+		s = kErrTmr;
+	else if (off < w.lo || off + bytes > w.hi)
+		s = kErrRange;
+	if (st) *st = s;
+	if (s != kOk)
+		return 0;
+	// sdma_v6_0_emit_fill_buffer()
+	out[0] = fillHeader();
+	out[1] = (uint32_t)dstMc;
+	out[2] = (uint32_t)(dstMc >> 32);
+	out[3] = value;
+	out[4] = bytes - 1;
+	return kFillDw;
+}
+
 uint32_t rbSizeField(uint32_t ringSizeBytes) { return orderBase2(ringSizeBytes / 4); }
 
 int checkLayout(const Layout &l)
@@ -332,6 +361,28 @@ int pollDword(const Queue &q, uint64_t off, uint32_t expect, uint32_t timeoutUs,
 	if (val) *val = v;
 	if (waitedUs) *waitedUs = waited;
 	return st;
+}
+
+int fillBatch(Queue &q, const FillWindow &w, uint64_t off, uint32_t len, uint32_t value, uint64_t fenceOff,
+              uint32_t fenceVal, uint32_t timeoutUs, uint32_t *waitedUs)
+{
+	if (waitedUs) *waitedUs = 0;
+	if (!len || len > kFillBatchBytes)
+		return kErrSize;
+	uint32_t pk[kFillBatchPackets * kFillDw + kFenceDw], n = 0;
+	int st = kOk;
+	for (uint32_t o = 0; o < len; o += kFillMaxBytes) {
+		n += buildConstFill(q.l, w, pk + n, q.l.fbBase + off + o, len - o < kFillMaxBytes ? len - o : kFillMaxBytes, value,
+		                    &st);
+		if (st != kOk)
+			return st;
+	}
+	n += buildFence(q.l, pk + n, q.l.fbBase + fenceOff, fenceVal, &st);
+	if (st != kOk)
+		return st;
+	if ((st = submit(q, pk, n, nullptr)) != kOk)
+		return st;
+	return pollDword(q, fenceOff, fenceVal, timeoutUs, nullptr, waitedUs);
 }
 
 uint32_t stop(Queue &q)

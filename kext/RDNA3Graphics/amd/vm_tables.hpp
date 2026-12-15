@@ -5,7 +5,8 @@
 // THIRD_PARTY_NOTICES.md). Changes for RDNA3Graphics (task 018): namespace phxvm -> rdna3::vmt; the pool is the
 // [80 MiB, 144 MiB) VRAM page-table window of amd/gpuvm.hpp (16384 tables, < kNil); E::flush() is a WC store fence in
 // the kext (the tables are written through the BAR0 write-combined aperture) instead of clflush. The algorithm, the
-// shadow layout and the reclaim rules are unchanged. Original header follows.
+// shadow layout and the reclaim rules are unchanged. Task 044: kChunks 256 -> 768, so one context can map 24 GiB (all of
+// Hi-VRAM; 256 stopped at 8 GiB). Original header follows.
 //
 // PhxVmTables.h: the GPUVM page-table walk, map/unmap and empty-leaf reclaim of PhxBringup (b77: page tables ran out on exit from full-screen video).
 //
@@ -36,7 +37,7 @@
 namespace rdna3 {
 namespace vmt {
 
-constexpr uint32_t kChunkBytes = 64u << 10, kChunkPages = kChunkBytes / 4096, kChunks = 256, kTables = kChunks * kChunkPages;
+constexpr uint32_t kChunkBytes = 64u << 10, kChunkPages = kChunkBytes / 4096, kChunks = 768, kTables = kChunks * kChunkPages;
 constexpr uint64_t kAddrMask = 0x0000FFFFFFFFF000ull;
 constexpr uint32_t kNil = 0xFFFF;
 constexpr uint32_t kDetachPerCall = 64;

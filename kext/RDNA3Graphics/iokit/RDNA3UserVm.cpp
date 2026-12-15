@@ -198,6 +198,7 @@ const char *RDNA3Graphics::uvmInit(OSDictionary *d)
 	gfxhub3::State st{};
 	gfxhub3::dump(c.io, hr, &st);
 	uvmVramPhysBase_ = st.fbOffset;
+	uvmFbSize_ = st.fbEnd > st.fbStart ? st.fbEnd - st.fbStart + 1 : 0;   // task 044
 	dNum(d, "fb_offset", st.fbOffset, 64);
 	dNum(d, "fb_start", st.fbStart, 64);
 	dHex(d, "GCMC_VM_MX_L1_TLB_CNTL", st.raw[gfxhub3::kIdxTlb]);
@@ -302,7 +303,8 @@ const char *RDNA3Graphics::uvmInit(OSDictionary *d)
 	ptShadowMem_ = IOMalloc(vmt::Shadow::bytes(kPtTables));
 	vmCtx_ = static_cast<vmt::Ctx *>(IOMalloc(sizeof(vmt::Ctx) * kMaxVmCtx));
 	gran_ = static_cast<gpuvm::Granules *>(IOMalloc(sizeof(gpuvm::Granules)));
-	if (!gpuLock_ || !ptShadowMem_ || !vmCtx_ || !gran_)
+	ptPool_ = static_cast<gpuvm::ChunkPool *>(IOMalloc(sizeof(gpuvm::ChunkPool)));
+	if (!gpuLock_ || !ptShadowMem_ || !vmCtx_ || !gran_ || !ptPool_)
 		return "out of memory (shadow / contexts / granules)";
 	bzero(ptShadowMem_, vmt::Shadow::bytes(kPtTables));
 	ptShadow_.carve(ptShadowMem_, kPtTables);
@@ -313,7 +315,7 @@ const char *RDNA3Graphics::uvmInit(OSDictionary *d)
 		if (granOff(g) + kBoGranule > uvmBoPoolHi_) {
 			gran_->bits[g / 64] |= 1ull << (g % 64);
 		}
-	ptPoolNext_ = 0;
+	bzero(ptPool_, sizeof(*ptPool_));
 	dNum(d, "pt_pool_lo", kPtPoolLo, 64);
 	dNum(d, "pt_pool_hi", kPtPoolHi, 64);
 	dNum(d, "bo_pool_lo", kBoPoolLo, 64);
@@ -663,12 +665,14 @@ uint64_t RDNA3Graphics::ptTablePhys(vmt::Ctx &c, uint32_t i)
 	if (k >= vmt::kChunks)
 		return 0;
 	if (!c.chunk[k]) {
-		if (ptPoolNext_ >= gpuvm::kPtChunks)
+		const int32_t n = gpuvm::chunkTake(*ptPool_);
+		if (n < 0)
 			return 0;
-		const uint64_t off = gpuvm::kPtPoolLo + (uint64_t)ptPoolNext_ * gpuvm::kPtChunkBytes;
-		if (!gpuvm::inPtPool(off, gpuvm::kPtChunkBytes) || !poolZero(off, gpuvm::kPtChunkBytes))
+		const uint64_t off = gpuvm::kPtPoolLo + (uint64_t)n * gpuvm::kPtChunkBytes;
+		if (!gpuvm::inPtPool(off, gpuvm::kPtChunkBytes) || !poolZero(off, gpuvm::kPtChunkBytes)) {
+			gpuvm::chunkGive(*ptPool_, (uint32_t)n);
 			return 0;
-		ptPoolNext_++;
+		}
 		c.chunk[k] = reinterpret_cast<uint8_t *>(bar0_.map->getVirtualAddress() + off);
 		c.chunkPhys[k] = uvmVramPhysBase_ + off;   // amdgpu_gmc_vram_mc2pa: vram_base_offset + offset
 	}
@@ -854,7 +858,7 @@ uint32_t RDNA3Graphics::uvmCtxAlloc()
 	IOLockUnlock(gpuLock_);
 	if (!h)
 		LOG("uvm: no VM context free (%u slots, high water %u, PT pool chunk %u of %u)", kMaxVmCtx, uvmCtxHigh_,
-		    ptPoolNext_, gpuvm::kPtChunks);
+		    ptPool_->next - ptPool_->freeN, gpuvm::kPtChunks);
 	return h;
 }
 
@@ -946,7 +950,8 @@ IOReturn RDNA3Graphics::uvmMapCommon(uint32_t h, uint64_t va, uint64_t size, boo
 		r = noPage ? kIOReturnVMError : kIOReturnNoMemory;
 		uvmMapFails_++;
 		LOG("uvm: map ctx %u va 0x%llx+0x%llx failed at +0x%llx (%s; tables %u/%u, pool chunks %u/%u)", h, va, size,
-		    done, noPage ? "no physical page" : "page-table cap / pool", c.used, c.pages, ptPoolNext_, gpuvm::kPtChunks);
+		    done, noPage ? "no physical page" : "page-table cap / pool", c.used, c.pages,
+		    ptPool_->next - ptPool_->freeN, gpuvm::kPtChunks);
 	} else {
 		uvmMaps_++;
 	}
@@ -956,22 +961,54 @@ IOReturn RDNA3Graphics::uvmMapCommon(uint32_t h, uint64_t va, uint64_t size, boo
 	return r;
 }
 
+// Task 044: gpuLock_ is taken per 64 MiB. Writing PTEs costs ~45 ms per GiB, and a Hi-VRAM BO may have 4 GiB: in one
+// go every submission, WindowServer's too, would wait ~180 ms. The client's own lock keeps the range to itself meanwhile.
+IOReturn RDNA3Graphics::uvmMapPieces(uint32_t h, uint64_t va, uint64_t size, bool vram, IOMemoryDescriptor *md,
+                                     uint64_t off, uint32_t vmFlags)
+{
+	if (!size || (size & 4095) || va + size > (1ull << 48) || va + size < va)
+		return kIOReturnBadArgument;
+	for (uint64_t o = 0; o < size; o += gpuvm::kMapPiece) {
+		const uint64_t n = size - o < gpuvm::kMapPiece ? size - o : gpuvm::kMapPiece;
+		const IOReturn r = uvmMapCommon(h, va + o, n, vram, md, off + o, vmFlags);
+		if (r != kIOReturnSuccess) {   // the failed piece undid itself
+			if (o)
+				uvmUnmap(h, va, o);
+			return r;
+		}
+	}
+	return kIOReturnSuccess;
+}
+
 IOReturn RDNA3Graphics::uvmMapGtt(uint32_t h, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size,
                                   uint32_t vmFlags)
 {
 	if (!md || off + size > md->getLength())
 		return kIOReturnBadArgument;
-	return uvmMapCommon(h, va, size, false, md, off, vmFlags);
+	return uvmMapPieces(h, va, size, false, md, off, vmFlags);
 }
 
 IOReturn RDNA3Graphics::uvmMapVram(uint32_t h, uint64_t va, uint64_t vramOff, uint64_t size, uint32_t vmFlags)
 {
-	if (!gpuvm::inBoPool(vramOff, size) || vramOff + size > uvmBoPoolHi_)
+	// the PTE holds the physical address, FB_OFFSET + off (not the MC address), below and above BAR0 alike
+	const bool vis = gpuvm::inBoPool(vramOff, size) && vramOff + size <= uvmBoPoolHi_;
+	if (!vis && !gpuvm::inHiPool(vramOff, size, uvmHiPoolHi_))
 		return kIOReturnBadArgument;
-	return uvmMapCommon(h, va, size, true, nullptr, vramOff, vmFlags);
+	return uvmMapPieces(h, va, size, true, nullptr, vramOff, vmFlags);
 }
 
 IOReturn RDNA3Graphics::uvmUnmap(uint32_t h, uint64_t va, uint64_t size)
+{
+	IOReturn r = size ? kIOReturnSuccess : kIOReturnBadArgument;
+	for (uint64_t o = 0; o < size; o += gpuvm::kMapPiece) {   // every piece is unmapped whatever the one before returned
+		const IOReturn x = uvmUnmapPiece(h, va + o, size - o < gpuvm::kMapPiece ? size - o : gpuvm::kMapPiece);
+		if (r == kIOReturnSuccess)
+			r = x;
+	}
+	return r;
+}
+
+IOReturn RDNA3Graphics::uvmUnmapPiece(uint32_t h, uint64_t va, uint64_t size)
 {
 	if (!uvmOk_ || !gpuLock_ || !h || h > kMaxVmCtx || (va & 4095) || (size & 4095) || !size)
 		return kIOReturnBadArgument;
@@ -1021,8 +1058,9 @@ bool RDNA3Graphics::uvmCtxFree(uint32_t h, uint64_t lastSeq)
 			p[o] = 0;
 	}
 	storeFence();
+	bool flushed = true;
 	if (c.hw) {
-		vmFlushTlb(c.hw);
+		flushed = vmFlushTlb(c.hw);
 		hwv_[c.hw - gpuvm::kFirstVmid].ctx = 0;
 		c.hw = 0;
 	}
@@ -1030,6 +1068,12 @@ bool RDNA3Graphics::uvmCtxFree(uint32_t h, uint64_t lastSeq)
 	        reinterpret_cast<uint8_t *>(bar0_.map->getVirtualAddress() + gpuvm::kPtPoolLo), uvmPtEv_, gSeq_,
 	        uvmRetiredLocked(), ptTableThunk};
 	vmt::reset(e, c);
+	// task 044: chunks past the first few go back to the pool, unless the GPU may still hold walks through them
+	for (uint32_t k = gpuvm::kCtxKeepChunks; flushed && k < vmt::kChunks && c.chunk[k]; k++) {
+		gpuvm::chunkGive(*ptPool_, (uint32_t)((c.chunkPhys[k] - uvmVramPhysBase_ - gpuvm::kPtPoolLo) / gpuvm::kPtChunkBytes));
+		c.chunk[k] = nullptr;
+		c.chunkPhys[k] = 0;
+	}
 	c.used = 1;
 	c.busy = false;
 	IOLockUnlock(gpuLock_);
@@ -1155,6 +1199,184 @@ void RDNA3Graphics::uvmVramFree(uint64_t off, uint64_t size)
 	IOLockUnlock(gpuLock_);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Hi-VRAM (task 044): [1 GiB, fbSize - 1 GiB), GPU only, zeroed by SDMA0 CONST_FILL in VMID 0
+// ---------------------------------------------------------------------------------------------------------------
+//
+// SDMA0 belongs to this code alone after boot: user clients have no SDMA queue, and the ring stayed enabled and idle.
+// Its own lock serializes it, taken per 96 MiB so a large BO does not hold up a small one, and never with gpuLock_.
+// GFXOFF is disallowed, and -rdna3-lowpower changes display clocks only; CGCG ends by itself while SDMA0 is busy.
+// Coherency: a range is freed only once its last job retired (RELEASE_MEM wrote GL2 back), SDMA writes past GL2, and
+// every submission starts with ACQUIRE_MEM 0xC3B1 (GL2 invalidate), so no stale line can hide the zeroes.
+
+int RDNA3Graphics::hiFill(uint64_t off, uint64_t len, uint32_t value)
+{
+	constexpr uint32_t kBatchTimeoutUs = 2000000;   // 96 MiB takes ~1-3 ms
+	const sdma6::FillWindow w{gpuvm::kHiVramLo, uvmHiPoolHi_};
+	if (!gpuvm::inHiPool(off, len, uvmHiPoolHi_) || !sdmaLock_)
+		return sdma6::kErrRange;
+	int st = sdma6::kOk;
+	for (uint64_t o = 0; o < len && st == sdma6::kOk; o += sdma6::kFillBatchBytes) {
+		const uint32_t n = (uint32_t)(len - o < sdma6::kFillBatchBytes ? len - o : sdma6::kFillBatchBytes);
+		IOLockLock(sdmaLock_);
+		// a timed-out batch leaves the engine in an unknown state: nothing is queued behind it
+		st = hiOk_ ? sdma6::fillBatch(sdmaQ_, w, off + o, n, value, regs::kSdmaFenceVramOffset,
+		                              0x5F000000u | (++hiFillSeq_ & 0xFFFFFFu), kBatchTimeoutUs, nullptr)
+		           : (int)sdma6::kErrNotRunning;
+		if (st != sdma6::kOk && hiOk_) {
+			hiOk_ = false;
+			LOG("hivram: SDMA0 fill at VRAM 0x%llx+0x%x failed (%s), STATUS 0x%08x: Hi-VRAM allocations stop for this boot",
+			    off + o, n, sdma6::statusName(st), rreg32(sdmaQ_.r.statusReg));
+		}
+		IOLockUnlock(sdmaLock_);
+	}
+	return st;
+}
+
+bool RDNA3Graphics::uvmHiAlloc(uint64_t size, uint64_t *off)
+{
+	if (!uvmOk_ || !gpuLock_ || !hiOk_ || !size || size > gpuvm::kHiVramMaxHi)
+		return false;
+	const uint32_t n = (uint32_t)(gpuvm::hiRound(size) / gpuvm::kHiGranule);
+	IOLockLock(gpuLock_);
+	const int32_t g = gpuvm::hiAlloc(*hiGran_, n);
+	IOLockUnlock(gpuLock_);
+	if (g < 0) {
+		OSIncrementAtomic64(&hiFails_);
+		return false;
+	}
+	const uint64_t o = gpuvm::hiOff((uint32_t)g), len = (uint64_t)n * gpuvm::kHiGranule, t0 = nowNs();
+	if (hiFill(o, len, 0) != sdma6::kOk) {
+		// the engine may still write here: the range stays allocated for this boot, owned by nobody
+		OSAddAtomic64((SInt64)len, &hiQuarantined_);
+		OSIncrementAtomic64(&hiFails_);
+		return false;
+	}
+	OSAddAtomic64((SInt64)(nowNs() - t0), &hiZeroNs_);
+	OSAddAtomic64((SInt64)len, &hiZeroBytes_);
+	OSIncrementAtomic64(&hiAllocs_);
+	*off = o;
+	return true;
+}
+
+void RDNA3Graphics::uvmHiFree(uint64_t off, uint64_t size)
+{
+	if (!hiGran_ || !gpuLock_ || !gpuvm::inHiPool(off, size, uvmHiPoolHi_) || ((off - gpuvm::kHiVramLo) % gpuvm::kHiGranule))
+		return;
+	IOLockLock(gpuLock_);
+	if (!gpuvm::hiFree(*hiGran_, (uint32_t)((off - gpuvm::kHiVramLo) / gpuvm::kHiGranule),
+	                   (uint32_t)(gpuvm::hiRound(size) / gpuvm::kHiGranule)))
+		LOG("uvm: Hi-VRAM free of an unallocated range 0x%llx+0x%llx", off, size);
+	IOLockUnlock(gpuLock_);
+}
+
+// Before any client: a different pattern at 1, 2, 4, 8 and 16 GiB (and the last whole GiB) + 512 MiB, every one read
+// back through MM_INDEX only after all were written, so a dropped address bit shows as a wrong value. Each spot is
+// 512 MiB into its GiB: even an aliased write would land in the BO pool, still empty. Then zero, and read again.
+const char *RDNA3Graphics::hiSelfTest(OSDictionary *d)
+{
+	constexpr uint64_t kAt = 512 * gpuvm::kMiB;
+	constexpr uint32_t kLen = 2 * sdma6::kFillMaxBytes + 4096;   // three packets, the last one short
+	uint64_t spots[6];
+	uint32_t n = 0;
+	for (uint64_t g = 1; g <= 16; g *= 2)
+		if (gpuvm::inHiPool(g * gpuvm::kGiB + kAt, kLen, uvmHiPoolHi_)) spots[n++] = g * gpuvm::kGiB + kAt;
+	const uint64_t last = (uvmHiPoolHi_ - 1) / gpuvm::kGiB * gpuvm::kGiB + kAt;
+	if (gpuvm::inHiPool(last, kLen, uvmHiPoolHi_) && (!n || last != spots[n - 1])) spots[n++] = last;
+	dNum(d, "test_spots", n);
+	if (!n)
+		return "no test spot in the pool";
+	const uint32_t at[6] = {0, 4, sdma6::kFillMaxBytes - 4, sdma6::kFillMaxBytes, 2 * sdma6::kFillMaxBytes, kLen - 4};
+	uint32_t bad = 0, firstGot = 0;
+	uint64_t firstBad = 0;
+	const uint64_t t0 = nowNs();
+	for (int pass = 0; pass < 2; pass++) {
+		for (uint32_t i = 0; i < n; i++)
+			if (hiFill(spots[i], kLen, pass ? 0 : 0xA5C30000u + i) != sdma6::kOk)
+				return "SDMA0 fill failed";
+		for (uint32_t i = 0; i < n; i++)
+			for (uint32_t o : at) {
+				uint32_t v = 0xDEADDEADu;
+				if (!readVramIndirect(spots[i] + o, &v, 4) || v != (pass ? 0 : 0xA5C30000u + i)) {
+					if (!bad++) { firstBad = spots[i] + o; firstGot = v; }
+				}
+			}
+	}
+	dNum(d, "test_us", (nowNs() - t0) / 1000, 64);
+	dNum(d, "test_bad", bad);
+	if (bad) {
+		dHex(d, "test_first_got", firstGot);
+		dNum(d, "test_first_bad_off", firstBad, 64);
+		return "fill read-back mismatch";
+	}
+	// one whole batch, timed: the zeroing rate at this boot's clocks
+	const uint64_t t1 = nowNs();
+	if (hiFill(gpuvm::kHiVramLo, sdma6::kFillBatchBytes, 0) != sdma6::kOk)
+		return "SDMA0 fill failed (96 MiB)";
+	dNum(d, "zero_96mib_us", (nowNs() - t1) / 1000, 64);
+	if (uvmFaultDw_ && rreg32(uvmFaultDw_))
+		return "VM fault during the fill test";
+	return nullptr;
+}
+
+void RDNA3Graphics::runHiVram()
+{
+	OSDictionary *d = OSDictionary::withCapacity(16);
+	if (!d)
+		return;
+	const char *err = nullptr;
+	const bool off = bootArg("-rdna3-nohivram");
+	const uint64_t hi = gpuvm::hiPoolHi(uvmFbSize_, off);
+	dNum(d, "fb_size", uvmFbSize_, 64);
+	dNum(d, "pool_lo", gpuvm::kHiVramLo, 64);
+	dNum(d, "pool_hi", hi, 64);
+	if (!uvmOk_ || !gpuLock_)
+		err = "skipped: no user VM";
+	else if (off)
+		err = "skipped (boot-arg -rdna3-nohivram)";
+	else if (hi <= gpuvm::kHiVramLo)
+		err = "skipped: less than 3 GiB of VRAM";
+	else if (hi > (uint64_t)rreg32(regs::kRccConfigMemsize) << 20)
+		err = "FB aperture larger than RCC_CONFIG_MEMSIZE";
+	else if (!sdmaQ_.running)
+		err = "skipped: SDMA0 not running";
+	if (!err) {
+		sdmaLock_ = IOLockAlloc();
+		hiGran_ = static_cast<gpuvm::HiGranules *>(IOMalloc(sizeof(gpuvm::HiGranules)));
+		if (!sdmaLock_ || !hiGran_)
+			err = "out of memory";
+	}
+	if (hiGran_)
+		gpuvm::hiInit(*hiGran_, gpuvm::kHiVramLo);   // empty until the test passed
+	if (!err) {
+		// runtime ring writes: stores + HDP flush, without the bring-up read-back (~150 PCIe reads a submission)
+		sdmaQ_.m.write = [](void *ctx, uint64_t o, const void *src, uint32_t len) -> bool {
+			RDNA3Graphics *g = static_cast<RDNA3Graphics *>(ctx);
+			const bool ok = g->vramWrite(o, src, len, false);
+			storeFence();
+			g->hdpFlush();
+			return ok;
+		};
+		uvmHiPoolHi_ = hi;
+		hiOk_ = true;
+		err = hiSelfTest(d);
+		if (err) {
+			hiOk_ = false;
+			uvmHiPoolHi_ = gpuvm::kHiVramLo;
+		} else {
+			gpuvm::hiInit(*hiGran_, hi);
+		}
+	}
+	dBool(d, "ok", hiOk_);
+	dStr(d, "error", err ? err : "none");
+	setProperty("RDNA3HiVram", d);
+	d->release();
+	LOG("hivram: %s, [0x%llx, 0x%llx) %llu MiB", err ? err : "ok", gpuvm::kHiVramLo, uvmHiPoolHi_,
+	    (uvmHiPoolHi_ - gpuvm::kHiVramLo) >> 20);
+	if (uvmOk_)
+		uvmPublish("boot");
+}
+
 void RDNA3Graphics::uvmGttAccount(int64_t delta) { OSAddAtomic64(delta, &uvmGttUsed_); }
 void RDNA3Graphics::uvmHostAccount(int64_t delta) { OSAddAtomic64(delta, &uvmHostUsed_); }
 bool RDNA3Graphics::uvmGttReserve(uint64_t size)
@@ -1270,6 +1492,9 @@ void RDNA3Graphics::uvmFillInfo(phxn_info *inf)
 	if (vmCtx_)
 		for (uint32_t i = 0; i < kMaxVmCtx; i++)
 			if (vmCtx_[i].busy) ptUsed += (uint64_t)vmCtx_[i].used * 4096;
+	// task 044: after a fill timeout the pool stays advertised (budgets keep their size) with nothing free
+	const uint64_t hiTotal = hiGran_ ? (uint64_t)hiGran_->total * gpuvm::kHiGranule : 0;
+	const uint64_t hiFree = hiGran_ && hiOk_ ? hiTotal - (uint64_t)hiGran_->used * gpuvm::kHiGranule : 0;
 	if (gpuLock_) IOLockUnlock(gpuLock_);
 	// granules beyond the BAR0 end are marked used at boot: subtract them
 	uint64_t beyond = 0;
@@ -1277,8 +1502,8 @@ void RDNA3Graphics::uvmFillInfo(phxn_info *inf)
 		if (gpuvm::granOff(g) + gpuvm::kBoGranule > uvmBoPoolHi_) beyond += gpuvm::kBoGranule;
 	inf->vram_vis_total = visTotal;
 	inf->vram_vis_free = visTotal + beyond - visUsed;
-	inf->vram_hi_total = 0;   // answer 018 item 3: only allocatable VRAM is advertised
-	inf->vram_hi_free = 0;
+	inf->vram_hi_total = hiTotal;
+	inf->vram_hi_free = hiFree;
 	inf->gtt_cap = gpuvm::kGttCap;
 	inf->gtt_used = uvmGttUsed();
 	inf->gtt_max_bo = gpuvm::kGttMaxBo;
@@ -1355,7 +1580,11 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	for (uint32_t i = 0; i < kMaxVmCtx; i++)
 		if (vmCtx_[i].busy) { live++; tables += vmCtx_[i].used; }
 	for (uint32_t i = 0; i < gpuvm::kNumVmids; i++) hw[i] = hwv_[i].ctx;
-	const uint32_t granUsed = gran_->used, granHigh = gran_->highWater, chunks = ptPoolNext_, ctxHigh = uvmCtxHigh_;
+	const uint32_t granUsed = gran_->used, granHigh = gran_->highWater, chunks = ptPool_->next - ptPool_->freeN, ctxHigh = uvmCtxHigh_;
+	const uint32_t chunksHigh = ptPool_->next;
+	const uint64_t hiTotal = hiGran_ ? (uint64_t)hiGran_->total * gpuvm::kHiGranule : 0;
+	const uint64_t hiUsed = hiGran_ ? (uint64_t)hiGran_->used * gpuvm::kHiGranule : 0;
+	const uint64_t hiHigh = hiGran_ ? (uint64_t)hiGran_->highWater * gpuvm::kHiGranule : 0;
 	const uint32_t kcqSubmits = uq_[0].submits, kgqSubmits = uq_[1].submits;
 	const uint64_t kcqW = kcqRing_.wptr, kgqW = kgqRing_.wptr;
 	const uint64_t subNs = submitNsSum_, subMax = submitNsMax_, subLock = submitLockNsSum_, subLockMax = submitLockNsMax_;
@@ -1383,7 +1612,17 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	dNum(d, "max_contexts", kMaxVmCtx);
 	dNum(d, "pt_tables_live", tables);
 	dNum(d, "pt_chunks_allocated", chunks);
+	dNum(d, "pt_chunks_high_water", chunksHigh);
 	dNum(d, "pt_chunks_total", gpuvm::kPtChunks);
+	dBool(d, "vram_hi_ok", hiOk_);
+	dNum(d, "vram_hi_total", hiTotal, 64);
+	dNum(d, "vram_hi_used", hiUsed, 64);
+	dNum(d, "vram_hi_high_water", hiHigh, 64);
+	dNum(d, "vram_hi_allocs", (uint64_t)hiAllocs_, 64);
+	dNum(d, "vram_hi_fails", (uint64_t)hiFails_, 64);
+	dNum(d, "vram_hi_zero_us_sum", (uint64_t)hiZeroNs_ / 1000, 64);
+	dNum(d, "vram_hi_zero_bytes", (uint64_t)hiZeroBytes_, 64);
+	dNum(d, "vram_hi_quarantined", (uint64_t)hiQuarantined_, 64);
 	dNum(d, "vram_granules_used", granUsed);
 	dNum(d, "vram_granules_high_water", granHigh);
 	dNum(d, "gtt_used", uvmGttUsed(), 64);

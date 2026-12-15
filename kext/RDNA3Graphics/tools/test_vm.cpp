@@ -1352,6 +1352,142 @@ static void testPlaceBo()
 	CHECK_EQ(used, kGttCap);
 }
 
+// Task 044: Hi-VRAM geometry, allocator, placement, mmap refusal
+static void testHiVram()
+{
+	using namespace gpuvm;
+	const uint64_t hi = hiPoolHi(24 * kGiB, false);
+	CHECK_EQ(hi - kHiVramLo, 22528 * kMiB);
+	CHECK_EQ(hiPoolHi(24 * kGiB, true), kHiVramLo);   // -rdna3-nohivram
+	CHECK_EQ(hiPoolHi(0, false), kHiVramLo);
+	CHECK_EQ(hiPoolHi(8 * kGiB, false), 7 * kGiB);
+	// the live FB aperture (GCMC_VM_FB_LOCATION_BASE 0x8000 / TOP 0x85ff)
+	CHECK_EQ(hiPoolHi((((uint64_t)0x85FF << 24) | 0xFFFFFF) - ((uint64_t)0x8000 << 24) + 1, false), 23 * kGiB);
+	static HiGranules g;
+	hiInit(g, hi);
+	CHECK_EQ(g.total, 90112u);
+	// every granule: inside the pool, outside BAR0 and the top GiB, never CPU-writable, no visible-pool range
+	bool ok = true;
+	for (uint32_t i = 0; i < g.total; i++) {
+		const uint64_t o = hiOff(i);
+		ok = ok && inHiPool(o, kHiGranule, hi) && o >= 0x40000000ull && o + kHiGranule <= 23 * kGiB && !inBoPool(o, kHiGranule) &&
+		     !inPtPool(o, kHiGranule) && !inFb(o, kHiGranule) &&
+		     cplayout::checkCpuWrite(o, 4, 0x40000000ull, true) != cplayout::kWinOk &&
+		     cplayout::checkCpuWrite(o, 4, 24 * kGiB, true) != cplayout::kWinOk;
+	}
+	CHECK(ok);
+	CHECK(!inHiPool(kHiVramLo, 4096, kHiVramLo) && !inHiPool(~0ull - 4095, 8192, hi) && !inHiPool(kHiVramLo, 0, hi));
+	CHECK(!inHiPool(kBoPoolLo, 4096, hi) && !inHiPool(23 * kGiB, 4096, hi) && !inHiPool(kHiVramLo, 4096, 24 * kGiB));
+	// allocator: first fit, holes joined again, exact accounting, high water, refusals change nothing
+	const uint32_t n4g = (uint32_t)(4 * kGiB / kHiGranule);
+	int32_t a[5];
+	for (int i = 0; i < 5; i++) CHECK_EQ(a[i] = hiAlloc(g, n4g), (int32_t)(i * n4g));
+	CHECK_EQ(hiAlloc(g, n4g), -1);                 // 2 GiB left
+	CHECK_EQ(g.used, 5 * n4g);
+	CHECK(hiFree(g, (uint32_t)a[1], n4g) && hiFree(g, (uint32_t)a[2], n4g));
+	CHECK(!hiFree(g, (uint32_t)a[1], n4g) && !hiFree(g, (uint32_t)a[2] + n4g - 1, 2));
+	CHECK_EQ(g.used, 3 * n4g);
+	CHECK_EQ(hiAlloc(g, 2 * n4g), a[1]);           // the two holes are one
+	CHECK_EQ(g.highWater, 5 * n4g);
+	CHECK_EQ(hiAlloc(g, g.total - 5 * n4g), (int32_t)(5 * n4g));
+	CHECK_EQ(hiAlloc(g, 1), -1);
+	CHECK(hiFree(g, 0, g.total) && !hiFree(g, 0, 1) && g.used == 0 && g.highWater == g.total);
+	CHECK(!hiFree(g, g.total - 1, 2) && !hiFree(g, g.total, 1) && hiAlloc(g, 0) == -1 && hiAlloc(g, g.total + 1) == -1);
+	// against a plain model: random sizes, word-crossing runs
+	{
+		std::vector<uint8_t> m(g.total, 0);
+		struct R { uint32_t f, n; };
+		std::vector<R> live;
+		uint32_t rnd = 12345, used = 0;
+		bool same = true;
+		for (int it = 0; it < 3000 && same; it++) {
+			rnd = rnd * 1103515245u + 12345u;
+			const uint32_t x = rnd >> 8;
+			if (live.size() > 60 || (!live.empty() && x % 3 == 0)) {
+				const size_t k = x % live.size();
+				same = hiFree(g, live[k].f, live[k].n);
+				for (uint32_t i = 0; i < live[k].n; i++) m[live[k].f + i] = 0;
+				used -= live[k].n;
+				live.erase(live.begin() + (long)k);
+			} else {
+				const uint32_t n = 1 + x % (x & 1 ? 300u : 5000u);
+				int32_t want = -1;
+				for (uint32_t i = 0, run = 0; i < g.total; i++)
+					if (m[i]) run = 0;
+					else if (++run == n) { want = (int32_t)(i + 1 - n); break; }
+				const int32_t got = hiAlloc(g, n);
+				same = got == want;
+				if (got >= 0) {
+					for (uint32_t i = 0; i < n; i++) m[(uint32_t)got + i] = 1;
+					live.push_back({(uint32_t)got, n});
+					used += n;
+				}
+			}
+			same = same && g.used == used;
+		}
+		CHECK(same);
+	}
+	// smaller card, and off: nothing to allocate
+	hiInit(g, hiPoolHi(16 * kGiB, false));
+	CHECK_EQ(g.total, 14u * 4096);
+	CHECK_EQ(hiAlloc(g, g.total + 1), -1);
+	hiInit(g, kHiVramLo);
+	CHECK(g.total == 0 && hiAlloc(g, 1) == -1);
+	hiInit(g, 24 * kGiB);                          // never past the bitmap
+	CHECK_EQ(g.total, 0u);
+	CHECK_EQ(hiRound(1), (uint64_t)kHiGranule);
+	CHECK_EQ(hiRound(4 * kGiB), 4 * kGiB);
+	// placement: NO_CPU_ACCESS without CPU_ACCESS_REQUIRED only
+	const uint64_t no = PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS, rq = PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+	CHECK(wantHiVram(true, no, true) && wantHiVram(true, no | 0xF00, true));
+	CHECK(!wantHiVram(true, rq, true) && !wantHiVram(true, no | rq, true) && !wantHiVram(true, 0, true));
+	CHECK(!wantHiVram(false, no, true) && !wantHiVram(true, no, false));
+	CHECK_EQ(placeBo(true, true, false, 4 * kGiB, kGttCap), kPlaceHi);
+	CHECK_EQ(placeBo(true, false, true, 4096, 0), kPlaceVram);
+	CHECK_EQ(placeBo(true, false, false, 4096, 0), kPlaceSpill);
+	CHECK_EQ(placeBo(true, false, false, kGttMaxBo + 4096, 0), kPlaceRefuse);
+	CHECK_EQ(placeBo(false, false, false, 4096, 0), kPlaceGtt);
+	CHECK(!boMmapAllowed(PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED) && !boMmapAllowed(PHXN_PLACED_HOST_IMPORT));
+	CHECK(boMmapAllowed(PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED) && boMmapAllowed(PHXN_PLACED_ZEROED));
+	// PTEs: the physical address (FB_OFFSET 0 on this card), = MC 0x80_4000_0000 .. 0x85_BFFF_F000 minus fb_start
+	const uint64_t fbStart = 0x8000000000ull;
+	CHECK_EQ(pteVram(0x8040000000ull - fbStart, 0xe), 0x40000071ull);
+	CHECK_EQ(pteVram(0x85BFFFF000ull - fbStart, 0xe), 0x5BFFFF071ull);
+	CHECK_EQ(hiOff(0) + fbStart, 0x8040000000ull);
+	CHECK_EQ(hiOff(kHiGranules - 1) + kHiGranule - 1 + fbStart, 0x85BFFFFFFFull);
+}
+
+// Task 044: one context maps all 22 GiB; its chunks return to the pool when it closes
+static void testHiMap22G()
+{
+	using namespace gpuvm;
+	Sim s;
+	Env e = env(s);
+	vmt::Ctx c = newCtx(s);
+	bool noPage = false;
+	const uint64_t va = 0x800200000000ull, size = 22 * kGiB;
+	CHECK_EQ(vmt::map(e, c, va, size, [&](uint64_t p) { return pteVram(kHiVramLo + p, 0xe); }, &noPage), size);
+	bool ok = true;
+	for (uint64_t p = 0; p < size; p += 2 * kMiB - 4096) ok = ok && gpuWalk(s, c.phys, va + p) == pteVram(kHiVramLo + p, 0xe);
+	CHECK(ok);
+	CHECK_EQ(gpuWalk(s, c.phys, va + size - 4096), pteVram(23 * kGiB - 4096, 0xe));
+	CHECK_EQ(gpuWalk(s, c.phys, va + size), 0ull);
+	CHECK(s.next <= 720 && c.used <= vmt::kTables);   // leaves > 300 chunks for every other context
+	// the kext's pool bookkeeping
+	static ChunkPool p;
+	memset(&p, 0, sizeof p);
+	for (uint32_t i = 0; i < kPtChunks; i++) ok = ok && chunkTake(p) == (int32_t)i;
+	CHECK(ok && chunkTake(p) == -1);
+	CHECK(chunkGive(p, 7) && chunkGive(p, 1023) && !chunkGive(p, kPtChunks));
+	CHECK_EQ(chunkTake(p), 1023);
+	CHECK_EQ(chunkTake(p), 7);
+	CHECK_EQ(chunkTake(p), -1);
+	memset(&p, 0, sizeof p);
+	CHECK(!chunkGive(p, 0));                            // never handed out
+	CHECK(chunkTake(p) == 0 && chunkGive(p, 0) && !chunkGive(p, 0));
+	CHECK(p.next - p.freeN == 0);
+}
+
 // Task 038: selector 30's plane check and the accelerator escape layout (version 2: 8 x u32, u64 size, 40 B)
 static void testSurfMark()
 {
@@ -1400,6 +1536,8 @@ int main(int argc, char **argv)
 	testVmidSteal();
 	testPlaceBo();
 	testGranules();
+	testHiVram();
+	testHiMap22G();
 	testHubEnable();
 	testAbi();
 	testSurfMark();

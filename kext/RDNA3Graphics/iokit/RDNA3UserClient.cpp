@@ -26,7 +26,7 @@ OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 1504;   // 0.15.4
+constexpr uint32_t kKextBuild = 1600;   // 0.16.0
 constexpr uint64_t kRecoverGraceNs = 250000000ull;   // task 029: after a soft recovery, up to 250 ms more for the target
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 // task 029 (d1): a waiter checks the stall clock this often while it waits, so the recovery fires near the 1 s
@@ -93,6 +93,9 @@ void IOAccelRDNA3NativeClient::boRelease(Bo &b)
 			vramUsed_ -= b.size;
 		}
 		b.md->release();
+	} else if (b.hi) {
+		owner_->uvmHiFree(b.vramOff, b.size);
+		vramUsed_ -= b.size;
 	}
 	b = Bo{};
 }
@@ -103,7 +106,7 @@ void IOAccelRDNA3NativeClient::freeAll()
 		return;
 	for (int i = 0; maps_ && i < kMaxMaps; i++) maps_[i] = Map{};
 	for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
-		if (bos_[h].md) boRelease(bos_[h]);
+		if (bos_[h].live) boRelease(bos_[h]);
 	deferred_ = 0;
 }
 
@@ -159,7 +162,7 @@ void IOAccelRDNA3NativeClient::free()
 
 IOAccelRDNA3NativeClient::Bo *IOAccelRDNA3NativeClient::findBo(uint32_t h)
 {
-	if (h == 0 || h >= PHXN_MAX_BOS || !bos_[h].md || bos_[h].freeSeq)
+	if (h == 0 || h >= PHXN_MAX_BOS || !bos_[h].live || bos_[h].freeSeq)
 		return nullptr;
 	return &bos_[h];
 }
@@ -175,6 +178,10 @@ IOReturn IOAccelRDNA3NativeClient::clientMemoryForType(UInt32 type, IOOptionBits
 	if (b->host) {   // the caller already has these pages; never map them a second time
 		IOLockUnlock(lock_);
 		return kIOReturnNotPermitted;
+	}
+	if (b->hi || !b->md || !gpuvm::boMmapAllowed(b->bits)) {   // task 044: above BAR0, no CPU address exists
+		IOLockUnlock(lock_);
+		return kIOReturnUnsupported;
 	}
 	b->md->retain();
 	*memory = b->md;
@@ -413,18 +420,34 @@ IOReturn IOAccelRDNA3NativeClient::doBoCreate(IOExternalMethodArguments *a)
 	if (f & (PHX_AMDGPU_GEM_CREATE_ENCRYPTED | PHX_AMDGPU_GEM_CREATE_CP_MQD_GFX9 | PHX_AMDGPU_GEM_CREATE_PREEMPTIBLE))
 		return kIOReturnUnsupported;
 	uint32_t h = 1;
-	while (h < PHXN_MAX_BOS && bos_[h].md)
+	while (h < PHXN_MAX_BOS && bos_[h].live)
 		h++;
 	if (h >= PHXN_MAX_BOS)
 		return kIOReturnNoResources;
 
 	Bo b{};
-	b.size = size;
+	b.live = true;
+	b.size = b.len = size;
+	// Task 044: VRAM the caller will never map (NO_CPU_ACCESS) comes from Hi-VRAM, above BAR0, which leaves the visible
+	// pool to BOs that need it. No room there: the rules below, unchanged.
 	// VRAM requested: the visible pool (64 KiB granules, zeroed, CPU-mappable through BAR0). Full: task 033 spills the
 	// BO to GTT (Vermilion b70) whatever the flags, within the GTT budget (gpuvm::placeBo), and counts it.
 	const bool wantVram = (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) != 0;
-	bool vramOk = false;
-	if (wantVram) {
+	bool vramOk = false, hiOk = false;
+	if (gpuvm::wantHiVram(wantVram, f, owner_->uvmHiOn())) {
+		uint64_t off = 0;
+		const uint64_t hsize = gpuvm::hiRound(size);
+		if (owner_->uvmHiAlloc(hsize, &off)) {
+			hiOk = true;
+			b.vram = b.hi = true;
+			b.vramOff = off;
+			b.size = hsize;
+			b.domain = PHX_AMDGPU_GEM_DOMAIN_VRAM;
+			b.bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
+			vramUsed_ += hsize;
+		}
+	}
+	if (wantVram && !hiOk) {
 		uint64_t off = 0;
 		const uint64_t vsize = (size + gpuvm::kBoGranule - 1) & ~(uint64_t)(gpuvm::kBoGranule - 1);
 		if (owner_->uvmVramAlloc(vsize, &off)) {
@@ -442,10 +465,10 @@ IOReturn IOAccelRDNA3NativeClient::doBoCreate(IOExternalMethodArguments *a)
 			vramUsed_ += vsize;
 		}
 	}
-	const gpuvm::Place place = gpuvm::placeBo(wantVram, vramOk, size, owner_->uvmGttUsed());
+	const gpuvm::Place place = gpuvm::placeBo(wantVram, hiOk, vramOk, size, owner_->uvmGttUsed());
 	if (place == gpuvm::kPlaceRefuse)
 		return kIOReturnNoMemory;
-	if (place != gpuvm::kPlaceVram) {
+	if (place != gpuvm::kPlaceVram && place != gpuvm::kPlaceHi) {
 		if (!owner_->uvmGttReserve(size))   // the same budget, taken atomically against other clients
 			return kIOReturnNoMemory;
 		// page alignment only: the GPU maps BOs page by page (Vermilion: a larger alignment made XNU allocate
@@ -495,7 +518,7 @@ IOReturn IOAccelRDNA3NativeClient::doBoImportHost(IOExternalMethodArguments *a)
 	default: return kIOReturnBadArgument;
 	}
 	uint32_t h = 1;
-	while (h < PHXN_MAX_BOS && bos_[h].md) h++;
+	while (h < PHXN_MAX_BOS && bos_[h].live) h++;
 	if (h >= PHXN_MAX_BOS)
 		return kIOReturnNoResources;
 	if (!owner_->uvmHostReserve(size))   // global cap, reserved atomically against other clients
@@ -514,8 +537,9 @@ IOReturn IOAccelRDNA3NativeClient::doBoImportHost(IOExternalMethodArguments *a)
 		return pr == kIOReturnNoMemory || pr == kIOReturnNoResources ? kIOReturnNoMemory : kIOReturnNotPermitted;
 	}
 	Bo b{};
+	b.live = true;
 	b.md = md;
-	b.size = size;
+	b.size = b.len = size;
 	b.domain = PHX_AMDGPU_GEM_DOMAIN_GTT;
 	b.bits = PHXN_PLACED_HOST_IMPORT;
 	b.host = true;
@@ -548,6 +572,14 @@ void IOAccelRDNA3NativeClient::finishFree(uint32_t h)
 		owner_->uvmClientEvent(2);
 		bos_[h].freeSeq = 0;
 		bos_[h].md = nullptr;   // dropped from the table; the descriptor stays prepared (leaked on purpose)
+		bos_[h].live = false;
+		return;
+	}
+	if (bos_[h].hi && !unmapped) {   // the same for Hi-VRAM: never another process's memory under a stale TLB
+		LOG("uc: Hi-VRAM BO %u: TLB flush not acknowledged, its memory stays allocated", h);
+		owner_->uvmClientEvent(2);
+		vramUsed_ -= bos_[h].size;
+		bos_[h] = Bo{};
 		return;
 	}
 	boRelease(bos_[h]);
@@ -594,7 +626,7 @@ void IOAccelRDNA3NativeClient::reap()
 			if (vmCtx_) owner_->uvmUnmap(vmCtx_, maps_[i].va, maps_[i].size);
 		}
 	for (uint32_t h = 1; h < PHXN_MAX_BOS && deferred_; h++)
-		if (bos_[h].md && gpuvm::deferredReady(bos_[h].freeSeq, r)) {
+		if (bos_[h].live && gpuvm::deferredReady(bos_[h].freeSeq, r)) {
 			deferred_--;
 			bos_[h].freeSeq = 0;
 			finishFree(h);
@@ -661,7 +693,7 @@ IOReturn IOAccelRDNA3NativeClient::doGemVa(IOExternalMethodArguments *a)
 		return kIOReturnBadArgument;
 	if (va < gpuvm::kVaLowFirst || va + v->map_size > (1ull << 48) || va + v->map_size < va)
 		return kIOReturnBadArgument;
-	const uint64_t boLen = b->md->getLength();
+	const uint64_t boLen = b->len;
 	if (v->offset_in_bo + v->map_size > boLen || v->offset_in_bo + v->map_size < v->offset_in_bo)
 		return kIOReturnBadArgument;
 

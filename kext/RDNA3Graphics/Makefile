@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.15.4
+VERSION  = 0.16.0
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -144,6 +144,13 @@ $(BUILD)/rdna3_submit_test: tools/rdna3_submit_test.c tools/fd3_shader.h amd/n48
 	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_submit_test.c -framework IOKit \
 	    -framework CoreFoundation -o $@
 submit_test: $(BUILD)/rdna3_submit_test
+# task 044: Hi-VRAM (VRAM above BAR0): placement, zeroing, GPU copies, accounting (no root needed)
+$(BUILD)/rdna3_hivram_test: tools/rdna3_hivram_test.c tools/fd3_shader.h amd/n48n_abi.h
+	@mkdir -p $(BUILD)
+	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_hivram_test.c -framework IOKit \
+	    -framework CoreFoundation -o $@
+hivram_test: $(BUILD)/rdna3_hivram_test
+.PHONY: hivram_test
 # task 033: 24 N48N connections (VM contexts) through the 7 hardware VMIDs, WRITE_DATA waves, no root needed
 $(BUILD)/rdna3_ctx_stress: tools/rdna3_ctx_stress.c amd/n48n_abi.h
 	@mkdir -p $(BUILD)

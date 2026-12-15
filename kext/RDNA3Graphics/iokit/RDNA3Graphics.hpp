@@ -97,6 +97,10 @@ public:
 	uint32_t uvmVmidOf(uint32_t h);                           // hardware VMID bound to the context, 0 = none
 	bool uvmVramAlloc(uint64_t size, uint64_t *off);          // zeroed visible-VRAM range (64 KiB granules)
 	void uvmVramFree(uint64_t off, uint64_t size);
+	// task 044: Hi-VRAM, above BAR0 (amd/gpuvm.hpp). No CPU address exists for it: zeroed by SDMA0 (256 KiB granules)
+	bool uvmHiOn() const { return hiOk_; }
+	bool uvmHiAlloc(uint64_t size, uint64_t *off);
+	void uvmHiFree(uint64_t off, uint64_t size);
 	uint64_t uvmBar0Phys() const { return bar0_.phys; }
 	void uvmFillInfo(phxn_info *inf);                         // device part of QUERYINFO
 	IOReturn uvmReadRegs(uint32_t first, uint32_t count, uint32_t *out);   // read-only allowlist
@@ -264,6 +268,9 @@ private:
 	int vcnPspRc_[2] = {1, 1}, vcnSmuRc_[2] = {1, 1};
 	uint32_t vcnPspResp_[2] = {0, 0}, vcnPspWaitUs_[2] = {0, 0}, vcnSmuUs_[2] = {0, 0};
 	bool poolZero(uint64_t off, uint32_t len);           // PT / BO pools only (checkCpuWrite pools + inPtPool/inBoPool)
+	IOReturn uvmUnmapPiece(uint32_t h, uint64_t va, uint64_t size);
+	IOReturn uvmMapPieces(uint32_t h, uint64_t va, uint64_t size, bool vram, IOMemoryDescriptor *md, uint64_t off,
+	                      uint32_t vmFlags);
 	IOReturn uvmMapCommon(uint32_t h, uint64_t va, uint64_t size, bool vram, IOMemoryDescriptor *md, uint64_t off,
 	                      uint32_t vmFlags);
 	bool wreg32Smn(uint32_t smnByteAddr, uint32_t v);    // RSMU index/data write, nbio43db::smnWriteAllowed() only
@@ -491,11 +498,21 @@ private:
 	rdna3::vmt::Ctx *vmCtx_ = nullptr;              // kMaxVmCtx, IOMalloc'd
 	rdna3::vmt::Shadow ptShadow_{};
 	void *ptShadowMem_ = nullptr;
-	uint32_t ptPoolNext_ = 0;                       // next free 64 KiB chunk of the PT pool
+	rdna3::gpuvm::ChunkPool *ptPool_ = nullptr;     // 64 KiB chunks of the PT pool, IOMalloc'd
 	rdna3::gpuvm::HwVmid hwv_[rdna3::gpuvm::kNumVmids] = {};
 	uint64_t hwTick_ = 0, gSeq_ = 0;
 	UvmQueue uq_[2] = {};                           // 0 compute (KCQ0), 1 gfx (KGQ0)
 	rdna3::gpuvm::Granules *gran_ = nullptr;        // IOMalloc'd
+	// task 044: Hi-VRAM. hiGran_ under gpuLock_; SDMA0 (fills) under sdmaLock_, never both held at once
+	rdna3::gpuvm::HiGranules *hiGran_ = nullptr;    // IOMalloc'd
+	IOLock *sdmaLock_ = nullptr;
+	volatile bool hiOk_ = false;                    // pool usable: boot fill test passed, no fill ever timed out
+	uint64_t uvmFbSize_ = 0, uvmHiPoolHi_ = rdna3::gpuvm::kHiVramLo;
+	uint32_t hiFillSeq_ = 0;
+	volatile SInt64 hiAllocs_ = 0, hiFails_ = 0, hiZeroNs_ = 0, hiZeroBytes_ = 0, hiQuarantined_ = 0;
+	void runHiVram();
+	const char *hiSelfTest(OSDictionary *d);
+	int hiFill(uint64_t off, uint64_t len, uint32_t value);
 	volatile SInt64 uvmGttUsed_ = 0, uvmHostUsed_ = 0, uvmVisSpills_ = 0, uvmGttRefused_ = 0;
 	volatile SInt64 uvmSurfMarks_ = 0, uvmSurfMarkFails_ = 0;
 	// task 039: user-queue submissions without the read-back, retirement without gpuLock_

@@ -33,7 +33,7 @@ namespace rdna3 {
 namespace sdma6 {
 
 // ---- packets (sdma_v6_0_0_pkt_open.h) ----
-constexpr uint32_t kOpNop = 0, kOpCopy = 1, kOpWrite = 2, kOpFence = 5, kOpTrap = 6;
+constexpr uint32_t kOpNop = 0, kOpCopy = 1, kOpWrite = 2, kOpFence = 5, kOpTrap = 6, kOpConstFill = 11;
 constexpr uint32_t kSubOpCopyLinear = 0, kSubOpWriteLinear = 0;
 constexpr uint32_t kHdrOpMask = 0xFFu, kHdrSubOpShift = 8, kHdrTmzShift = 18;
 constexpr uint32_t kNopCountMask = 0x3FFFu, kNopCountShift = 16;
@@ -42,11 +42,15 @@ constexpr uint32_t kCopyCountMask = 0x3FFFFFFFu;       // COPY_LINEAR dw1 = byte
 constexpr uint32_t kCopyMaxBytes = kCopyCountMask + 1u;
 constexpr uint32_t kTrapCtxMask = 0x0FFFFFFFu;
 constexpr uint32_t kCopyLinearDw = 7, kFenceDw = 4, kTrapDw = 2;
+// CONST_FILL (task 044): sdma_v6_0_emit_fill_buffer(), 5 dw, count = bytes - 1; FILLSIZE 2 = dwords (header 31:30);
+// at most fill_max_bytes 0x400000 per packet, as sdma_v6_0_buffer_funcs
+constexpr uint32_t kFillDw = 5, kFillSizeDword = 2u << 30, kFillMaxBytes = 0x400000u;
 constexpr uint32_t kAlignMask = 0xF;                     // sdma_v6_0_ring_funcs.align_mask
 constexpr uint32_t kNop = kOpNop;                        // ring->funcs->nop
 
 constexpr uint32_t copyHeader() { return kOpCopy | (kSubOpCopyLinear << kHdrSubOpShift); }   // TMZ 0
 constexpr uint32_t fenceHeader() { return kOpFence | (kMtypeUc << kFenceMtypeShift); }
+constexpr uint32_t fillHeader() { return kOpConstFill | kFillSizeDword; }
 constexpr uint32_t trapHeader() { return kOpTrap; }
 constexpr uint32_t nopHeader(uint32_t extra) { return kOpNop | ((extra & kNopCountMask) << kNopCountShift); }
 static_assert(copyHeader() == 0x00000001u && fenceHeader() == 0x00030005u && trapHeader() == 0x00000006u, "pkt");
@@ -121,6 +125,10 @@ enum Status : int {
 uint32_t buildCopyLinear(const Layout &l, uint32_t *out, uint64_t srcMc, uint64_t dstMc, uint32_t bytes, int *st);
 uint32_t buildFence(const Layout &l, uint32_t *out, uint64_t addrMc, uint32_t seq, int *st);
 uint32_t buildTrap(uint32_t *out, uint32_t intCtx);
+// The VRAM a fill may touch (offsets): [lo, hi), apart from Layout's window, which holds only the engine's own memory.
+struct FillWindow { uint64_t lo, hi; };
+uint32_t buildConstFill(const Layout &l, const FillWindow &w, uint32_t *out, uint64_t dstMc, uint32_t bytes,
+                        uint32_t value, int *st);
 // [mc, mc + len) inside the window and outside the TMR
 int checkRange(const Layout &l, uint64_t mc, uint64_t len);
 
@@ -174,6 +182,14 @@ constexpr uint32_t kRptrWbPolls = 200, kRptrWbPollUs = 10;
 int waitRptrWb(const Queue &q, uint64_t want, uint64_t *rptr, uint32_t *polls);
 // Poll a VRAM dword until == expect: udelay(10) for the first 1 ms, then mdelay(1). waitedUs = time spent.
 int pollDword(const Queue &q, uint64_t off, uint32_t expect, uint32_t timeoutUs, uint32_t *val, uint32_t *waitedUs);
+
+// Task 044: fill [off, off + len) (VRAM offsets inside w, dword aligned, len <= kFillBatchBytes) with `value`: CONST_FILL
+// packets + one FENCE (fenceVal into fenceOff) in a single submission, then wait for the fence. kErrTimeout: the engine
+// may still write the range later; the caller must never hand it out again.
+constexpr uint32_t kFillBatchPackets = 24;
+constexpr uint32_t kFillBatchBytes = kFillBatchPackets * kFillMaxBytes;   // 96 MiB
+int fillBatch(Queue &q, const FillWindow &w, uint64_t off, uint32_t len, uint32_t value, uint64_t fenceOff,
+              uint32_t fenceVal, uint32_t timeoutUs, uint32_t *waitedUs);
 
 // sdma_v6_0_hw_fini for instance 0: CNTL (TRAP_ENABLE 0, CTXEMPTY 0) -> RB_ENABLE 0 -> IB_ENABLE 0 -> HALT 1.
 // Returns the number of register writes.

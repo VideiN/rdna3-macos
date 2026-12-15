@@ -214,39 +214,94 @@ void granInit(Granules &g)
 }
 
 namespace {
-bool granTest(const Granules &g, uint32_t i) { return (g.bits[i / 64] >> (i % 64)) & 1; }
-}  // namespace
+bool bitTest(const uint64_t *bits, uint32_t i) { return (bits[i / 64] >> (i % 64)) & 1; }
 
-int32_t granAlloc(Granules &g, uint32_t n)
+// First fit of n clear bits among the first `total`; full and empty words are passed at once.
+int32_t bitsAlloc(uint64_t *bits, uint32_t total, uint32_t n)
 {
-	if (!n || n > kBoGranules || g.used + n > kBoGranules)
-		return -1;
 	uint32_t run = 0;
-	for (uint32_t i = 0; i < kBoGranules; i++) {
-		if (granTest(g, i)) {
-			run = 0;
-			continue;
+	for (uint32_t i = 0; i < total;) {
+		if (!(i % 64) && total - i >= 64) {
+			if (bits[i / 64] == ~0ull) {
+				run = 0;
+				i += 64;
+				continue;
+			}
+			if (!bits[i / 64] && run + 64 < n) {
+				run += 64;
+				i += 64;
+				continue;
+			}
 		}
-		if (++run == n) {
+		if (bitTest(bits, i)) {
+			run = 0;
+		} else if (++run == n) {
 			const uint32_t first = i + 1 - n;
-			for (uint32_t k = first; k <= i; k++) g.bits[k / 64] |= 1ull << (k % 64);
-			g.used += n;
-			if (g.used > g.highWater) g.highWater = g.used;
+			for (uint32_t k = first; k <= i; k++) bits[k / 64] |= 1ull << (k % 64);
 			return (int32_t)first;
 		}
+		i++;
 	}
 	return -1;
 }
 
-bool granFree(Granules &g, uint32_t first, uint32_t n)
+bool bitsFree(uint64_t *bits, uint32_t total, uint32_t first, uint32_t n)
 {
-	if (!n || first >= kBoGranules || n > kBoGranules - first)
+	if (!n || first >= total || n > total - first)
 		return false;
 	for (uint32_t k = first; k < first + n; k++)
-		if (!granTest(g, k))
+		if (!bitTest(bits, k))
 			return false;
-	for (uint32_t k = first; k < first + n; k++) g.bits[k / 64] &= ~(1ull << (k % 64));
+	for (uint32_t k = first; k < first + n; k++) bits[k / 64] &= ~(1ull << (k % 64));
+	return true;
+}
+
+template <class G> int32_t gAlloc(G &g, uint32_t total, uint32_t n)
+{
+	if (!n || n > total || g.used + n > total)
+		return -1;
+	const int32_t first = bitsAlloc(g.bits, total, n);
+	if (first >= 0) {
+		g.used += n;
+		if (g.used > g.highWater) g.highWater = g.used;
+	}
+	return first;
+}
+
+template <class G> bool gFree(G &g, uint32_t total, uint32_t first, uint32_t n)
+{
+	if (!bitsFree(g.bits, total, first, n))
+		return false;
 	g.used -= n;
+	return true;
+}
+}  // namespace
+
+int32_t granAlloc(Granules &g, uint32_t n) { return gAlloc(g, kBoGranules, n); }
+bool granFree(Granules &g, uint32_t first, uint32_t n) { return gFree(g, kBoGranules, first, n); }
+
+void hiInit(HiGranules &g, uint64_t hiEnd)
+{
+	for (auto &w : g.bits) w = 0;
+	g.used = g.highWater = 0;
+	g.total = hiEnd > kHiVramLo && hiEnd <= kHiVramMaxHi ? (uint32_t)((hiEnd - kHiVramLo) / kHiGranule) : 0;
+}
+
+int32_t hiAlloc(HiGranules &g, uint32_t n) { return gAlloc(g, g.total, n); }
+bool hiFree(HiGranules &g, uint32_t first, uint32_t n) { return gFree(g, g.total, first, n); }
+
+int32_t chunkTake(ChunkPool &p)
+{
+	if (p.freeN)
+		return p.free[--p.freeN];
+	return p.next < kPtChunks ? (int32_t)p.next++ : -1;
+}
+
+bool chunkGive(ChunkPool &p, uint32_t chunk)
+{
+	if (chunk >= p.next || p.freeN >= p.next)
+		return false;
+	p.free[p.freeN++] = (uint16_t)chunk;
 	return true;
 }
 
