@@ -1,0 +1,210 @@
+From 887516a90d00a508a58e08970968a7d020aa5199 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Tue, 15 Dec 2026 14:04:48 +0900
+Subject: [PATCH] metal-plugin: no framebuffer fetch for [[color(n)]] the
+ compiled shader  never reads
+
+Core Animation's fragment functions declare [[color(0..2)]]. Once RADV has
+compiled them with their constants applied, the ones a canvas draws with
+read none of it and blend in hardware. The plugin went by the declaration:
+a descriptor set and a barrier per draw, and the pass a feedback loop
+without DCC. After vkCreateGraphicsPipelines it now asks RADV
+(nvmtl_radv_fragment_uses_set_v1, rdna3-macos Mesa patch 0023) and, when
+set 3 is unused, builds the pipeline again for the plain pass. Without the
+export, on an unknown answer or a failed rebuild, the pipeline stays a
+fetch pipeline. NVMTL_FETCH_DECLARED=1 keeps it always.
+
+For pipelines that do read [[color(n)]]: one descriptor set per pass and
+mask instead of one per draw; the barrier stays per draw.
+
+The pending-surface-write key is a number (surface id, plane) instead of a
+formatted string.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ NVMTLDevice.m    |  5 +++--
+ NVMTLEventSync.m | 12 ++++++------
+ nvmtl_vk.c       | 40 ++++++++++++++++++++++++++++++++++++++--
+ nvmtl_vk.h       |  2 ++
+ 4 files changed, 49 insertions(+), 10 deletions(-)
+
+diff --git a/NVMTLDevice.m b/NVMTLDevice.m
+index d92b4b7..cbafb57 100644
+--- a/NVMTLDevice.m
++++ b/NVMTLDevice.m
+@@ -1880,8 +1880,9 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
+         nvlog("pipeline FAILED: %s / %s — see the vk: line above for the VkResult", vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
+         return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: vkCreateGraphicsPipelines FAILED (%@ / %@)", vf->_fname, ff->_fname]); }
+     if (ps->_p.fetch_tag) { static _Atomic int told; if (atomic_fetch_add(&told, 1) < 64)
+-        nvlog("fetch pipeline %08x: fragment \"%s\" reads [[color(n)]] mask 0x%x (the fetch census's tag; task 037)", ps->_p.fetch_tag,
+-              ff->_fname.UTF8String ?: "?", ps->_p.fetch_mask); }
++        nvlog("fetch pipeline %08x: fragment \"%s\" %s [[color(n)]] mask 0x%x (the fetch census's tag; task 037)", ps->_p.fetch_tag,
++              ff->_fname.UTF8String ?: "?", ps->_p.fetch_dead ? "declares but never reads, so plain (task 040):" : "reads",
++              ps->_p.fetch_dead ? ps->_p.fetch_dead : ps->_p.fetch_mask); }
+     nvlog("newRenderPipelineStateWithDescriptor: -> %p (VkPipeline from %lu+%lu B of SPIR-V)",
+           (__bridge void *)ps, (unsigned long)vf->_spirv.length, (unsigned long)ff->_spirv.length); nvmtl_render_keep_linked(ps, vf, ff); return ps; }
+ 
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index 0241f1d..2cac8f3 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -44,13 +44,13 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
+ // Queue keys and command-buffer references are weak. An abandoned recording is
+ // never registered; completion removes committed entries without retaining VRAM.
+ static NSMapTable *nvmtl_surface_writers;
+-static NSString *nvmtl_surface_writer_key(NVMTLTexture *t) {
+-    return [NSString stringWithFormat:@"%u:%lu", (unsigned)IOSurfaceGetID(t->_surf), (unsigned long)t->_plane];
++static NSNumber *nvmtl_surface_writer_key(NVMTLTexture *t) {   // (surface id, plane); an IOSurface has at most a few planes
++    return @(((unsigned long long)IOSurfaceGetID(t->_surf) << 16) | (unsigned long long)(t->_plane & 0xffff));
+ }
+ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+     if (!cb || !t || !t->_surf) return NO;
+     @synchronized ([NVMTLCommandBuffer class]) {
+-        NSString *key = nvmtl_surface_writer_key(t);
++        NSNumber *key = nvmtl_surface_writer_key(t);
+         for (id queue in nvmtl_surface_writers.keyEnumerator) {
+             NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
+             NVMTLPendingSurfaceWrite *write = writes[key];
+@@ -261,7 +261,7 @@ static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
+     nvmtl_ws_mark_ready(cb);
+     @synchronized ([NVMTLCommandBuffer class]) {
+         NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
+-        for (NSString *key in [writes.allKeys copy]) {
++        for (NSNumber *key in [writes.allKeys copy]) {
+             NVMTLPendingSurfaceWrite *write = writes[key];
+             if (!write->buffer || write->buffer == cb) [writes removeObjectForKey:key];
+         }
+@@ -289,7 +289,7 @@ static void nvmtl_busy_mark_commit(NVMTLCommandBuffer *cb) {
+         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+         for (NVMTLTexture *t in part->surfaces) {
+             if (!t->_surf) continue;
+-            NSString *key = nvmtl_surface_writer_key(t);
++            NSNumber *key = nvmtl_surface_writer_key(t);
+             if (marks[key]) continue;
+             if (!marks) marks = [NSMutableDictionary new];
+             const uint64_t seq = atomic_fetch_add(&nvmtl_busy_seq, 1) + 1;
+@@ -307,7 +307,7 @@ static void nvmtl_busy_mark_done(NVMTLCommandBuffer *cb) {
+     NSDictionary *marks = cb->_busyMarks;
+     if (!marks) return;
+     cb->_busyMarks = nil;
+-    for (NSString *key in marks) {
++    for (NSNumber *key in marks) {
+         NSArray *m = marks[key]; NVMTLTexture *t = m[0]; const uint64_t seq = [m[1] unsignedLongLongValue];
+         @synchronized (nvmtl_busy_lock()) {
+             if ([nvmtl_busy_latest[key] unsignedLongLongValue] != seq) continue;
+diff --git a/nvmtl_vk.c b/nvmtl_vk.c
+index 84c4c8f..f84e26f 100644
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -542,6 +542,7 @@ typedef struct { uint32_t version, surfaceID, plane, pad; uint64_t size_B; } nvm
+ static void (*pnvk_stage_import)(const nvmtl_vram_rec *);
+ static uint32_t (*pnvk_surface_dirty)(VkDevice, uint32_t, uint32_t);
+ static int (*pnvk_sparse)(void);
++static int (*pradv_fs_uses_set)(VkPipeline, uint32_t);   /* 1 read, 0 not read, < 0 unknown (RADV, rdna3-macos Mesa patch 0023) */
+ static int g_qsparse, g_sparse;
+ static int g_extfd;
+ 
+@@ -791,6 +792,7 @@ static int nvmtl_vk_initialize(void)
+             pnvk_sample_depth_contract = (VkResult (*)(VkDevice, uint32_t *, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_contract_v1");
+             pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_image_v1");
+             pnvk_sparse = (int (*)(void))dlsym(g_lib, "nvmtl_nvk_sparse_bind_v1");
++            pradv_fs_uses_set = (int (*)(VkPipeline, uint32_t))dlsym(g_lib, "nvmtl_radv_fragment_uses_set_v1");
+         }
+         else { nvlog("vk: %s has no vkGetInstanceProcAddr", NVMTL_ICD_LIB); dlclose(g_lib); g_lib = NULL; }
+     } else {
+@@ -3592,7 +3594,9 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
+         else { static int said; if (said++ < 4) nvlog("vk: no descriptor set for the [[color(n)]] reads of a pipeline with fetch off - they stay undefined"); }
+     }
+     if (p->fetch_mask && c->in_rp) {
+-        VkDescriptorSet fs = nvmtl_fetch_set(c, p->fetch_mask);
++        // the pass's views do not change between its draws, so one set per mask serves them all; the barrier stays per draw
++        VkDescriptorSet fs = c->fetch_set && c->fetch_set_mask == p->fetch_mask ? (VkDescriptorSet)c->fetch_set : nvmtl_fetch_set(c, p->fetch_mask);
++        c->fetch_set = (void *)fs; c->fetch_set_mask = p->fetch_mask;
+         if (!fs) { static int said; if (said++ < 4) nvlog("vk: framebuffer fetch set could not be made (mask 0x%x) - this draw is skipped", p->fetch_mask); c->nobind = 1; return; }
+         pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)p->layout, NVMTL_FETCH_SET, 1, &fs, 0, NULL);
+         nvmtl_fetch_barrier(c);
+@@ -4352,6 +4356,36 @@ static int nvmtl_vk_pipeline_create_impl(const void *vs, size_t vn, const void *
+     else *(nvk_pipeline *)out_ = pending;
+     return result;
+ }
++/* Core Animation's specialised fragment functions declare [[color(0..2)]] and, with their constants applied, read none
++   of them (they blend in hardware). The declaration is all the SPIR-V shows; the compiled shader shows the use. Such a
++   pipeline is built again for the plain pass: no input attachments (RADV keeps DCC), and no set and no barrier per draw.
++   Any doubt (no query in this driver, an unknown answer, a failed rebuild) keeps the fetch pipeline.
++   NVMTL_FETCH_DECLARED=1 keeps it always. */
++static void nvmtl_fetch_drop_dead(nvk_pipeline *p, const VkGraphicsPipelineCreateInfo *made)
++{
++    static int keep = -1;
++    if (keep < 0) { const char *e = getenv("NVMTL_FETCH_DECLARED"); keep = e && e[0] == '1'; }
++    if (keep || !p->fetch_mask || !pradv_fs_uses_set || pradv_fs_uses_set((VkPipeline)p->pipe, NVMTL_FETCH_SET) != 0) return;
++    const uint32_t declared = p->fetch_mask;
++    VkRenderPass rp = VK_NULL_HANDLE; void *pipe = NULL;
++    p->fetch_mask = 0;
++    VkResult r = nvmtl_make_render_pass(p, 0, &rp);
++    if (r == VK_SUCCESS) {
++        VkGraphicsPipelineCreateInfo gp = *made; gp.renderPass = rp;
++        r = nvmtl_opaque_CreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &pipe);
++        if (r == VK_SUCCESS && pradv_fs_uses_set((VkPipeline)pipe, NVMTL_FETCH_SET) != 0) r = VK_ERROR_UNKNOWN;
++    }
++    if (r != VK_SUCCESS) {
++        if (pipe) pvkDestroyPipeline(g_dev, (VkPipeline)pipe, NULL);
++        if (rp) pvkDestroyRenderPass(g_dev, rp, NULL);
++        p->fetch_mask = declared;
++        nvlog("vk: plain rebuild of a pipeline with unread [[color(n)]] -> %d, it stays a fetch pipeline", r);
++        return;
++    }
++    pvkDestroyPipeline(g_dev, (VkPipeline)p->pipe, NULL);
++    pvkDestroyRenderPass(g_dev, (VkRenderPass)p->rp, NULL);
++    p->pipe = pipe; p->rp = (void *)rp; p->fetch_dead = declared;
++}
+ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend_,
+                                          const void *vin_, uint32_t samples, const nvk_tess_desc *td, const nvk_rt *rt, void *out_)
+ {
+@@ -4522,6 +4556,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
+     VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, nstages, stages,
+         &vi, &ia, td ? &tss : NULL, &vps, &rs, &ms, hasDepth ? &ds : NULL, &cb, &dsci, out->layout, out->rp, 0, VK_NULL_HANDLE, -1 };
+     NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
++    nvmtl_fetch_drop_dead(out, &gp);
+     if (tcm) pvkDestroyShaderModule(g_dev, tcm, NULL);
+     if (tvm) pvkDestroyShaderModule(g_dev, tvm, NULL);
+     pvkDestroyShaderModule(g_dev, fmod, NULL);
+@@ -5308,6 +5343,7 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+     pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+     c->in_rp = 1;
+     for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
++    c->fetch_set = NULL;
+     if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
+     VkViewport vp = { 0, (float)ps->h, (float)ps->w, -(float)ps->h, 0, 1 }; VkRect2D sc = { { 0, 0 }, { ps->w, ps->h } };
+     pvkCmdSetViewport(c->cb, 0, 1, &vp); pvkCmdSetScissor(c->cb, 0, 1, &sc);
+@@ -6001,7 +6037,7 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
+         }
+         pthread_mutex_unlock(&g_desc_lock);
+     }
+-    free(c->sets); c->sets = NULL; c->nsets = c->capsets = 0; c->nobind = 0; c->skipped = 0;
++    free(c->sets); c->sets = NULL; c->nsets = c->capsets = 0; c->nobind = 0; c->skipped = 0; c->fetch_set = NULL;
+     free(c->table); c->table = NULL;
+     nvmtl_address_page *page = c->address_pages;
+     const int keep = nvmtl_keep_verdict(c->wseq);
+diff --git a/nvmtl_vk.h b/nvmtl_vk.h
+index c986016..2681f51 100644
+--- a/nvmtl_vk.h
++++ b/nvmtl_vk.h
+@@ -40,6 +40,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
+     uint32_t stencil_emu;  /* the fragment shader's stencil export was lowered to a per-bit discard (push constant 160) */
+     uint32_t skip_draws;   /* NVMTL_SKIP_FS names this fragment shader: its draws are not recorded (hang bisection) */
+     uint32_t fetch_tag;    /* fetch_mask != 0: FNV-1a of the fragment SPIR-V, the fetch census's name for this pipeline */
++    uint32_t fetch_dead;   /* the declared [[color(n)]] mask when the compiled shader reads none of it: fetch_mask is 0 (task 040) */
+ } nvk_pipeline;
+ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
+ typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
+@@ -69,6 +70,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
+                  void *dcache[32]; void *dcachepool; unsigned ndcache;
+                  unsigned in_rp, occlusion_reset; uint32_t wseq;
+                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
++                 void *fetch_set; uint32_t fetch_set_mask;   /* the set last written for this pass's fetchview[] and that mask */
+                  unsigned fetch_draw, topo; uint32_t fetch_tag;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
+                  /* stencil export emulation (nvmtl_semu_draw): the bound pipeline's layout when it exports stencil, and the
+                     stencil reference / write masks / depth write last set, which each per-bit pass changes and restores */
+-- 
+2.53.0
+

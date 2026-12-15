@@ -159,3 +159,13 @@ executable). It deletes nothing: its two comparison copies stay in `/tmp/nvmtl03
 - **Tested** against a copy: install, re-run, `rdna3_unaligned_surface_test --bundle` (9/0),
   `rdna3_fishbowl_bench --fetch --check` named `com.apple.WebKit.GPU` (whole draws, check PASS), rollback to the live
   bytes.
+
+**Metal plugin and RADV, task 040 (metal-plugin 0006 + Mesa 0023):** [`install_nvmtl_040.sh`](install_nvmtl_040.sh) (MIT)
+installs `~/rdna3-staging/NVMTLDriver-040` (sha256 `e0ed0ca5…`) and `libvulkan_radeon-040.dylib` (`b0644b40…`, all three
+installed copies) together; backups `*.pre-040`. The two work with each other's older version (the plugin then draws as
+037 does). It deletes nothing: its comparison copies stay in `/tmp/nvmtl040.*` for you to remove.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_nvmtl_040.sh`, then reopen Safari.
+- **Roll back:** `sudo ROLLBACK=1 sh install_nvmtl_040.sh` (back to 037 + RADV 035).
+- **Tested** against copies: install, re-run, `rdna3_unaligned_surface_test` (9/0), `rdna3_fishbowl_bench --fish 2000
+  --check` with and without `--fetch` (PASS), rollback to the original bytes.

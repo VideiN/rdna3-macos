@@ -29,6 +29,10 @@ Apply in order, with `git am`:
    cached GTT, measured (task 034). That was about a third of a CPU core inside `radv_CmdDrawIndexed` in Safari's GPU
    process. The patch body carries no prose and the trailer `Generated-by: LLM`, as Mesa's `AGENTS.md` asks of
    AI-written commits; this README is its description.
+7. `0023-radv-darwin-query-whether-a-fragment-shader-uses-a-set.patch` (task 040): one more Darwin export,
+   `nvmtl_radv_fragment_uses_set_v1(VkPipeline, set)`: 1 or 0 from the compiled fragment shader's `desc_set_used_mask`
+   (gathered from the optimised NIR, so a declared but dead descriptor reads as unused), negative when unknown. Read-only;
+   nothing in RADV changes. Metal-plugin patch 0006 uses it; without it that plugin behaves as before.
 
 ```
 git init mesa && cd mesa
@@ -41,4 +45,4 @@ Build (macOS x86_64; meson >= 1.4, Python >= 3.10 with mako / pyyaml / markupsaf
 glslangValidator): Vermilion `scripts/build/radv.sh` options (`-Dvulkan-drivers=amd -Dllvm=disabled
 -Dgallium-drivers= -Dplatforms= ...`), `ninja src/amd/vulkan/libvulkan_radeon.dylib`, `codesign -fs -`.
 
-License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0022; see `THIRD_PARTY_NOTICES.md`).
+License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0023; see `THIRD_PARTY_NOTICES.md`).

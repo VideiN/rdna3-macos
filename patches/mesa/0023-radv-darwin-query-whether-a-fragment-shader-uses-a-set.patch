@@ -1,0 +1,59 @@
+From c9f9d729660c74bc9daa7cf161189fa7f302ecaa Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Tue, 15 Dec 2026 14:04:48 +0900
+Subject: [PATCH] radv/darwin: query whether a fragment shader uses a set
+
+SPDX-License-Identifier: MIT
+Generated-by: LLM
+---
+ src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c | 14 ++++++++++++++
+ src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h |  1 +
+ 2 files changed, 15 insertions(+)
+
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
+index 09a2d3e..db61adc 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
+@@ -13,6 +13,8 @@
+ #include "radv_amdgpu_winsys.h"
+ #include "radv_device.h"
+ #include "radv_device_memory.h"
++#include "radv_pipeline.h"
++#include "radv_shader.h"
+ 
+ struct acd_kext *ac_drm_darwin_kext(ac_drm_device *dev, uint32_t *abi_minor);
+ 
+@@ -56,6 +58,18 @@ nvmtl_nvk_surface_dirty(VkDevice dev, uint32_t surface_id, uint32_t plane)
+    return status;
+ }
+ 
++API int
++nvmtl_radv_fragment_uses_set_v1(VkPipeline _pipeline, uint32_t set)
++{
++   VK_FROM_HANDLE(radv_pipeline, pipeline, _pipeline);
++   if (!pipeline || set >= 32)
++      return -EINVAL;
++   const struct radv_shader *fs = pipeline->shaders[MESA_SHADER_FRAGMENT];
++   if (!fs)
++      return -ENOENT;
++   return !!(fs->info.desc_set_used_mask & (1u << set));
++}
++
+ API int
+ radv_darwin_n48n_call(VkDevice dev, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
+                       uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz)
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
+index aa2fbf4..5449f30 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
+@@ -32,6 +32,7 @@ int radv_darwin_scanout_status(VkDevice dev, struct n48n_scan_status *st);
+ int radv_darwin_scanout_release(VkDevice dev, uint64_t out[2]);
+ 
+ uint32_t nvmtl_nvk_surface_dirty(VkDevice dev, uint32_t surface_id, uint32_t plane);
++int nvmtl_radv_fragment_uses_set_v1(VkPipeline pipeline, uint32_t set);
+ 
+ /* ABI 1.11 (Navi48 M6 Stage 1b): the instance-2 (the monitor B's) scanout selectors 22..26 through the SAME connection. radv_darwin_n48n_call passes selectors 22..26 ONLY (anything else: -EPERM; a
+  * kernel with ABI minor < 11: -ENOSYS, and the caller must keep instance 2 OFF). The argument conventions are kcall's: scalar in / out words, one optional struct in and out. radv_darwin_n48n_bo_handle returns
+-- 
+2.53.0
+
