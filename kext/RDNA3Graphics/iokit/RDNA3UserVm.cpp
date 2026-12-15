@@ -8,8 +8,8 @@
 // tables are cleared (vmidFree), the per-queue 64-entry fence history for ring space and retirement (gpuSubmit,
 // gpuRetiredMask). Changes: every register through IpRegTable (resolveExact, golden dword checked), VMIDs 1..7 instead
 // of 8..15, GCVM_CONTEXTn_CNTL RMW 0x007FFE07 instead of 0x01fffe07, no VMID 0 bit in the invalidation request, no
-// MMHUB mirror, PTE MTYPE_NC, ACQUIRE_MEM before the IBs, the 017 ring commit (WC write + read-back + HDP flush +
-// checked doorbell), the VRAM pools of amd/gpuvm.hpp and a visible-VRAM BO allocator.
+// MMHUB mirror, PTE MTYPE_NC, ACQUIRE_MEM before the IBs, the 017 ring commit (WC write + HDP flush +
+// checked doorbell; read-back only with -rdna3-ringverify, task 039), the VRAM pools of amd/gpuvm.hpp and a visible-VRAM BO allocator.
 // Upstream (torvalds/linux 368c8aaaef5e): gfxhub_v3_0.c, gmc_v11_0.c, gfx_v11_0.c (see amd/gpuvm.hpp).
 #include "RDNA3Graphics.hpp"
 
@@ -344,10 +344,23 @@ const char *RDNA3Graphics::uvmInit(OSDictionary *d)
 	dBool(d, "kgq_ready", uq_[1].ready);
 	dNum(d, "kcq_wptr_handoff", kcqRing_.wptr, 64);
 	dNum(d, "kgq_wptr_handoff", kgqRing_.wptr, 64);
+	// the zeroed client fences (handed to the user queues) must read 0 both ways too
+	for (int i = 0; i < 2 && fenceBar0Test_; i++)
+		if (uq_[i].ready && (readFenceBar0(uq_[i].fenceOff) != 0 || readQueueFence((uint32_t)i) != 0))
+			fenceBar0Test_ = false;
+	const bool barOff = bootArg("-rdna3-nofencebar0");
+	ringVerify_ = bootArg("-rdna3-ringverify");
+	dBool(d, "ring_verify", ringVerify_);
+	dBool(d, "fence_bar0_test", fenceBar0Test_);
+	dBool(d, "fence_bar0_ok", fenceBar0Test_ && !barOff);
+	LOG("uvm: submissions %s; fence reads %s", ringVerify_ ? "verified (-rdna3-ringverify)" : "without read-back",
+	    !fenceBar0Test_ ? "indirect, locked (BAR0 self-test FAILED)"
+	    : barOff ? "indirect, locked (-rdna3-nofencebar0)" : "through BAR0, lock-free");
 	if (!uq_[0].ready)
 		return "KCQ0 not ready (017 compute ring tests did not pass)";
 	uvmGttFlush_ = bootArg("-rdna3-gttflush");
 	dBool(d, "gtt_clflush", uvmGttFlush_);
+	fenceBar0Ok_ = fenceBar0Test_ && !barOff;
 	return nullptr;
 }
 
@@ -692,8 +705,25 @@ bool RDNA3Graphics::vmFlushTlb(uint32_t vmid)
 	return acked;
 }
 
-uint64_t RDNA3Graphics::readQueueFence(uint32_t qi)
+// One 8-byte aligned load = one PCIe read, and RELEASE_MEM writes the 64-bit fence at once: never torn. The lfences
+// keep an earlier speculative load of the write-combined mapping from standing in for it, and later loads after it.
+uint64_t RDNA3Graphics::readFenceBar0(uint64_t off) const
 {
+	const volatile uint64_t *p = reinterpret_cast<const volatile uint64_t *>(bar0Va_ + off);
+	__asm__ volatile("lfence" ::: "memory");
+	const uint64_t v = *p;
+	__asm__ volatile("lfence" ::: "memory");
+	return v;
+}
+
+uint64_t RDNA3Graphics::readQueueFence(uint32_t qi)   // gpuLock_ held
+{
+	if (fenceBar0Ok_) {
+		const uint64_t f = readFenceBar0(uq_[qi].fenceOff);
+		if (gpuvm::fencePlausible(f, gSeq_))
+			return f;
+		OSIncrementAtomic64(&fenceBar0Bad_);
+	}
 	uint32_t v[2] = {0, 0}, hi2 = 0;
 	readVramIndirect(uq_[qi].fenceOff + 4, &v[1], 4);
 	readVramIndirect(uq_[qi].fenceOff, &v[0], 4);
@@ -714,17 +744,62 @@ uint64_t RDNA3Graphics::uvmRetiredLocked()
 			r = x;
 	}
 	if (vcnWanted_ && vcnTr_.head != vcnTr_.tail) {   // task 031: the VCN0 unified ring
-		const uint64_t x = gpuvm::trackRetiredUpTo(vcnTr_, readVcnFence(), gSeq_);
+		const uint64_t f = readVcnFence();
+		const uint64_t x = gpuvm::trackRetiredUpTo(vcnTr_, f, gSeq_);
 		if (x < r)
 			r = x;
+		// task 039: drop finished entries here, not only at the next VCN submission: uvmRetiredFast stays off while
+		// the VCN track holds any
+		gpuvm::trackWriteBegin(&trackVer_);
+		gpuvm::trackRetire(vcnTr_, f);
+		gpuvm::trackWriteEnd(&trackVer_);
 	}
 	return r;
+}
+
+// Task 039: the same minimum without gpuLock_. Every WAITSEQ of every process polls here; under the lock they queued
+// behind each other and behind the submissions. VCN work in flight (its fence is 32 bits, widened with gSeq_) takes
+// the locked path, as does anything unexpected.
+bool RDNA3Graphics::uvmRetiredFast(uint64_t *out)
+{
+	const gpuvm::Track *const tr[3] = {&uq_[0].tr, &uq_[1].tr, &vcnTr_};
+	const uint32_t n = vcnWanted_ ? 3 : 2;
+	for (int tries = 0; tries < 8; tries++) {
+		if (n == 3 && gpuvm::trackBusy(vcnTr_))
+			return false;
+		uint64_t fence[3] = {0, 0, 0};
+		bool have[3] = {false, false, false};
+		for (uint32_t qi = 0; qi < 2; qi++)
+			if (uq_[qi].ready && gpuvm::trackBusy(uq_[qi].tr)) {
+				fence[qi] = readFenceBar0(uq_[qi].fenceOff);
+				have[qi] = true;
+				OSIncrementAtomic64(&fenceBar0Reads_);
+			}
+		const gpuvm::RetireView v = gpuvm::trackRetiredView(&trackVer_, &gSeq_, tr, fence, have, n, out);
+		if (v == gpuvm::kViewOk)
+			return true;
+		if (v == gpuvm::kViewBadFence) {
+			OSIncrementAtomic64(&fenceBar0Bad_);
+			return false;
+		}
+		__asm__ volatile("pause");
+	}
+	return false;
 }
 
 uint64_t RDNA3Graphics::uvmRetired()
 {
 	if (!gpuLock_)
 		return 0;
+	if (fenceBar0Ok_) {
+		uint64_t fast = 0;
+		OSIncrementAtomic(&fenceReaders_);   // a full barrier: stop() clears fenceBar0Ok_, then waits for this count
+		const bool ok = fenceBar0Ok_ && uvmRetiredFast(&fast);
+		OSDecrementAtomic(&fenceReaders_);
+		if (ok)
+			return fast;
+	}
+	OSIncrementAtomic64(&fenceLockedReads_);
 	IOLockLock(gpuLock_);
 	const uint64_t r = uvmRetiredLocked();
 	IOLockUnlock(gpuLock_);
@@ -973,7 +1048,9 @@ IOReturn RDNA3Graphics::uvmSubmit(uint32_t h, bool gfx, const gpuvm::Ib *ibs, ui
 	if (!uvmOk_ || !gpuLock_ || !h || h > kMaxVmCtx || !ibs || !n || n > 64)
 		return kIOReturnBadArgument;
 	const uint32_t qi = gfx ? 1 : 0;
+	const uint64_t t0 = nowNs();
 	IOLockLock(gpuLock_);
+	const uint64_t t1 = nowNs();
 	UvmQueue &q = uq_[qi];
 	if (!uvmOk_ || !q.ready || !vmCtx_[h - 1].busy) {
 		IOLockUnlock(gpuLock_);
@@ -982,7 +1059,10 @@ IOReturn RDNA3Graphics::uvmSubmit(uint32_t h, bool gfx, const gpuvm::Ib *ibs, ui
 	const uint32_t need = gpuvm::submissionDw(n);
 	const uint64_t startW = q.ring->wptr;
 	for (int spin = 0;; spin++) {
-		gpuvm::trackRetire(q.tr, readQueueFence(qi));
+		const uint64_t f = readQueueFence(qi);
+		gpuvm::trackWriteBegin(&trackVer_);
+		gpuvm::trackRetire(q.tr, f);
+		gpuvm::trackWriteEnd(&trackVer_);
 		if (gpuvm::trackHasSpace(q.tr, q.ring->wptr, need, kRingAlign, q.ring->sizeBytes / 4))
 			break;
 		if (spin == 0)
@@ -1009,20 +1089,27 @@ IOReturn RDNA3Graphics::uvmSubmit(uint32_t h, bool gfx, const gpuvm::Ib *ibs, ui
 	// the IB; GTT BOs are snooped (mfence orders them)
 	__asm__ volatile("mfence" ::: "memory");
 	hdpFlush();
-	const int st = gfx11cp::commit(*q.ring, cpMem(), buf, k);
+	const int st = gfx11cp::commit(*q.ring, uvmMem(), buf, k);
 	if (st != gfx11cp::kOk) {
 		uvmSubmitFails_++;
 		LOG("uvm: %s submit seq %llu failed: %s", q.ring->name, seq, gfx11cp::statusName(st));
 		IOLockUnlock(gpuLock_);
 		return kIOReturnIOError;
 	}
-	gSeq_ = seq;
+	gpuvm::trackWriteBegin(&trackVer_);
+	__atomic_store_n(&gSeq_, seq, __ATOMIC_RELAXED);
+	gpuvm::trackPush(q.tr, seq, q.ring->wptr, vmid);
+	gpuvm::trackWriteEnd(&trackVer_);
 	hwv_[vmid - gpuvm::kFirstVmid].lastSeq = seq;
 	q.lastStart = startW;
 	q.lastIbVa = ibs[0].va;
 	q.lastCtx = h;
-	gpuvm::trackPush(q.tr, seq, q.ring->wptr, vmid);
 	q.submits++;
+	const uint64_t t2 = nowNs();
+	submitNsSum_ += t2 - t0;
+	submitLockNsSum_ += t1 - t0;
+	if (t2 - t0 > submitNsMax_) submitNsMax_ = t2 - t0;
+	if (t1 - t0 > submitLockNsMax_) submitLockNsMax_ = t1 - t0;
 	IOLockUnlock(gpuLock_);
 	*seqOut = seq;
 	if (vmidOut) *vmidOut = vmid;
@@ -1271,6 +1358,7 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	const uint32_t granUsed = gran_->used, granHigh = gran_->highWater, chunks = ptPoolNext_, ctxHigh = uvmCtxHigh_;
 	const uint32_t kcqSubmits = uq_[0].submits, kgqSubmits = uq_[1].submits;
 	const uint64_t kcqW = kcqRing_.wptr, kgqW = kgqRing_.wptr;
+	const uint64_t subNs = submitNsSum_, subMax = submitNsMax_, subLock = submitLockNsSum_, subLockMax = submitLockNsMax_;
 	uint32_t cntlAfter[8];
 	for (int i = 0; i < 8; i++) cntlAfter[i] = uvmCtxCntlAfter_[i];
 	IOLockUnlock(gpuLock_);
@@ -1279,6 +1367,15 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	dNum(d, "seq_retired", retired, 64);
 	dNum(d, "kcq_submits", kcqSubmits);
 	dNum(d, "kgq_submits", kgqSubmits);
+	dNum(d, "submit_us_sum", subNs / 1000, 64);   // task 039: user-queue submissions, entry to exit (lock wait included)
+	dNum(d, "submit_us_max", subMax / 1000, 64);
+	dNum(d, "submit_wait_lock_us_sum", subLock / 1000, 64);
+	dNum(d, "submit_wait_lock_us_max", subLockMax / 1000, 64);
+	dBool(d, "ring_verify", ringVerify_);
+	dBool(d, "fence_bar0_ok", fenceBar0Ok_);
+	dNum(d, "fence_bar0_reads", (uint64_t)fenceBar0Reads_, 64);
+	dNum(d, "fence_bar0_bad", (uint64_t)fenceBar0Bad_, 64);
+	dNum(d, "fence_locked_reads", (uint64_t)fenceLockedReads_, 64);
 	dNum(d, "kcq_wptr", kcqW, 64);
 	dNum(d, "kgq_wptr", kgqW, 64);
 	dNum(d, "contexts_live", live);
@@ -1534,13 +1631,21 @@ const char *RDNA3Graphics::uvmGuardFence(OSDictionary *d)
 	gfx11cp::Ring *rings[2] = {&kcqRing_, &kgqRing_};
 	const bool ready[2] = {cpKcqOk_, cpKgqOk_};
 	uint32_t us[2] = {0, 0};
+	// task 039: the BAR0 read of the client fence must follow the GPU's writes: 0 before the RELEASE_MEM (read once so
+	// that anything that could cache it has), then the value the indirect read returned, on every ready queue
+	bar0Va_ = bar0_.map ? bar0_.map->getVirtualAddress() : 0;
+	bool barOk = bar0Va_ && (ready[0] || ready[1]);
+	uint32_t barSeen[4] = {0, 0, 0, 0};
 	for (int i = 0; i < 2; i++) {
 		if (!ready[i])
 			continue;
 		const uint64_t off = rings[i]->wbOff + kClientFenceOff, zero = 0;
+		if ((off & 7) || off + 8 > bar0_.size)
+			barOk = false;
 		const uint64_t want = 0x6A7D0000ull | (uint64_t)(i + 1);
 		if (!m.write(m.ctx, off, &zero, 8))
 			return "guard fence slot write failed";
+		const uint64_t before = barOk ? readFenceBar0(off) : 0;
 		uint32_t pk[gpuvm::kReleaseMemDw];
 		const uint32_t n = gpuvm::buildReleaseMemFence(pk, fbBase_ + off, want);
 		__asm__ volatile("mfence" ::: "memory");
@@ -1562,7 +1667,16 @@ const char *RDNA3Graphics::uvmGuardFence(OSDictionary *d)
 		    rings[i]->wptr);
 		if (got != want)
 			return i ? "VMID 0 guard fence on KGQ0 did not retire (hub enable)" : "VMID 0 guard fence on KCQ0 did not retire (hub enable)";
+		const uint64_t after = barOk ? readFenceBar0(off) : 0;
+		if (before != 0 || after != got)
+			barOk = false;
+		barSeen[2 * i] = (uint32_t)before;
+		barSeen[2 * i + 1] = (uint32_t)after;
+		LOG("uvm: %s client fence through BAR0: 0x%llx before, 0x%llx after (indirect 0x%llx)", i ? "KGQ0" : "KCQ0", before,
+		    after, got);
 	}
 	dArr(d, "guard_fence_us", us, 2);
+	dArr(d, "fence_bar0_seen", barSeen, 4);
+	fenceBar0Test_ = barOk;
 	return nullptr;
 }

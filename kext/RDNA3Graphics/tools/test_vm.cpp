@@ -7,12 +7,14 @@
 // host-import checks / pin accounting / deferred release order and the NMXAccel claim gate; task 022 the 48 MiB
 // framebuffer slice [976 MiB, 1 GiB) (partition, CPU write window, never a BO) and selector 99 FB_READ bounds.
 // usage: test_vm [path to gc_11_0_0_offset.h]   (register cross-check skipped with a note if the header is absent)
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "amd/cp_layout.hpp"
@@ -22,6 +24,7 @@
 #include "amd/n48n_abi.h"
 #include "amd/navi31_regs.hpp"
 #include "amd/vm_tables.hpp"
+#include "amd/vram_write.hpp"
 
 using namespace rdna3;
 
@@ -541,6 +544,239 @@ static void testRingWrap()
 	}
 	CHECK_EQ(gpuvm::padTo(768, 24, 256), 232u);
 	CHECK_EQ(gpuvm::padTo(1024, 256, 256), 0u);
+}
+
+// ---- task 039: MMIO reads of one user submission ----------------------------------------------------------------
+// The kext's vramWrite (amd/vram_write.hpp) and commit() over a model of the write path: stores sit in the WC / HDP
+// buffers until a flush; a flush is one non-posted read, an indirect read is one per dword.
+struct BusSim {
+	std::map<uint64_t, uint32_t> vram, pending;
+	bool verify = false;
+	uint32_t reads = 0, doorbells = 0;
+	uint64_t dropOff = ~0ull;      // this store never arrives
+	bool shadowEarly = false;      // the wptr shadow was stored while ring stores were unflushed
+	bool doorbellEarly = false;    // the doorbell rang with anything unflushed
+	void store32(uint64_t off, uint32_t v)
+	{
+		if (off == cplayout::kKcq.wb + cplayout::kWbWptr && !pending.empty()) shadowEarly = true;
+		if (off != dropOff) pending[off] = v;
+	}
+	void flush()
+	{
+		for (auto &p : pending) vram[p.first] = p.second;
+		pending.clear();
+		reads++;
+	}
+	bool read(uint64_t off, uint32_t *dst, uint32_t bytes)
+	{
+		for (uint32_t i = 0; i < bytes / 4; i++, reads++) dst[i] = vram.count(off + 4 * i) ? vram[off + 4 * i] : 0;
+		return true;
+	}
+};
+static bool bsWrite(void *ctx, uint64_t off, const void *src, uint32_t len)
+{
+	BusSim *b = static_cast<BusSim *>(ctx);
+	if (cplayout::checkCpuWrite(off, len, 0x40000000ull) != cplayout::kWinOk || !cplayout::inArena(off, len)) return false;
+	return vramwr::write(*b, off, src, len, b->verify, nullptr) == vramwr::kOk;
+}
+static bool bsDb(void *ctx, uint32_t, uint64_t)
+{
+	BusSim *b = static_cast<BusSim *>(ctx);
+	b->flush();   // doorbellWrite: wcFence + hdpFlush, then the store
+	b->doorbells++;
+	if (!b->pending.empty()) b->doorbellEarly = true;
+	return true;
+}
+static void bsFlush(void *ctx) { static_cast<BusSim *>(ctx)->flush(); }
+
+static void testSubmitReads()
+{
+	std::map<uint64_t, uint32_t> image[2];
+	for (int verify = 0; verify < 2; verify++)
+		for (uint32_t n : {1u, 2u, 4u, 64u}) {
+			BusSim b;
+			b.verify = verify;
+			gfx11cp::Mem m{&b, bsWrite, rsRead, rsZero, bsDb, verify ? nullptr : bsFlush};
+			gfx11cp::Ring q{};
+			q.ringOff = cplayout::kKcq.ring;
+			q.sizeBytes = cplayout::kRingSize;
+			q.wbOff = cplayout::kKcq.wb;
+			q.alignMask = 0xff;
+			q.wptr = cplayout::kRingSize / 4 - 256 + 2048;   // the last 256 dwords: n = 64 wraps
+			gpuvm::Ib ib[64];
+			for (uint32_t i = 0; i < n; i++) ib[i] = {0x800100000000ull + i * 0x1000, 16};
+			uint32_t buf[gpuvm::submissionDw(64)];
+			const uint32_t k = gpuvm::buildSubmission(buf, gpuvm::submissionDw(64), ib, n, 1, true, 0x8000000030ull, 7);
+			b.flush();   // uvmSubmit: the client's IBs out through the HDP
+			CHECK_EQ(gfx11cp::commit(q, m, buf, k), gfx11cp::kOk);
+			CHECK_EQ(b.doorbells, 1u);
+			CHECK(!b.shadowEarly);
+			CHECK(!b.doorbellEarly);
+			if (verify && n <= 4) CHECK_EQ(b.reads, 523u + 1u);   // 523 in commit() + the flush before it
+			if (!verify) CHECK_EQ(b.reads, 3u);
+			if (n == 4) image[verify] = b.vram;
+		}
+	CHECK(!image[0].empty());
+	CHECK(image[0] == image[1]);   // the same VRAM contents either way
+	// the read-back still catches a lost store; the range checks hold in both modes
+	const uint32_t w[3] = {1, 2, 3};
+	for (int verify = 0; verify < 2; verify++) {
+		BusSim b;
+		b.verify = verify;
+		CHECK(!bsWrite(&b, 0x01000000ull, w, 12));   // TMR
+		CHECK(!bsWrite(&b, 0x1000, w, 12));          // [0, 2 MiB)
+		CHECK(!bsWrite(&b, cplayout::kArenaHi - 4, w, 12));
+		CHECK(b.pending.empty() && b.vram.empty());
+		b.dropOff = cplayout::kKcq.ring + 4;
+		CHECK_EQ(bsWrite(&b, cplayout::kKcq.ring, w, 12), !verify);
+	}
+	// a tail of 1..3 bytes is zero-extended
+	BusSim t;
+	const uint8_t bytes[6] = {1, 2, 3, 4, 5, 6};
+	CHECK_EQ(vramwr::write(t, 0x100, bytes, 6, true, nullptr), vramwr::kOk);
+	CHECK_EQ(t.vram[0x100], 0x04030201u);
+	CHECK_EQ(t.vram[0x104], 0x0605u);
+}
+
+// ---- task 039: retirement without the lock ----------------------------------------------------------------------
+static void testRetiredView()
+{
+	using namespace gpuvm;
+	Track kcq, kgq, vcn;
+	trackInit(kcq, 768);
+	trackInit(kgq, 0);
+	trackInit(vcn, 0);
+	const Track *const tr[3] = {&kcq, &kgq, &vcn};
+	uint32_t ver = 0;
+	uint64_t g = 0, out = 99;
+	uint64_t f[3] = {0, 0, 0};
+	bool have[3] = {false, false, false};
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewOk);
+	CHECK_EQ(out, 0u);
+	auto push = [&](Track &t, uint64_t end) {
+		trackWriteBegin(&ver);
+		g++;
+		trackPush(t, g, end);
+		trackWriteEnd(&ver);
+	};
+	push(kcq, 1024);   // 1
+	push(kcq, 1280);   // 2
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewAgain);   // busy, its fence not read
+	have[0] = true;
+	// KGQ0 and VCN never submitted: their fence 0 does not hold `retired` at 0
+	f[0] = 2;
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewOk);
+	CHECK_EQ(out, 2u);
+	f[0] = 1;
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewOk);
+	CHECK_EQ(out, 1u);
+	push(kgq, 256);    // 3
+	push(vcn, 64);     // 4
+	push(kcq, 1536);   // 5
+	have[1] = have[2] = true;
+	struct { uint64_t a, b, c, want; } cases[] = {{0, 0, 0, 0}, {5, 0, 0, 2}, {5, 3, 0, 3}, {5, 3, 4, 5}, {2, 3, 4, 4},
+	                                              {1, 3, 4, 1}, {5, 0, 4, 2}, {6, 3, 4, 5}};
+	for (auto &c : cases) {
+		f[0] = c.a; f[1] = c.b; f[2] = c.c;
+		CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewOk);
+		CHECK_EQ(out, c.want);
+		uint64_t locked = g;   // uvmRetiredLocked's minimum
+		for (int q = 0; q < 3; q++) locked = std::min(locked, trackRetiredUpTo(*tr[q], f[q], g));
+		CHECK_EQ(out, locked);
+	}
+	// a queue that went idle again (its stale fence is far behind) does not count
+	trackRetire(kgq, 3);
+	CHECK(!trackBusy(kgq));
+	f[0] = 5; f[1] = 0; f[2] = 4; have[1] = false;
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewOk);
+	CHECK_EQ(out, 5u);
+	// a failed PCIe read (~0) must not retire everything; an idle queue's is not looked at
+	out = 77;
+	f[0] = ~0ull;
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewBadFence);
+	CHECK_EQ(out, 77u);
+	CHECK(fencePlausible(6, 5) && !fencePlausible(7, 5));
+	f[0] = 5; f[1] = ~0ull;
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewOk);
+	// a writer in the middle
+	trackWriteBegin(&ver);
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewAgain);
+	trackWriteEnd(&ver);
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, f, have, 3, &out), kViewOk);
+}
+
+// One submitter (gpuLock_), one GPU per queue, two readers: a seqno reported retired has finished on every queue.
+static void testRetiredRace()
+{
+	using namespace gpuvm;
+	constexpr uint64_t kN = 60000;
+	static Track t[2];
+	trackInit(t[0], 0);
+	trackInit(t[1], 0);
+	static uint64_t fence[2];
+	static std::vector<uint8_t> done(kN + 1, 0);
+	static uint64_t emitted[2];   // newest seqno handed to each queue's GPU, as the doorbell
+	uint64_t g = 0;
+	uint32_t ver = 0;
+	bool stop = false;
+	const Track *const tr[2] = {&t[0], &t[1]};
+	// queue 1 gets every third seqno
+	auto qOf = [](uint64_t s) { return s % 3 == 0 ? 1 : 0; };
+	auto gpu = [&](int q) {
+		for (uint64_t s = 1; s <= kN; s++) {
+			if (qOf(s) != q) continue;
+			while (__atomic_load_n(&emitted[q], __ATOMIC_ACQUIRE) < s) std::this_thread::yield();
+			__atomic_store_n(&done[s], 1, __ATOMIC_RELEASE);
+			__atomic_store_n(&fence[q], s, __ATOMIC_RELEASE);
+		}
+	};
+	uint64_t bad[2] = {0, 0}, ok[2] = {0, 0}, implausible[2] = {0, 0};
+	auto reader = [&](int id) {
+		uint64_t checked = 0;
+		while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) {
+			uint64_t f[2] = {0, 0}, r = 0;
+			bool have[2] = {false, false};
+			for (int q = 0; q < 2; q++)
+				if (trackBusy(*tr[q])) { f[q] = __atomic_load_n(&fence[q], __ATOMIC_ACQUIRE); have[q] = true; }
+			const RetireView v = trackRetiredView(&ver, &g, tr, f, have, 2, &r);
+			if (v == kViewBadFence) implausible[id]++;
+			if (v != kViewOk) { std::this_thread::yield(); continue; }
+			ok[id]++;
+			for (; checked < r; checked++)
+				if (!__atomic_load_n(&done[checked + 1], __ATOMIC_ACQUIRE)) bad[id]++;
+		}
+	};
+	std::thread g0(gpu, 0), g1(gpu, 1), r0(reader, 0), r1(reader, 1);
+	for (uint64_t s = 1; s <= kN; s++) {
+		const int q = qOf(s);
+		for (;;) {
+			const uint64_t f = __atomic_load_n(&fence[q], __ATOMIC_ACQUIRE);
+			trackWriteBegin(&ver);
+			trackRetire(t[q], f);
+			trackWriteEnd(&ver);
+			if (t[q].tail - t[q].head < 7) break;   // the 2048-dword ring holds 7 submissions
+			std::this_thread::yield();
+		}
+		__atomic_store_n(&emitted[q], s, __ATOMIC_RELEASE);   // the doorbell comes before the bookkeeping, as in uvmSubmit
+		trackWriteBegin(&ver);
+		__atomic_store_n(&g, s, __ATOMIC_RELAXED);
+		trackPush(t[q], s, s * 256);
+		trackWriteEnd(&ver);
+	}
+	g0.join();
+	g1.join();
+	__atomic_store_n(&stop, true, __ATOMIC_RELEASE);
+	r0.join();
+	r1.join();
+	CHECK_EQ(bad[0] + bad[1], 0u);
+	CHECK_EQ(implausible[0] + implausible[1], 0u);
+	CHECK(ok[0] + ok[1] > 0);
+	uint64_t r = 0;
+	const bool have[2] = {true, true};
+	CHECK_EQ(trackRetiredView(&ver, &g, tr, fence, have, 2, &r), kViewOk);
+	CHECK_EQ(r, kN);
+	std::printf("  retired race: %llu views, %llu early\n", (unsigned long long)(ok[0] + ok[1]),
+	            (unsigned long long)(bad[0] + bad[1]));
 }
 
 static void testVmidLru()
@@ -1156,6 +1392,9 @@ int main(int argc, char **argv)
 	testCanonical();
 	testPackets();
 	testRingWrap();
+	testSubmitReads();
+	testRetiredView();
+	testRetiredRace();
 	testVmidLru();
 	testCtx96();
 	testVmidSteal();

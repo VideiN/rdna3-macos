@@ -303,7 +303,9 @@ void RDNA3Graphics::runVcn()
 		vcn_.why = "MMHUB fault after the IB test";
 	}
 	if (rc == vcn4::kOk) {
+		gpuvm::trackWriteBegin(&trackVer_);
 		gpuvm::trackInit(vcnTr_, vcn_.wptr);
+		gpuvm::trackWriteEnd(&trackVer_);
 		vcnRunning_ = true;
 		vcnState_ = "running";
 	} else {
@@ -378,7 +380,10 @@ IOReturn RDNA3Graphics::uvmSubmitVcn(uint32_t h, const gpuvm::Ib *ibs, uint32_t 
 	}
 	const uint32_t body = n * 5 + 6;
 	for (int spin = 0;; spin++) {
-		gpuvm::trackRetire(vcnTr_, readVcnFence());
+		const uint64_t f = readVcnFence();
+		gpuvm::trackWriteBegin(&trackVer_);   // task 039: uvmRetiredFast reads the tracks without gpuLock_
+		gpuvm::trackRetire(vcnTr_, f);
+		gpuvm::trackWriteEnd(&trackVer_);
 		if (gpuvm::trackHasSpace(vcnTr_, vcn_.wptr, body, vcn4::kFrameAlign, vcn4::kRingDw))
 			break;
 		if (spin == 0)
@@ -409,9 +414,11 @@ IOReturn RDNA3Graphics::uvmSubmitVcn(uint32_t h, const gpuvm::Ib *ibs, uint32_t 
 		IOLockUnlock(gpuLock_);
 		return rc == vcn4::kErrNoSpace ? kIOReturnBusy : kIOReturnIOError;
 	}
-	gSeq_ = seq;
-	hwv_[vmid - gpuvm::kFirstVmid].lastSeq = seq;
+	gpuvm::trackWriteBegin(&trackVer_);
+	__atomic_store_n(&gSeq_, seq, __ATOMIC_RELAXED);
 	gpuvm::trackPush(vcnTr_, seq, vcn_.wptr, vmid);
+	gpuvm::trackWriteEnd(&trackVer_);
+	hwv_[vmid - gpuvm::kFirstVmid].lastSeq = seq;
 	vcnSubmits_++;
 	IOLockUnlock(gpuLock_);
 	*seqOut = seq;

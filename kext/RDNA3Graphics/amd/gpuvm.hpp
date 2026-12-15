@@ -291,6 +291,24 @@ void trackPush(Track &t, uint64_t seq, uint64_t endWptr, uint32_t vmid = 0);
 bool trackOldest(const Track &t, uint64_t fence, uint64_t *seq, uint32_t *vmid);
 // Newest seqno retired on this queue given `global` (the newest emitted overall): oldest in flight - 1, else global.
 uint64_t trackRetiredUpTo(const Track &t, uint64_t fence, uint64_t global);
+
+// ---- task 039: retirement without the GPU lock -----------------------------------------------------------------
+// Writers (gpuLock_ held) bracket every change of the tracks and of `global` with trackWriteBegin / End; `ver` is odd
+// meanwhile. A reader reads the fences first, then takes the view: it is used only if `ver` was even and unchanged.
+// An older fence value is always safe: it can only report less as retired.
+void trackWriteBegin(uint32_t *ver);
+void trackWriteEnd(uint32_t *ver);
+bool trackBusy(const Track &t);   // a hint: entries in flight right now (may change at once)
+enum RetireView {
+	kViewOk = 0,
+	kViewAgain,      // a writer was active, or a queue got busy whose fence was not read: read again
+	kViewBadFence,   // a fence past the newest submission (a failed PCIe read returns ~0): do not use it
+};
+// The same minimum as trackRetiredUpTo over the queues with entries in flight; idle queues never hold it back.
+RetireView trackRetiredView(const uint32_t *ver, const uint64_t *global, const Track *const *tr, const uint64_t *fence,
+                            const bool *haveFence, uint32_t n, uint64_t *out);
+// A fence value is at most one ahead of `global` (the submission being committed, not yet published)
+constexpr bool fencePlausible(uint64_t fence, uint64_t global) { return fence <= global + 1; }
 constexpr uint32_t padTo(uint64_t wptr, uint32_t n, uint32_t align)
 {
 	return (align - (uint32_t)((wptr + n) & (align - 1))) & (align - 1);

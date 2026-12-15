@@ -229,6 +229,9 @@ struct Mem {
 	bool (*read)(void *ctx, uint64_t off, void *dst, uint32_t len);          // MM_INDEX/MM_DATA (bypasses HDP)
 	bool (*zero)(void *ctx, uint64_t off, uint32_t len);
 	bool (*doorbell)(void *ctx, uint32_t byteOff, uint64_t value);           // checked BAR2 64-bit write
+	// task 039: set when write() neither flushes nor verifies: commit() calls it between the ring contents and the
+	// wptr shadow, so the CP cannot see the new wptr before the packets (the doorbell flushes again after the shadow)
+	void (*flush)(void *ctx) = nullptr;
 };
 
 struct Ring {

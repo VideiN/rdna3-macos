@@ -12,7 +12,7 @@ Source: the Vermilion project, `src/vermilion-boot` and `tools/phxctl` (MIT part
 | File in this repository | Taken from | Use |
 |---|---|---|
 | `kext/RDNA3Graphics/amd/vm_tables.hpp` | `src/vermilion-boot/PhxVmTables.h` | verbatim apart from the namespace and a header note |
-| `kext/RDNA3Graphics/iokit/RDNA3UserVm.cpp` | `src/vermilion-boot/phx_vm.cpp`, `phx_queue.cpp` | adapted: VMID lending, TLB flush, retirement history |
+| `kext/RDNA3Graphics/iokit/RDNA3UserVm.cpp` | `src/vermilion-boot/phx_vm.cpp`, `phx_queue.cpp` | adapted: VMID lending, TLB flush, retirement history; task 039: the client fence read directly through the BAR0 mapping (`queueFence`). Ours: the boot self-test, the lock-free view (`trackRetiredView`), the fallbacks and `amd/vram_write.hpp` |
 | `kext/RDNA3Graphics/iokit/RDNA3UserClient.{hpp,cpp}` | `src/vermilion-boot/phx_client.cpp`, `phx_wait.cpp`, `phx_classes.cpp` | adapted: N48N user client selectors 0..8 |
 | `kext/RDNA3Graphics/iokit/RDNA3UserClient.cpp` (`doSurfGpuMark`), `amd/rdna3_surfmark_abi.h` | `src/vermilion-boot/phx_client.cpp` (`doSurfGpuMark`, MIT) | adapted: task 038, selector 30 forwarded to `NMXAccel`'s `nvSurfVram` platform function (match the service once, keep it, send the mark, return its status). The escape struct is written in our own MIT header from its layout (eight 32-bit words and a 64-bit size, version 2, command `0xE3`, plane bit `0x80000000`); Vermilion's `nvrm_surfshare_abi.h` (PolyForm) is not included or copied. Ours: the plane check (only `0x80000000` / `0x80000001`), the counters and the host tests |
 | `kext/RDNA3Graphics/amd/gpuvm.{hpp,cpp}` | `src/vermilion-boot/phx_vm.cpp`, `phx_queue.cpp` | adapted: PTE encodings, LRU, fence history |

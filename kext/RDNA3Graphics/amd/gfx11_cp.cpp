@@ -577,6 +577,8 @@ int commit(Ring &r, const Mem &m, const uint32_t *dw, uint32_t n)
 	}
 	r.wptr = w;
 	const uint64_t shadow = r.wptr;
+	if (m.flush)
+		m.flush(m.ctx);
 	if (!m.write(m.ctx, r.wbOff + cplayout::kWbWptr, &shadow, 8))
 		return kErrMem;
 	r.commits++;

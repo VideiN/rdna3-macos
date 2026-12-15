@@ -198,6 +198,8 @@ private:
 	bool vmFlushTlb(uint32_t vmid);                      // gpuLock_ held
 	uint32_t vmBind(uint32_t h);                         // gpuLock_ held; hardware VMID or 0 (timeout)
 	uint64_t uvmRetiredLocked();
+	bool uvmRetiredFast(uint64_t *out);                       // task 039: without gpuLock_; false = use the locked path
+	uint64_t readFenceBar0(uint64_t off) const;               // one 64-bit BAR0 load (fenceBar0Ok_ or the boot self-test)
 	// task 029 (W4): per-VMID SQ_CMD soft recovery (amd/gfx11_recover)
 	void recoverInit();
 	void recoverPublish();
@@ -269,7 +271,10 @@ private:
 	static bool ioDoorbell(void *ctx, uint32_t byteOff, uint64_t v);
 	static bool ioCpVramWrite(void *ctx, uint64_t off, const void *src, uint32_t len);   // arena only
 	static bool ioCpVramZero(void *ctx, uint64_t off, uint32_t len);                     // arena only
+	static bool ioCpVramWriteFast(void *ctx, uint64_t off, const void *src, uint32_t len);   // arena only, no read-back
+	static void ioHdpFlush(void *ctx);
 	rdna3::gfx11cp::Mem cpMem();
+	rdna3::gfx11cp::Mem uvmMem();   // task 039: user-queue commits (no read-back unless -rdna3-ringverify)
 	uint32_t cpRlcSample(OSDictionary *d, const char *checkpoint);
 	void lateProbe(IOTimerEventSource *);                // work loop, +10 s: GC still alive? (GFXOFF disallowed)
 	void cancelLateProbe();
@@ -291,7 +296,8 @@ private:
 	void hdpFlush();
 	bool bar0VramCoherent(uint64_t vramOff, uint32_t *firstBad);
 	bool stageFw(const uint8_t *data, uint32_t len);
-	bool vramWrite(uint64_t off, const void *src, uint32_t len);   // BAR0, [kVramWriteLo, kVramWriteHi) only
+	// BAR0, [kVramWriteLo, kVramWriteHi) only. verify: HDP flush + read-back (amd/vram_write.hpp)
+	bool vramWrite(uint64_t off, const void *src, uint32_t len, bool verify = true);
 	static bool ioVramWrite(void *ctx, uint64_t off, const void *src, uint32_t len);
 	static bool ioVramRead(void *ctx, uint64_t off, void *dst, uint32_t len);
 	static bool ioSmn(void *ctx, uint32_t smnAddr, uint32_t *out);
@@ -492,6 +498,15 @@ private:
 	rdna3::gpuvm::Granules *gran_ = nullptr;        // IOMalloc'd
 	volatile SInt64 uvmGttUsed_ = 0, uvmHostUsed_ = 0, uvmVisSpills_ = 0, uvmGttRefused_ = 0;
 	volatile SInt64 uvmSurfMarks_ = 0, uvmSurfMarkFails_ = 0;
+	// task 039: user-queue submissions without the read-back, retirement without gpuLock_
+	bool ringVerify_ = false;                       // -rdna3-ringverify
+	bool fenceBar0Test_ = false;
+	uint64_t bar0Va_ = 0;                           // BAR0 mapping; a late reader never touches bar0_.map
+	volatile bool fenceBar0Ok_ = false;             // boot self-test passed; cleared by stop() under gpuLock_
+	volatile SInt32 fenceReaders_ = 0;              // uvmRetiredFast callers; stop() drains them before the BARs go
+	uint32_t trackVer_ = 0;                         // odd while the tracks / gSeq_ change (gpuLock_ held)
+	volatile SInt64 fenceBar0Reads_ = 0, fenceLockedReads_ = 0, fenceBar0Bad_ = 0;
+	uint64_t submitNsSum_ = 0, submitNsMax_ = 0, submitLockNsSum_ = 0, submitLockNsMax_ = 0;   // gpuLock_
 	bool accelClaimed_ = false;
 	bool fbOk_ = false;
 	volatile SInt64 fbReads_ = 0;

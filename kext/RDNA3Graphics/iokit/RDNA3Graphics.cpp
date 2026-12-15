@@ -36,6 +36,7 @@ IOPMPowerState kPowerStates[2] = {
 #include "amd/psp13.hpp"
 #include "amd/psp_ucode.hpp"
 #include "amd/smu13.hpp"
+#include "amd/vram_write.hpp"
 #include "amd/smu_ucode.hpp"
 
 // build/gen/psp_13_0_0_sos_fw.c (tools/bin2c.py, generated at build time from third_party/firmware/navi31)
@@ -272,7 +273,17 @@ void RDNA3Graphics::stop(IOService *provider)
 	if (gpuLock_) {   // no new user-VM work from here on (user clients are terminated before stop())
 		IOLockLock(gpuLock_);
 		uvmOk_ = false;
+		fenceBar0Ok_ = false;
 		IOLockUnlock(gpuLock_);
+		// task 039: a lock-free uvmRetired() may be inside its BAR0 read; it re-checks fenceBar0Ok_ after counting itself
+		__asm__ volatile("mfence" ::: "memory");
+		uint32_t ms = 0;
+		for (; fenceReaders_ && ms < 2000; ms++)
+			IOSleep(1);
+		if (fenceReaders_ && bar0_.map) {
+			LOG("stop: %d fence readers still active after %u ms: the BAR0 mapping is kept", (int)fenceReaders_, ms);
+			bar0_.map->retain();
+		}
 	}
 	cpTeardown("stop");   // legacy queues unmapped through MES, CP / MES halted, KIQ cleared, doorbell aperture off
 	if (faultPage_) {     // answer 018-2: the GCVM fault default page goes with the CP
@@ -892,7 +903,7 @@ bool RDNA3Graphics::stageFw(const uint8_t *data, uint32_t len)
 // then read the head and tail (up to 256 B each) back through MM_INDEX/MM_DATA. Refused unless
 // cplayout::checkCpuWrite() accepts the range: [2 MiB, 16 MiB) or the CP arena [64 MiB, 80 MiB); [0, 2 MiB) and the
 // TMR span [16 MiB, 64 MiB) are refused first, independently (answer 017 Q5).
-bool RDNA3Graphics::vramWrite(uint64_t off, const void *src, uint32_t len)
+bool RDNA3Graphics::vramWrite(uint64_t off, const void *src, uint32_t len, bool verify)
 {
 	const int wst = cplayout::checkCpuWrite(off, len, bar0_.map ? bar0_.size : 0);
 	if (!src || wst != cplayout::kWinOk || !bar0_.map || !hdpFlushDw_) {
@@ -900,42 +911,21 @@ bool RDNA3Graphics::vramWrite(uint64_t off, const void *src, uint32_t len)
 		LOG("VRAM WRITE REFUSED: off 0x%llx len 0x%x (%s)", off, len, cplayout::winStatusName(wst));
 		return false;
 	}
-	const uint8_t *data = static_cast<const uint8_t *>(src);
-	volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(bar0_.map->getVirtualAddress() + off);
-	const uint32_t full = len / 4;
-	for (uint32_t i = 0; i < full; i++) {
-		uint32_t w;
-		memcpy(&w, data + 4 * i, 4);
-		p[i] = w;
-	}
-	if (len & 3) {
-		uint32_t w = 0;
-		memcpy(&w, data + 4 * full, len & 3);
-		p[full] = w;
-	}
-	hdpFlush();
-
-	uint32_t back[64];
-	const uint32_t padded = (len + 3) & ~3u;
-	const uint32_t win = padded < sizeof(back) ? padded : (uint32_t)sizeof(back);
-	const uint32_t starts[2] = {0, padded - win};
-	for (uint32_t s0 : starts) {
-		if (!readVramIndirect(off + s0, back, win)) {
-			vramWriteRefused_++;
-			return false;
-		}
-		for (uint32_t i = 0; i < win / 4; i++) {
-			const uint32_t o = s0 + 4 * i;
-			uint32_t want = 0;
-			memcpy(&want, data + o, o + 4 <= len ? 4 : len - o);
-			if (back[i] != want) {
-				LOG("VRAM write read-back mismatch at VRAM 0x%llx: 0x%08x != 0x%08x", off + o, back[i], want);
-				vramWriteRefused_++;
-				return false;
-			}
-		}
-	}
-	return true;
+	struct Io {
+		RDNA3Graphics *g;
+		uint64_t base;
+		void store32(uint64_t o, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(base + o) = v; }
+		void flush() { g->hdpFlush(); }
+		bool read(uint64_t o, uint32_t *dst, uint32_t bytes) { return g->readVramIndirect(o, dst, bytes); }
+	} io{this, bar0_.map->getVirtualAddress()};
+	vramwr::Bad bad{};
+	const vramwr::Rc rc = vramwr::write(io, off, src, len, verify, &bad);
+	if (rc == vramwr::kOk)
+		return true;
+	if (rc == vramwr::kMismatch)
+		LOG("VRAM write read-back mismatch at VRAM 0x%llx: 0x%08x != 0x%08x", bad.off, bad.got, bad.want);
+	vramWriteRefused_++;
+	return false;
 }
 
 void RDNA3Graphics::runSmu13()
@@ -2733,6 +2723,20 @@ bool RDNA3Graphics::ioCpVramWrite(void *ctx, uint64_t off, const void *src, uint
 	return self->vramWrite(off, src, len);
 }
 
+// task 039: the same checks, no HDP flush and no read-back; commit() flushes (Mem::flush), then the doorbell does
+bool RDNA3Graphics::ioCpVramWriteFast(void *ctx, uint64_t off, const void *src, uint32_t len)
+{
+	RDNA3Graphics *self = static_cast<RDNA3Graphics *>(ctx);
+	if (!cplayout::inArena(off, len)) {
+		self->cpVramRefused_++;
+		LOG("CP VRAM WRITE REFUSED (outside the arena): off 0x%llx len 0x%x", off, len);
+		return false;
+	}
+	return self->vramWrite(off, src, len, false);
+}
+
+void RDNA3Graphics::ioHdpFlush(void *ctx) { static_cast<RDNA3Graphics *>(ctx)->hdpFlush(); }
+
 bool RDNA3Graphics::ioCpVramZero(void *ctx, uint64_t off, uint32_t len)
 {
 	RDNA3Graphics *self = static_cast<RDNA3Graphics *>(ctx);
@@ -2744,6 +2748,11 @@ bool RDNA3Graphics::ioCpVramZero(void *ctx, uint64_t off, uint32_t len)
 }
 
 rdna3::gfx11cp::Mem RDNA3Graphics::cpMem() { return gfx11cp::Mem{this, ioCpVramWrite, ioVramRead, ioCpVramZero, ioDoorbell}; }
+rdna3::gfx11cp::Mem RDNA3Graphics::uvmMem()
+{
+	return ringVerify_ ? cpMem()
+	                   : gfx11cp::Mem{this, ioCpVramWriteFast, ioVramRead, ioCpVramZero, ioDoorbell, ioHdpFlush};
+}
 
 uint32_t RDNA3Graphics::cpRlcSample(OSDictionary *d, const char *checkpoint)
 {

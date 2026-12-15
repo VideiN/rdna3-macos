@@ -75,10 +75,12 @@ void trackInit(Track &t, uint64_t wptr)
 
 void trackRetire(Track &t, uint64_t fence)
 {
-	while (t.head != t.tail && t.fseq[t.head % kHist] <= fence) {
-		t.doneEnd = t.fend[t.head % kHist];
-		t.head++;
+	uint32_t h = t.head;
+	while (h != t.tail && t.fseq[h % kHist] <= fence) {
+		t.doneEnd = t.fend[h % kHist];
+		h++;
 	}
+	__atomic_store_n(&t.head, h, __ATOMIC_RELAXED);
 }
 
 bool trackHasSpace(const Track &t, uint64_t wptr, uint32_t n, uint32_t align, uint32_t ringDw)
@@ -93,10 +95,59 @@ bool trackHasSpace(const Track &t, uint64_t wptr, uint32_t n, uint32_t align, ui
 
 void trackPush(Track &t, uint64_t seq, uint64_t endWptr, uint32_t vmid)
 {
-	t.fseq[t.tail % kHist] = seq;
+	__atomic_store_n(&t.fseq[t.tail % kHist], seq, __ATOMIC_RELAXED);
 	t.fend[t.tail % kHist] = endWptr;
 	t.fvmid[t.tail % kHist] = vmid;
-	t.tail++;
+	__atomic_store_n(&t.tail, t.tail + 1, __ATOMIC_RELAXED);
+}
+
+void trackWriteBegin(uint32_t *ver)
+{
+	__atomic_store_n(ver, *ver + 1, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void trackWriteEnd(uint32_t *ver) { __atomic_store_n(ver, *ver + 1, __ATOMIC_RELEASE); }
+
+bool trackBusy(const Track &t)
+{
+	return __atomic_load_n(&t.head, __ATOMIC_RELAXED) != __atomic_load_n(&t.tail, __ATOMIC_RELAXED);
+}
+
+RetireView trackRetiredView(const uint32_t *ver, const uint64_t *global, const Track *const *tr, const uint64_t *fence,
+                            const bool *haveFence, uint32_t n, uint64_t *out)
+{
+	const uint32_t v0 = __atomic_load_n(ver, __ATOMIC_ACQUIRE);
+	if (v0 & 1)
+		return kViewAgain;
+	const uint64_t g = __atomic_load_n(global, __ATOMIC_RELAXED);
+	uint64_t r = g;
+	RetireView st = kViewOk;
+	for (uint32_t q = 0; q < n && st == kViewOk; q++) {
+		const uint32_t head = __atomic_load_n(&tr[q]->head, __ATOMIC_RELAXED);
+		const uint32_t tail = __atomic_load_n(&tr[q]->tail, __ATOMIC_RELAXED);
+		if (head == tail)
+			continue;
+		if (!haveFence[q] || tail - head > kHist) {
+			st = kViewAgain;
+		} else if (!fencePlausible(fence[q], g)) {
+			st = kViewBadFence;
+		} else {
+			for (uint32_t i = head; i != tail; i++) {
+				const uint64_t s = __atomic_load_n(&tr[q]->fseq[i % kHist], __ATOMIC_RELAXED);
+				if (s > fence[q]) {
+					if (s - 1 < r) r = s - 1;
+					break;
+				}
+			}
+		}
+	}
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	if (__atomic_load_n(ver, __ATOMIC_RELAXED) != v0)
+		return kViewAgain;
+	if (st == kViewOk)
+		*out = r;
+	return st;
 }
 
 bool trackOldest(const Track &t, uint64_t fence, uint64_t *seq, uint32_t *vmid)
