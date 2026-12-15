@@ -177,6 +177,12 @@ installs `~/rdna3-staging/NVMTLDriver-041` (sha256 `843d5e4b…`) and `libvulkan
 - **Tested** against copies: install, re-run, `rdna3_unaligned_surface_test` (9/0), `rdna3_fishbowl_bench --fish 2000
   --check` with and without `--fetch` (PASS), rollback to the original bytes.
 
+**RADV, task 045 (Mesa 0027, Vulkan Video decode):** [`install_vulkan_045.sh`](install_vulkan_045.sh) (MIT) installs
+`~/rdna3-staging/libvulkan_radeon-045.dylib` (sha256 `824ca377…`) over 043's; the Metal plugin stays. Backups `*.pre-045`.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_vulkan_045.sh`, then reopen Safari.
+- **Roll back:** `sudo ROLLBACK=1 sh install_vulkan_045.sh`.
+
 **Metal plugin and RADV, task 043 (metal-plugin 0008 + Mesa 0025, 0026):** [`install_nvmtl_043.sh`](install_nvmtl_043.sh)
 (MIT) installs `~/rdna3-staging/NVMTLDriver-043` (sha256 `b225423f…`) and `libvulkan_radeon-043.dylib` (`0081846f…`) over
 041; backups `*.pre-043`.

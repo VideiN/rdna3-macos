@@ -12,7 +12,8 @@
 //      of its target), alternating compute (KCQ0) and gfx (KGQ0); the 24 submissions of a wave need VMID steals.
 //      Then every fence must retire and every target dword hold its own value (no other context's)
 //   4  close all; a fresh connection's QUERYINFO pool counters equal the baseline (no leak); the RDNA3UserVm
-//      registry counters (vmid_steals, binds, contexts_high_water, max_contexts) are printed before / after
+//      registry counters (vmid_steals, binds, contexts_high_water, max_contexts) are checked here, not in step 3: the
+//      kext refreshes them when a client closes
 //   --fill: also open connections until the kext refuses (max_contexts minus the system's own), then close them
 //   (briefly takes every free context: other apps that start Metal meanwhile get none)
 // Exit 0 = PASS, 1 = setup error, 2 = a check failed. Fault STATUS: ioreg -r -c RDNA3Graphics (RDNA3UserVm).
@@ -25,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "amd/n48n_abi.h"
 
@@ -326,14 +328,9 @@ int main(int argc, char **argv)
 				}
 	}
 	const uint64_t ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1000000;
-	read_uvm(&u1);
-	printf("3: %d submissions in %llu ms: %d refused, %d not retired, %d wrong target dwords; vmid_steals +%lld, binds "
-	       "+%lld\n",
-	       N * W, (unsigned long long)ms, refused, unretired, bad, u1.steals - u0.steals, u1.binds - u0.binds);
+	printf("3: %d submissions in %llu ms: %d refused, %d not retired, %d wrong target dwords\n", N * W,
+	       (unsigned long long)ms, refused, unretired, bad);
 	EXPECT(!refused && !unretired && !bad, "wave results");
-	if (N > 7) EXPECT(u1.steals > u0.steals, "no VMID steal with %d contexts > 7 hardware VMIDs", N);
-	EXPECT(u1.bindTimeouts == u0.bindTimeouts, "bind timeouts +%lld", u1.bindTimeouts - u0.bindTimeouts);
-	EXPECT(u1.fault == 0, "GCVM fault status 0x%llx", u1.fault);
 
 	// 4: close all, pools back to baseline
 	for (int i = 0; i < opened; i++) {
@@ -351,8 +348,17 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	IOServiceClose(q);
-	read_uvm(&u1);
+	// the kext publishes RDNA3UserVm when a client closes, so the counters of step 3 are only there now
+	for (int i = 0; i < 40; i++) {
+		read_uvm(&u1);
+		if (u1.binds > u0.binds && u1.live <= u0.live + 1) break;
+		usleep(50000);
+	}
 	print_uvm("after", &u1);
+	printf("   step 3: vmid_steals +%lld, binds +%lld\n", u1.steals - u0.steals, u1.binds - u0.binds);
+	if (N > 7) EXPECT(u1.steals > u0.steals, "no VMID steal with %d contexts > 7 hardware VMIDs", N);
+	EXPECT(u1.bindTimeouts == u0.bindTimeouts, "bind timeouts +%lld", u1.bindTimeouts - u0.bindTimeouts);
+	EXPECT(u1.fault == 0, "GCVM fault status 0x%llx", u1.fault);
 	printf("4: closed; vram_vis_free %llu -> %llu, gtt_used %llu -> %llu (other processes may move these a little)\n",
 	       (unsigned long long)base.vram_vis_free, (unsigned long long)after.vram_vis_free,
 	       (unsigned long long)base.gtt_used, (unsigned long long)after.gtt_used);

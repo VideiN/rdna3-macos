@@ -37,6 +37,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 | `kext/RDNA3Graphics/` | Native macOS kernel driver (`RDNA3Graphics.kext`), userspace diagnostic tools, and host unit test suite (`make test`) |
 | `tools/autoboot/` | Unattended macOS `LaunchDaemon` (`local.rdna3boot`) + host/guest bash mock test suite (`137/0`) |
 | `patches/mesa/` | Mesa RADV Darwin patches for Navi 31 |
+| `tools/vkvideo/` | Vulkan Video decode test: hardware pictures compared with a software decoder, sample by sample |
 | `userland/translator/` | Build instructions and provenance pointer for `libnvmtl_translate.dylib` (LGPL-3.0-or-later) |
 | `userland/metal-plugin/` | Patches and build script for `NVMTLDriver.bundle` (PolyForm-Noncommercial-1.0.0) |
 | `userland/accel-kext/` | Patches, ABI checks, build script, and staged installer for `VermilionAccel.kext` (PolyForm-Noncommercial-1.0.0) |

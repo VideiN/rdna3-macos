@@ -47,6 +47,12 @@ Apply in order, with `git am`:
    `nvmtl_radv_graphics_traits_v1(VkPipeline)`: bit 0 a shader writes memory, bit 1 the vertex stage reads an image,
    negative when unknown or when the pipeline has stages other than vertex and fragment. Metal-plugin patch 0008 uses it;
    without it that plugin keeps its full barriers.
+11. `0027-radv-darwin-video-decode-on-navi31_xtx.patch` (task 045): Vulkan Video decode (H.264, HEVC, AV1, VP9) on VCN 4.0.
+   Vermilion 0017 turned the decode queue on only for the canned device `navi31_xt`, so our `navi31_xtx` had none; now both
+   have it. `navi31_xtx` reports the VCN firmware it runs, `0x09118010`. A VCN submission goes to the kext in parts of at most
+   4 IBs, its limit. With no encoder built in, RADV on Darwin no longer offers an empty encode queue.
+   No environment variable is needed; `RADV_DARWIN_VCN=0` turns video off. The build needs
+   `-Dvideo-codecs=` with the decoders wanted (Vermilion's script has them). Test: `tools/vkvideo/`.
 
 **Do not backport upstream's order of `num_rb` and `tcc_rb_non_coherent` (`ac_gpu_info.c`) for this card.** Here
 `tcc_rb_non_coherent` is computed before `num_rb` is set, so it is always true and RADV writes back and invalidates L2 before
@@ -66,4 +72,4 @@ Build (macOS x86_64; meson >= 1.4, Python >= 3.10 with mako / pyyaml / markupsaf
 glslangValidator): Vermilion `scripts/build/radv.sh` options (`-Dvulkan-drivers=amd -Dllvm=disabled
 -Dgallium-drivers= -Dplatforms= ...`), `ninja src/amd/vulkan/libvulkan_radeon.dylib`, `codesign -fs -`.
 
-License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0026; see `THIRD_PARTY_NOTICES.md`).
+License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0027; see `THIRD_PARTY_NOTICES.md`).

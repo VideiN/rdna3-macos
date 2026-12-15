@@ -1,0 +1,93 @@
+From dd9c3c4ea4d89c1dcbb148ceb65d4c14fc4af181 Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Tue, 15 Dec 2026 18:03:15 +0900
+Subject: [PATCH] radv/darwin: video decode on navi31_xtx
+
+SPDX-License-Identifier: MIT
+Generated-by: LLM
+---
+ src/amd/common/darwin/ac_darwin_drm.c  | 6 ++++--
+ src/amd/common/darwin/ac_darwin_kext.c | 8 +++++---
+ src/amd/common/darwin/ac_darwin_kext.h | 2 ++
+ src/amd/vulkan/radv_video_enc.c        | 8 ++++++++
+ 4 files changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index e7f30cf..098ebd4 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -493,7 +493,7 @@ acd_info_memory(struct acd_device *dev, const struct drm_amdgpu_info *info, void
+ static bool
+ acd_vcn(const struct acd_device *dev)
+ {
+-   if (!dev->core->kext || strcmp(dev->canned->name, "navi31_xt"))
++   if (!dev->core->kext || (strcmp(dev->canned->name, "navi31_xt") && strcmp(dev->canned->name, "navi31_xtx")))
+       return false;
+    if (env_is_1("RADV_DARWIN_VCN"))
+       return true;
+@@ -564,7 +564,9 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+       else if (info->query_fw.fw_type == AMDGPU_INFO_FW_GFX_MEC)
+          *(struct drm_amdgpu_info_firmware *)out = d->fw_gfx_mec;
+       else if (info->query_fw.fw_type == AMDGPU_INFO_FW_VCN)
+-         *(struct drm_amdgpu_info_firmware *)out = (struct drm_amdgpu_info_firmware){.ver = 0x09118016};
++         *(struct drm_amdgpu_info_firmware *)out = (struct drm_amdgpu_info_firmware){
++            .ver = strcmp(d->name, "navi31_xtx") ? 0x09118016 : 0x09118010,
++         };
+       return 0;
+    case AMDGPU_INFO_READ_MMR_REG:
+       info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
+diff --git a/src/amd/common/darwin/ac_darwin_kext.c b/src/amd/common/darwin/ac_darwin_kext.c
+index 6c4e16e..d0fddae 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -530,10 +530,12 @@ acd_kext_submit(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t *la
+    if (plan->n_ibs == 0)
+       return -EINVAL;
+ 
+-   for (uint32_t off = 0; off < plan->n_ibs; off += N48N_MAX_IBS) {
++   const uint32_t max_ibs = plan->ibs[0].ip_type == AMDGPU_HW_IP_VCN_ENC ? ACD_MAX_VCN_IBS : N48N_MAX_IBS;
++
++   for (uint32_t off = 0; off < plan->n_ibs; off += max_ibs) {
+       uint32_t n = plan->n_ibs - off;
+-      if (n > N48N_MAX_IBS)
+-         n = N48N_MAX_IBS;
++      if (n > max_ibs)
++         n = max_ibs;
+       const bool last = off + n == plan->n_ibs;
+ 
+       struct n48n_cs_in hdr;
+diff --git a/src/amd/common/darwin/ac_darwin_kext.h b/src/amd/common/darwin/ac_darwin_kext.h
+index f63f86d..0b5c09d 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -186,6 +186,8 @@ int acd_cs_plan_init(struct acd_cs_plan *plan, uint32_t ctx_id, uint32_t bo_list
+                      uint32_t num_chunks, const uint64_t *chunks);
+ void acd_cs_plan_fini(struct acd_cs_plan *plan);
+ 
++#define ACD_MAX_VCN_IBS 4
++
+ /* Splits into Submits of <= N48N_MAX_IBS IBs (fence on the last only). Returns
+  * the last seqno. */
+ int acd_kext_submit(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t *last_seqno);
+diff --git a/src/amd/vulkan/radv_video_enc.c b/src/amd/vulkan/radv_video_enc.c
+index 4df6ee0..14b821a 100644
+--- a/src/amd/vulkan/radv_video_enc.c
++++ b/src/amd/vulkan/radv_video_enc.c
+@@ -74,6 +74,14 @@ radv_probe_video_encode(struct radv_physical_device *pdev)
+    if (RADV_DEBUG(instance, NO_VIDEO))
+       return;
+ 
++#ifdef __APPLE__
++   bool supported = false;
++   for (unsigned i = 0; i < ARRAY_SIZE(pdev->info.video_caps.enc); i++)
++      supported |= pdev->info.video_caps.enc[i].supported;
++   if (!supported)
++      return;
++#endif
++
+    /* WRITE_MEMORY is needed for SetEvent and is required to pass CTS */
+    if (pdev->info.video_caps.queue[AMD_IP_VCN_ENC].write_memory != AC_VIDEO_WRITE_MEMORY_SUPPORT_NONE) {
+       pdev->video_encode_enabled = true;
+-- 
+2.53.0
+
