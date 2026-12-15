@@ -18,7 +18,7 @@ rdna3-macos does not vendor the translator (418 files, 13 MB). The exact source 
 | Repository | Vermilion, https://github.com/leolivm/vermilion.git |
 | Commit | `9f138ed265c7c6e2bee3f239e72534fa3d1e7482` |
 | Directory | `src/translator` (`translator/` = `metal2vulkan` core from NullMoth's `nvidia-macos-driver` tag `v2.6.5`, upstream https://github.com/steelbrain/metal2vulkan by Anees Iqbal; `wrapper/` = the `nvmtl_translate` C ABI with Vermilion's passes) |
-| Changes by rdna3-macos | none |
+| Changes by rdna3-macos | [`patches/0001`](patches): texture, sampler and buffer slots given by a function constant are also read when the AIR uses typed pointers (task 047; without it VideoToolbox's pixel transfer wrote nothing). LGPL-3.0-or-later |
 | Manifest | [`SOURCE.sha256`](SOURCE.sha256): sha256 of all 418 files, paths relative to Vermilion's `src/` (`translator/...`); manifest sha256 `76682c894cfdcc9a2ed59a78b5ef08f204fca65dc17bc2efc26e795882a5e496` |
 
 ## Building, changing and replacing it (LGPL)
@@ -29,6 +29,7 @@ userland/translator/build.sh vermilion/src/translator out/
 ```
 
 `build.sh` checks the source against `SOURCE.sha256` (edit or drop that check when building a changed translator),
+copies it to `<output>/translator-src`, applies `patches/*.patch` there,
 runs `cargo build --release --locked --target x86_64-apple-darwin` in `wrapper/`, sets the install name to
 `libnvmtl_translate.dylib` and signs it ad hoc. It needs Rust 1.87 or newer (task 020 built with 1.100.1, user-local
 `rustup` under `~/build/rustup` + `~/build/cargo`) and network for the first fetch of the crates pinned in

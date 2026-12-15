@@ -1,0 +1,56 @@
+From: rdna3-macos contributors
+Subject: [PATCH] translator: a slot taken from a function constant, with typed pointers
+
+SPDX-License-Identifier: LGPL-3.0-or-later (a change to metal2vulkan, under its license)
+
+[[texture(expr)]] with a function-constant expression names a global in the argument's air.location_index. The system
+LLVM the Metal plugin reads AIR with prints typed pointers: `i32 addrspace(2)* @slot`. marker_operands() took the
+leading `i32 ` for an integer literal, failed to parse the rest and returned no operand, so the slot silently became
+the argument's position. Only a literal that parses is a literal now; the rest is read as the global it names.
+
+VideoToolbox's VTMTSComputeFunction declares its textures this way. VTPixelTransferSession between two IOSurfaces
+bound its output at 4 and 5 and the shader wrote to 27 and 28, the dummy image: the picture stayed black.
+
+diff -ru a/translator/src/meta/mod.rs b/translator/src/meta/mod.rs
+--- a/translator/src/meta/mod.rs	2026-12-16 04:23:51.425921052 +0900
++++ b/translator/src/meta/mod.rs	2026-12-15 18:13:47.000000000 +0900
+@@ -1285,8 +1285,13 @@
+     split_metadata_operands(&body[position + marker.len()..])
+         .into_iter()
+         .map(|operand| {
+-            if let Some(literal) = operand.strip_prefix("i32 ") {
+-                return literal.trim().parse().ok().map(LocationOperand::Literal);
++            // With typed pointers a slot taken from a function constant reads `i32 addrspace(2)* @global`: it starts like a
++            // literal, but is the global below.
++            if let Some(literal) = operand
++                .strip_prefix("i32 ")
++                .and_then(|literal| literal.trim().parse().ok())
++            {
++                return Some(LocationOperand::Literal(literal));
+             }
+             let at = operand.find('@')?;
+             let name = operand[at..]
+diff -ru a/translator/src/meta/tests.rs b/translator/src/meta/tests.rs
+--- a/translator/src/meta/tests.rs	2026-12-16 04:23:51.426023972 +0900
++++ b/translator/src/meta/tests.rs	2026-12-15 18:13:47.000000000 +0900
+@@ -219,6 +219,20 @@
+ }
+ 
+ #[test]
++fn a_slot_from_a_function_constant_is_read_with_typed_pointers_too() {
++    for pointer in ["ptr addrspace(2)", "i32 addrspace(2)*"] {
++        let body = format!(
++            "i32 27, !\"air.texture\", !\"air.location_index\", {pointer} @slot, i32 1, !\"air.write\""
++        );
++        let operands = location_operands(&body).unwrap();
++        assert_eq!(operands.index, LocationOperand::Global("@slot".to_string()), "{pointer}");
++        assert_eq!(operands.count, Some(LocationOperand::Literal(1)), "{pointer}");
++        let slots = HashMap::from_iter([("@slot".to_string(), 4)]);
++        assert_eq!(declared_slot(&body, "air.location_index", 27, &slots), 4, "{pointer}");
++    }
++}
++
++#[test]
+ fn each_threadgroup_size_role_has_its_own_lowering() {
+     let ll = |role: &str| {
+         format!(
