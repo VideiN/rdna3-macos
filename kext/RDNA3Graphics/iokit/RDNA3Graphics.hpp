@@ -46,6 +46,7 @@
 #include "amd/gfxhub3.hpp"
 #include "amd/gpuvm.hpp"
 #include "amd/hwio.hpp"
+#include "amd/link_guard.hpp"
 #include "amd/navi31_regs.hpp"
 #include "amd/ih6.hpp"
 #include "amd/mes11.hpp"
@@ -153,8 +154,23 @@ private:
 
 	// Bounds-checked register access (dword offsets into BAR5). Out-of-range reads return 0xFFFFFFFF.
 	bool regInRange(uint32_t dw) const { return mmio_ && ((uint64_t)dw + 1) * 4 <= mmioSize_; }
+	// Task 046: both go through the dead-link latch (amd/link_guard.hpp); once latched nothing reaches the device.
 	uint32_t rreg32(uint32_t dw) const;
 	void wreg32(uint32_t dw, uint32_t v);
+
+	// task 046: PCIe dead-link guard
+	mutable rdna3::LinkGuard link_{};
+	bool pciLinkDead() const { return link_.isDead(); }        // the sticky flag, no access
+	bool pciLinkCheck()                                        // one register read
+	{
+		if (!regInRange(rdna3::regs::kRccConfigMemsize))
+			return false;
+		(void)rreg32(rdna3::regs::kRccConfigMemsize);
+		return !link_.isDead();
+	}
+	bool pciLinkAlive();                                       // vendor ID + RCC_CONFIG_MEMSIZE; thread context
+	bool linkGate(const char *stage);                          // pciLinkAlive(), and says which stage is skipped
+	void linkLost(uint32_t dw);                                // once: log, RDNA3LinkDead, user VM / Hi-VRAM off
 
 	// amdgpu_device_mm_access(read) equivalent. pos/bytes must be 4-byte aligned.
 	bool readVramIndirect(uint64_t pos, uint32_t *buf, uint32_t bytes);
@@ -177,7 +193,8 @@ private:
 	void runIh6();
 	void runPspAutoload();
 	bool runSmuSetup();
-	void runSmuPin();   // task 026 Stage R (answer 026-3 R-a / R-b): UCLK / FCLK hard min = max, PCIe freeze
+	void runPcieFreeze();   // task 046 (Stage R-b): every LCLK level to one gen / lanes, right after runSmuSetup
+	void runSmuPin();   // task 026 Stage R (answer 026-3 R-a): UCLK / FCLK hard min = max
 	void runSdma6();                                     // Phase 2.4 (answer 016): GFXHUB check + SDMA0 self-test
 	void runSdma1Idle();   // task 026 answer 5 R-CG1: SDMA1 queue 0 resumed empty -> RLC sees both SDMA engines idle
 	void runGfxCg();       // task 026 answer 5 R-CG2: GFX CGCG / CGLS / MGCG in RLC safe mode (-rdna3-nocg skips)
@@ -435,6 +452,7 @@ private:
 	bool smuPinOk_ = false;               // R-a pins both OK: Stage E may run (fail closed)
 	const char *smuPinWhy_ = "not run";
 	uint32_t smuPinBits_ = 0, uclkPinMhz_ = 0, fclkPinMhz_ = 0, pcieGen_ = 0, pcieLanes_ = 0;
+	bool pcieFreezeFailed_ = false;       // an OverridePcieParameters message failed: Stage E not allowed
 	uint32_t smuMetricsCalls_ = 0;
 	bool rlcBootloadDone_ = false;
 

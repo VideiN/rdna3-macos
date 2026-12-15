@@ -385,6 +385,8 @@ void RDNA3Graphics::runUserVm()
 	} else {
 		err = uvmInit(d);
 	}
+	if (!err && pciLinkDead())
+		err = "PCIe link lost";
 	if (!err)
 		uvmOk_ = true;
 	dBool(d, "ok", uvmOk_);
@@ -652,6 +654,8 @@ bool RDNA3Graphics::poolZero(uint64_t off, uint32_t len)
 		LOG("POOL WRITE REFUSED: off 0x%llx len 0x%x (%s)", off, len, cplayout::winStatusName(ws));
 		return false;
 	}
+	if (!pciLinkCheck())   // task 046: len is at most one 64 KiB granule
+		return false;
 	volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(bar0_.map->getVirtualAddress() + off);
 	for (uint32_t i = 0; i < len / 8; i++)
 		p[i] = 0;
@@ -722,6 +726,8 @@ uint64_t RDNA3Graphics::readFenceBar0(uint64_t off) const
 
 uint64_t RDNA3Graphics::readQueueFence(uint32_t qi)   // gpuLock_ held
 {
+	if (pciLinkDead())   // task 046: nothing more ever retires
+		return 0;
 	if (fenceBar0Ok_) {
 		const uint64_t f = readFenceBar0(uq_[qi].fenceOff);
 		if (gpuvm::fencePlausible(f, gSeq_))
@@ -734,7 +740,7 @@ uint64_t RDNA3Graphics::readQueueFence(uint32_t qi)   // gpuLock_ held
 	readVramIndirect(uq_[qi].fenceOff + 4, &hi2, 4);
 	if (hi2 != v[1])   // the low half wrapped between the reads: read it again under the new high half
 		readVramIndirect(uq_[qi].fenceOff, &v[0], 4);
-	return (uint64_t)hi2 << 32 | v[0];
+	return pciLinkDead() ? 0 : ((uint64_t)hi2 << 32 | v[0]);
 }
 
 uint64_t RDNA3Graphics::uvmRetiredLocked()
@@ -929,6 +935,10 @@ IOReturn RDNA3Graphics::uvmMapCommon(uint32_t h, uint64_t va, uint64_t size, boo
 		IOLockUnlock(gpuLock_);
 		return kIOReturnNotReady;
 	}
+	if (!pciLinkCheck()) {   // task 046: page tables are BAR0 writes
+		IOLockUnlock(gpuLock_);
+		return kIOReturnNotResponding;
+	}
 	VmEnv e{this, &ptShadow_, uvmVramPhysBase_ + gpuvm::kPtPoolLo,
 	        reinterpret_cast<uint8_t *>(bar0_.map->getVirtualAddress() + gpuvm::kPtPoolLo), uvmPtEv_, gSeq_,
 	        uvmRetiredLocked(), ptTableThunk};
@@ -1018,6 +1028,10 @@ IOReturn RDNA3Graphics::uvmUnmapPiece(uint32_t h, uint64_t va, uint64_t size)
 		IOLockUnlock(gpuLock_);
 		return kIOReturnNotReady;
 	}
+	if (!pciLinkCheck()) {
+		IOLockUnlock(gpuLock_);
+		return kIOReturnNotResponding;
+	}
 	VmEnv e{this, &ptShadow_, uvmVramPhysBase_ + gpuvm::kPtPoolLo,
 	        reinterpret_cast<uint8_t *>(bar0_.map->getVirtualAddress() + gpuvm::kPtPoolLo), uvmPtEv_, gSeq_,
 	        uvmRetiredLocked(), ptTableThunk};
@@ -1037,15 +1051,19 @@ bool RDNA3Graphics::uvmCtxFree(uint32_t h, uint64_t lastSeq)
 {
 	if (!h || h > kMaxVmCtx || !vmCtx_ || !gpuLock_)
 		return true;
+	if (!pciLinkCheck()) {   // task 046: never idle again; the context and its memory stay, as after a timeout
+		uvmCtxRetired_++;
+		return false;
+	}
 	int waited = 0;
-	for (; waited < 2000 && uvmRetired() < lastSeq; waited++)
+	for (; waited < 2000 && uvmRetired() < lastSeq && !pciLinkDead(); waited++)
 		IOSleep(1);
 	const uint64_t done = uvmRetired();
 	IOLockLock(gpuLock_);
 	vmt::Ctx &c = vmCtx_[h - 1];
 	LOG("uvm: context %u closed: hw VMID %u, last submission %llu, GPU at %llu after %d ms%s", h, c.hw, lastSeq, done,
 	    waited, done < lastSeq ? " - NOT IDLE: tables kept, context retired for this boot" : "");
-	if (done < lastSeq) {
+	if (done < lastSeq || pciLinkDead()) {
 		uvmCtxRetired_++;
 		IOLockUnlock(gpuLock_);
 		return false;
@@ -1129,6 +1147,7 @@ IOReturn RDNA3Graphics::uvmSubmit(uint32_t h, bool gfx, const gpuvm::Ib *ibs, ui
 		IOLockUnlock(gpuLock_);
 		return kIOReturnBadArgument;
 	}
+	// task 046: the flush's register read below also catches a lost link; commit() then writes nothing
 	// answer 018 item 5: client writes to VRAM BOs (BAR0, WC) out of the CPU and through the HDP before the CP reads
 	// the IB; GTT BOs are snooped (mfence orders them)
 	__asm__ volatile("mfence" ::: "memory");
@@ -1360,6 +1379,8 @@ void RDNA3Graphics::runHiVram()
 		uvmHiPoolHi_ = hi;
 		hiOk_ = true;
 		err = hiSelfTest(d);
+		if (!err && pciLinkDead())
+			err = "PCIe link lost";
 		if (err) {
 			hiOk_ = false;
 			uvmHiPoolHi_ = gpuvm::kHiVramLo;
@@ -1422,14 +1443,20 @@ void RDNA3Graphics::runFbSlice()
 			st = "refused";
 		} else {
 			volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(bar0_.map->getVirtualAddress() + gpuvm::kFbLo);
-			for (uint64_t i = 0; i < gpuvm::kFbSize / 8; i++)
+			bool alive = true;
+			for (uint64_t i = 0; i < gpuvm::kFbSize / 8 && alive; i++) {
+				if (i % 8192 == 0 && !(alive = pciLinkCheck()))   // task 046: every 64 KiB
+					break;
 				p[i] = 0;
+			}
 			storeFence();
-			pci_->setProperty("rdna3-fb-phys", bar0_.phys + gpuvm::kFbLo, 64);
-			pci_->setProperty("rdna3-fb-offset", gpuvm::kFbLo, 64);
-			pci_->setProperty("rdna3-fb-size", gpuvm::kFbSize, 64);
-			fbOk_ = true;
-			st = "published";
+			if (alive) {
+				pci_->setProperty("rdna3-fb-phys", bar0_.phys + gpuvm::kFbLo, 64);
+				pci_->setProperty("rdna3-fb-offset", gpuvm::kFbLo, 64);
+				pci_->setProperty("rdna3-fb-size", gpuvm::kFbSize, 64);
+				fbOk_ = true;
+			}
+			st = alive ? "published" : "pcie-link-lost";
 		}
 	}
 	if (OSDictionary *d = OSDictionary::withCapacity(4)) {
@@ -1445,6 +1472,8 @@ void RDNA3Graphics::runFbSlice()
 
 IOReturn RDNA3Graphics::uvmFbRead(uint64_t off, uint64_t len, IOMemoryDescriptor *dst)
 {
+	if (pciLinkDead())
+		return kIOReturnNotResponding;
 	if (!fbOk_ || !bar0_.map || !dst || !gpuvm::fbReadCheck(off, len, gpuvm::kFbSize) || dst->getLength() < len)
 		return kIOReturnBadArgument;
 	const void *src = reinterpret_cast<const void *>(bar0_.map->getVirtualAddress() + gpuvm::kFbLo + off);

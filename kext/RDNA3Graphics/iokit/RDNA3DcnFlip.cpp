@@ -139,7 +139,7 @@ IOReturn RDNA3Graphics::dcnFlipPrimeB(rdna3_flip_req *q)
 		return kIOReturnNotReady;
 	IOLockLock(flipLock_);
 	IOReturn r = kIOReturnNotReady;
-	if (flipLive_ && scanLive_ && bar0_.map) {
+	if (flipLive_ && scanLive_ && bar0_.map && pciLinkCheck()) {
 		rdna3_flip_req s = *q;
 		s.action = RDNA3_FLIP_QUERY;
 		dcnflip::request(makeIo(), flipRegs_, &flip_, &s);

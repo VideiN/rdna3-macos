@@ -155,22 +155,24 @@ bool RDNA3Graphics::start(IOService *provider)
 	putNumber(this, "RDNA3Bar5Size", bar5_.size, 64);
 
 	if (mmio_ && mmioIdxLock_) {
+		setProperty("RDNA3LinkDead", false);
+		// task 046: every stage starts with a link check; a dead link skips all that is left, with no further write
 		runDiscovery();
 		runHwProbe();   // read-only snapshot before the first GPU write
-		runPsp13();     // sOS (bootloader), or detect an already-alive sOS
-		runPspKm();     // KM ring -> LOAD_TOC -> LOAD_IP_FW(SMC) -> SETUP_TMR (skipped / read-only if already alive)
-		runSmu13();     // check_fw_status -> GetDriverIfVersion -> GetSmuVersion
-		runIh6();       // MSI event source + IH 6.0 ring 0 (VRAM, MC_SPACE 4) if the MMHUB aperture covers it
-		runPspAutoload();  // non-PSP FW -> AUTOLOAD_RLC -> wait for RLC bootload -> RDNA3PostProbe
-		runSdma6();        // GFXHUB VMID0 aperture check -> SDMA0 queue 0 -> NOP+FENCE, COPY+FENCE+TRAP self-test
-		runSdma1Idle();    // task 026 answer 5 R-CG1: SDMA1 resumed empty, RLC_RLCS_SDMA_INT_STAT == 0x3
-		runCp11();         // RS64 CP + doorbells + MES 11 + KIQ / KCQ / KGQ ring tests
-		runUserVm();       // GFXHUB VMIDs 1..7, PT / BO pools, KCQ0 / KGQ0 handed to the N48N user client
-		runGfxCg();        // task 026 answer 5 R-CG2: GFX clock gating (GC idle after CP / MES / user VM init)
-		runHiVram();       // task 044: VRAM above BAR0, after the clock gating SDMA0 will live with (-rdna3-nohivram: off)
-		runSmuPin();       // task 026 Stage R: UCLK / FCLK hard min = max, PCIe freeze (Stage E needs it)
-		runVcn();          // task 031: opt-in -rdna3-vcn: MMHUB user VM + VCN0 (default: RDNA3Vcn4 "disabled", 0 access)
-		runDcn32();        // task 023: DCN 3.2 survey (read-only) -> VBIOS -> DMUB -> HPD / AUX / DDC
+		if (linkGate("Psp13")) runPsp13();                  // sOS (bootloader), or detect an already-alive sOS
+		if (linkGate("PspKm")) runPspKm();                  // KM ring -> LOAD_TOC -> LOAD_IP_FW(SMC) -> SETUP_TMR (skipped / read-only if already alive)
+		if (linkGate("Smu13")) runSmu13();                  // check_fw_status -> GetDriverIfVersion -> GetSmuVersion
+		if (linkGate("Ih6")) runIh6();                      // MSI event source + IH 6.0 ring 0 (VRAM, MC_SPACE 4) if the MMHUB aperture covers it
+		if (linkGate("PspAutoload")) runPspAutoload();      // non-PSP FW -> AUTOLOAD_RLC -> wait for RLC bootload -> RDNA3PostProbe
+		if (linkGate("Sdma6")) runSdma6();                  // GFXHUB VMID0 aperture check -> SDMA0 queue 0 -> NOP+FENCE, COPY+FENCE+TRAP self-test
+		if (linkGate("Sdma1Idle")) runSdma1Idle();          // task 026 answer 5 R-CG1: SDMA1 resumed empty, RLC_RLCS_SDMA_INT_STAT == 0x3
+		if (linkGate("Cp11")) runCp11();                    // RS64 CP + doorbells + MES 11 + KIQ / KCQ / KGQ ring tests
+		if (linkGate("UserVm")) runUserVm();                // GFXHUB VMIDs 1..7, PT / BO pools, KCQ0 / KGQ0 handed to the N48N user client
+		if (linkGate("GfxCg")) runGfxCg();                  // task 026 answer 5 R-CG2: GFX clock gating (GC idle after CP / MES / user VM init)
+		if (linkGate("HiVram")) runHiVram();                // task 044: VRAM above BAR0, after the clock gating SDMA0 will live with (-rdna3-nohivram: off)
+		if (linkGate("SmuPin")) runSmuPin();                // task 026 Stage R: UCLK / FCLK hard min = max (Stage E needs it)
+		if (linkGate("Vcn")) runVcn();                      // task 031: opt-in -rdna3-vcn: MMHUB user VM + VCN0 (default: RDNA3Vcn4 "disabled", 0 access)
+		if (linkGate("Dcn32")) runDcn32();                  // task 023: DCN 3.2 survey (read-only) -> VBIOS -> DMUB -> HPD / AUX / DDC
 	} else {
 		LOG("BAR5 not mapped (or no lock); skipping register access");
 	}
@@ -187,6 +189,10 @@ bool RDNA3Graphics::start(IOService *provider)
 		LOG("pm: registered (2 states), changePowerStateTo(1) = 0x%x, current %u", pr, (unsigned)getPowerState());
 	}
 	registerService();
+	if (!linkGate("FbSlice / AccelClaim")) {   // task 046: no framebuffer, no accelerator on a dead GPU
+		LOG("start done: PCIe link lost");
+		return true;
+	}
 	runFbSlice();      // before the claim: PhxAMDFB (NMX_FB) reads rdna3-fb-* when NMXAccel publishes its nub
 	runAccelClaim();   // after our own registration: NMXAccel attaches only to a fully initialized GPU
 	LOG("start done");
@@ -202,6 +208,7 @@ IOReturn RDNA3Graphics::setPowerState(unsigned long state, IOService *)
 void RDNA3Graphics::systemWillShutdown(IOOptionBits specifier)
 {
 	LOG("systemWillShutdown 0x%x", (unsigned)specifier);
+	pciLinkAlive();   // task 046: dead -> the teardown below only drains timers, every register access is refused
 	dcnScanoutOff(specifier == kIOMessageSystemWillRestart ? "restart" : "shutdown");
 	IOService::systemWillShutdown(specifier);
 }
@@ -209,6 +216,8 @@ void RDNA3Graphics::systemWillShutdown(IOOptionBits specifier)
 void RDNA3Graphics::stop(IOService *provider)
 {
 	LOG("stop");
+	if (mmio_)
+		pciLinkAlive();   // task 046: as in systemWillShutdown
 	dcnStop();
 	if (accelClaimed_ && pci_) {
 		pci_->removeProperty("nmxgpu-claimed");
@@ -426,14 +435,36 @@ void RDNA3Graphics::unmapBars()
 	}
 }
 
+namespace {
+struct MmioBus {
+	volatile uint32_t *p;
+	uint32_t rd(uint32_t dw)
+	{
+		const uint32_t v = p[dw];
+		OSSynchronizeIO();
+		return v;
+	}
+	void wr(uint32_t dw, uint32_t v)
+	{
+		p[dw] = v;
+		OSSynchronizeIO();
+	}
+};
+// BAR0 bursts are posted writes: one register read per this many bytes bounds what a dying link still gets
+constexpr uint32_t kLinkCheckBytes = 64 * 1024;
+}  // namespace
+
 uint32_t RDNA3Graphics::rreg32(uint32_t dw) const
 {
 	if (!regInRange(dw)) {
 		LOG("rreg32: dword 0x%x out of BAR5 range (0x%llx bytes)", dw, mmioSize_);
 		return 0xFFFFFFFFu;
 	}
-	const uint32_t v = mmio_[dw];
-	OSSynchronizeIO();
+	MmioBus bus{mmio_};
+	bool first = false;
+	const uint32_t v = linkRead(link_, bus, dw, regs::kRccConfigMemsize, &first);
+	if (first)
+		const_cast<RDNA3Graphics *>(this)->linkLost(dw);
 	return v;
 }
 
@@ -443,8 +474,43 @@ void RDNA3Graphics::wreg32(uint32_t dw, uint32_t v)
 		LOG("wreg32: dword 0x%x out of BAR5 range (0x%llx bytes)", dw, mmioSize_);
 		return;
 	}
-	mmio_[dw] = v;
-	OSSynchronizeIO();
+	MmioBus bus{mmio_};
+	linkWrite(link_, bus, dw, v);
+}
+
+// Thread context only (PCI config access). False from the first sign of a lost link on, for good.
+bool RDNA3Graphics::pciLinkAlive()
+{
+	if (pciLinkDead() || !pci_ || !regInRange(regs::kRccConfigMemsize))
+		return false;
+	MmioBus bus{mmio_};
+	bool first = false;
+	const bool alive = linkProbe(link_, bus, pci_->configRead16(kIOPCIConfigVendorID), regs::kPciVendorAmd,
+	                             regs::kRccConfigMemsize, &first);
+	if (first)
+		linkLost(regs::kRccConfigMemsize);
+	return alive;
+}
+
+bool RDNA3Graphics::linkGate(const char *stage)
+{
+	if (pciLinkAlive())
+		return true;
+	LOG("PCIe link lost: %s skipped", stage);
+	return false;
+}
+
+// Once per boot, from the access that saw it (thread context: no register is read in the interrupt filter).
+void RDNA3Graphics::linkLost(uint32_t dw)
+{
+	// user clients get NotReady, no submission, map or fill starts; a fence read of all ones is never taken as retired
+	uvmOk_ = false;
+	fenceBar0Ok_ = false;
+	hiOk_ = false;
+	LOG("FATAL: PCIe link lost (vid=0x%04x reg=0x%x reads 0xffffffff) - aborting GPU access",
+	    pci_ ? pci_->configRead16(kIOPCIConfigVendorID) : 0, dw);
+	setProperty("RDNA3LinkDead", true);
+	putNumber(this, "RDNA3LinkDeadReg", dw, 32);
 }
 
 bool RDNA3Graphics::readVramIndirect(uint64_t pos, uint32_t *buf, uint32_t bytes)
@@ -463,7 +529,7 @@ bool RDNA3Graphics::readVramIndirect(uint64_t pos, uint32_t *buf, uint32_t bytes
 		*buf++ = rreg32(regs::kMmData);
 	}
 	IOLockUnlock(mmioIdxLock_);
-	return true;
+	return !pciLinkDead();
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -619,7 +685,7 @@ bool RDNA3Graphics::rreg32Smn(uint32_t smnByteAddr, uint32_t *out)
 	(void)rreg32(rsmuIndexDw_);         // posting read, as amdgpu_device_indirect_rreg()
 	*out = rreg32(rsmuDataDw_);
 	IOLockUnlock(mmioIdxLock_);
-	return true;
+	return !pciLinkDead();
 }
 
 uint32_t RDNA3Graphics::rreg32Any(uint32_t dw, Path *path)
@@ -849,6 +915,8 @@ void RDNA3Graphics::hdpFlush()
 bool RDNA3Graphics::bar0VramCoherent(uint64_t vramOff, uint32_t *firstBad)
 {
 	constexpr uint32_t kDw = 64;
+	if (!pciLinkCheck())
+		return false;
 	volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(bar0_.map->getVirtualAddress() + vramOff);
 	for (uint32_t i = 0; i < kDw; i++)
 		p[i] = 0x5A000000u ^ (i * 0x01010101u) ^ (uint32_t)vramOff;
@@ -877,10 +945,19 @@ bool RDNA3Graphics::stageFw(const uint8_t *data, uint32_t len)
 		return false;
 	}
 	volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(bar0_.map->getVirtualAddress() + regs::kPspFwBufVramOffset);
-	for (uint32_t i = 0; i < regs::kPspFwBufSize / 4; i++)
+	for (uint32_t i = 0; i < regs::kPspFwBufSize / 4; i++) {
+		if (i % (kLinkCheckBytes / 4) == 0 && !pciLinkCheck()) {
+			stageFailures_++;
+			return false;
+		}
 		p[i] = 0;
+	}
 	const uint32_t full = len / 4;
 	for (uint32_t i = 0; i < full; i++) {
+		if (i % (kLinkCheckBytes / 4) == 0 && !pciLinkCheck()) {
+			stageFailures_++;
+			return false;
+		}
 		uint32_t w;
 		memcpy(&w, data + 4 * i, 4);
 		p[i] = w;
@@ -923,6 +1000,10 @@ bool RDNA3Graphics::stageFw(const uint8_t *data, uint32_t len)
 // TMR span [16 MiB, 64 MiB) are refused first, independently (answer 017 Q5).
 bool RDNA3Graphics::vramWrite(uint64_t off, const void *src, uint32_t len, bool verify)
 {
+	if (pciLinkDead()) {   // task 046; silent: the loss was logged once
+		vramWriteRefused_++;
+		return false;
+	}
 	const int wst = cplayout::checkCpuWrite(off, len, bar0_.map ? bar0_.size : 0);
 	if (!src || wst != cplayout::kWinOk || !bar0_.map || !hdpFlushDw_) {
 		vramWriteRefused_++;
@@ -1490,6 +1571,8 @@ void RDNA3Graphics::irqAction(IOInterruptEventSource *, int)
 // work loop only: classify, then acknowledge everything up to wptr
 void RDNA3Graphics::serviceRing()
 {
+	if (!pciLinkCheck())   // task 046: a dead link reads wptr as all ones
+		return;
 	decodeIvs();
 	const RegIo io = makeIo();
 	const uint32_t n = ih6::ackAll(io, ihRegs_, regs::kIhRingSize, nullptr);
@@ -1938,7 +2021,9 @@ void RDNA3Graphics::runPspAutoload()
 	}
 
 	// Linux order: PSP hw_init (AUTOLOAD_RLC) -> SMU hw_init (smu_smc_hw_setup) -> GFX hw_init (wait for autoload).
-	smuSetupOk_ = runSmuSetup();
+	smuSetupOk_ = linkGate("SmuSetup") && runSmuSetup();
+	if (linkGate("PcieFreeze"))
+		runPcieFreeze();   // task 046: before anything else lets PMFW move LCLK
 
 	// gfx_v11_0_wait_for_rlc_autoload_complete(): CP_STAT == 0 && BOOTLOAD_COMPLETE (read only, Director Q2(a))
 	if (postDwOk_) {
@@ -2628,6 +2713,8 @@ publish:
 
 void RDNA3Graphics::lateProbe(IOTimerEventSource *)
 {
+	if (!linkGate("postprobe+10s"))
+		return;
 	OSDictionary *d = OSDictionary::withCapacity(24), *v = OSDictionary::withCapacity(regs::kPostProbeCount);
 	if (!d || !v) {
 		if (d) d->release();
@@ -2704,7 +2791,7 @@ bool RDNA3Graphics::wreg32Smn(uint32_t smnByteAddr, uint32_t v)
 	(void)rreg32(rsmuDataDw_);
 	IOLockUnlock(mmioIdxLock_);
 	smnWrites_++;
-	return true;
+	return !pciLinkDead();
 }
 
 // WDOORBELL64(): WC barrier + HDP flush (ring / shadow already written through BAR0), 64-bit BAR2 store, sfence.
@@ -2717,7 +2804,9 @@ bool RDNA3Graphics::doorbellWrite(uint32_t byteOff, uint64_t v)
 		return false;
 	}
 	wcFence();
-	hdpFlush();
+	hdpFlush();   // ends with a register read: a lost link is latched here, before the store
+	if (pciLinkDead())
+		return false;
 	volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(bar2_.map->getVirtualAddress() + byteOff);
 	*p = v;
 	__asm__ volatile("sfence" ::: "memory");

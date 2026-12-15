@@ -361,7 +361,8 @@ void RDNA3Graphics::vcnMarkStuck(const char *why)
 uint64_t RDNA3Graphics::readVcnFence()
 {
 	uint32_t lo = 0;
-	readVramIndirect(cplayout::kVcnLo + vcn4::kOffUserFence, &lo, 4);
+	if (!readVramIndirect(cplayout::kVcnLo + vcn4::kOffUserFence, &lo, 4))   // task 046: lost link
+		return 0;
 	uint64_t f = (gSeq_ & ~0xFFFFFFFFull) | lo;
 	if (f > gSeq_)
 		f -= 1ull << 32;

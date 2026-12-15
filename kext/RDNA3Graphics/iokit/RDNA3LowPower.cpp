@@ -274,6 +274,10 @@ void RDNA3Graphics::lpTick(IOTimerEventSource *)
 		IOLockUnlock(lpLock_);
 		return;
 	}
+	if (!pciLinkCheck()) {   // task 046: all ones is no underflow; not re-armed
+		IOLockUnlock(lpLock_);
+		return;
+	}
 	const uint64_t t = nowMs();
 	if (lowpower::tick(lpHooks(), lpRegs_, &lp_, t - lpT0Ms_)) {
 		LOG("lowpower: UNDERFLOW at t+%llu ms (ODM0_OPTC_INPUT_GLOBAL_CONTROL 0x%08x, HUBP0_DCHUBP_CNTL 0x%08x) -> "

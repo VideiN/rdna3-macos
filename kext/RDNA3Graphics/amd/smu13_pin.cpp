@@ -28,14 +28,16 @@ int parsePcie(const uint8_t *combo, uint32_t len, PcieLevels *out)
 	out->formatRev = combo[kPpFormatRevOff];
 	out->tableRev = combo[kPpTableRevOff];
 	out->tableSize = le16(combo + kPpTableSizeOff);
-	if (out->formatRev != kPpFormatRev || out->tableRev != kPpTableRev || out->tableSize != kPpSmcPptableOff)
+	const bool known = (out->formatRev == kPpFormatRev && out->tableRev == kPpTableRev) ||
+	                   (out->formatRev == kPpFormatRevB && out->tableRev == kPpTableRevB);
+	if (!known || out->tableSize != kPpSmcPptableOff)
 		return out->status = kPcieErrHeader;
 	for (unsigned l = 0; l < kNumLinkLevels; l++) {
 		const uint8_t g = combo[kPpPcieGenOff + l], w = combo[kPpPcieLaneOff + l];
 		const uint16_t f = le16(combo + kPpLclkOff + 2 * l);
 		if (!g && !w && !f)
 			continue;   // Linux: an absent level
-		if (g > 3 || w < 1 || w > 6)
+		if (g > 3 || w < 1 || w > 6 || !f || f > kLclkMaxMhz)
 			return out->status = kPcieErrValue;
 		out->gen[out->n] = g;
 		out->lanes[out->n] = w;
@@ -51,6 +53,12 @@ int parsePcie(const uint8_t *combo, uint32_t len, PcieLevels *out)
 }
 
 namespace {
+bool mailboxOk(const RegIo &io, const Mailbox &mb)
+{
+	return io.valid() && mb.msgDw && mb.argDw && mb.respDw && !isDalDword(mb.msgDw) && !isDalDword(mb.argDw) &&
+	       !isDalDword(mb.respDw);
+}
+
 bool send(const RegIo &io, const Mailbox &mb, uint32_t t, PinResult *res, uint32_t msg, uint32_t param, MsgResult *r)
 {
 	res->messages++;
@@ -100,26 +108,37 @@ int runPin(const RegIo &io, const Mailbox &mb, const PinPlan &plan, PinResult *r
 	if (!res)
 		return kPinErrArgs;
 	*res = PinResult{};
-	if (!io.valid() || !mb.msgDw || !mb.argDw || !mb.respDw || isDalDword(mb.msgDw) || isDalDword(mb.argDw) ||
-	    isDalDword(mb.respDw) ||
-	    (plan.pcie && (plan.levels.status != kPcieOk || !plan.levels.n || plan.levels.n > kNumLinkLevels))) {
+	if (!mailboxOk(io, mb)) {
 		res->why = "arguments";
 		return res->status = kPinErrArgs;
 	}
 	const uint32_t t = plan.timeoutUs ? plan.timeoutUs : kDefaultTimeoutUs;
 	if (!pinClock(io, mb, t, res, kClkUclk, &res->uclk) || !pinClock(io, mb, t, res, kClkFclk, &res->fclk))
 		return res->status;
-	if (plan.pcie) {
-		for (unsigned l = 0; l < plan.levels.n; l++) {
-			res->pcieArg[l] = pcieArg(l, plan.levels.freezeGen, plan.levels.freezeLanes);
-			res->pcieN = l + 1;
-			if (!send(io, mb, t, res, kMsgOverridePcieParameters, res->pcieArg[l], &res->pcieR[l])) {
-				res->why = "OverridePcieParameters failed";
-				return res->status;
-			}
-		}
-		res->pcieSent = true;
+	return res->status = kPinOk;
+}
+
+int freezePcie(const RegIo &io, const Mailbox &mb, const PcieLevels &levels, uint32_t timeoutUs, PcieFreeze *res)
+{
+	if (!res)
+		return kPinErrArgs;
+	*res = PcieFreeze{};
+	if (!mailboxOk(io, mb) || levels.status != kPcieOk || !levels.n || levels.n > kNumLinkLevels) {
+		res->why = "arguments";
+		return res->status = kPinErrArgs;
 	}
+	for (unsigned l = 0; l < levels.n; l++) {
+		res->arg[l] = pcieArg(l, levels.freezeGen, levels.freezeLanes);
+		res->n = l + 1;
+		const int s = sendPinMsg(io, mb, kMsgOverridePcieParameters, res->arg[l], timeoutUs ? timeoutUs : kDefaultTimeoutUs,
+		                         &res->r[l]);
+		res->writes += res->r[l].writes;
+		if (s != kOk) {
+			res->why = "OverridePcieParameters failed";
+			return res->status = kPinErrMsg;
+		}
+	}
+	res->sent = true;
 	return res->status = kPinOk;
 }
 

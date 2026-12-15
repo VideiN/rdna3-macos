@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // RDNA3Graphics — task 026 Stage R (answer 026-3): the SMU side of a lit display, and its telemetry.
-//   runSmuPin()  R-a UCLK / FCLK hard minimum = top DPM level, R-b every LCLK level frozen to one (gen, lanes), on every
-//                boot whose SMU setup succeeded (-rdna3-nosmupin skips it). Stage E runs only when R-a answered OK
-//                (smuPinOk_; RDNA3Dcn32.cpp falls back to Stage D otherwise). Published as RDNA3SmuPin.
+//   runPcieFreeze()  R-b every LCLK level frozen to one (gen, lanes), right after the SMU setup (task 046), on every
+//                boot whose SMU setup succeeded (-rdna3-nopciefreeze skips it). Published as RDNA3PcieFreeze.
+//   runSmuPin()  R-a UCLK / FCLK hard minimum = top DPM level (-rdna3-nosmupin skips it). Stage E runs only when R-a
+//                answered OK (smuPinOk_; RDNA3Dcn32.cpp falls back to Stage D otherwise). Published as RDNA3SmuPin.
 //   smuMetrics() selector 97 (R-f): one TransferTableSmu2Dram(TABLE_SMU_METRICS) into the driver table, the raw
 //                SmuMetrics_t, PCI PMCSR / IOPM states, the pins and the scanout status; logged to serial per call.
 // Main MP1 mailbox only (smu13::isPinAllowed; the DAL mailbox is refused by runPin). See amd/smu13_pin.hpp.
@@ -72,6 +73,80 @@ uint64_t monoUsNow()
 }
 }  // namespace
 
+// Task 046: called by runPspAutoload right after runSmuSetup (EnableAllSmuFeatures), while the driver table still holds
+// the COMBO_PPTABLE and before any engine starts, so PMFW cannot retrain the link (a riser) during the bring-up.
+void RDNA3Graphics::runPcieFreeze()
+{
+	smu13::PcieLevels lv{};
+	smu13::PcieFreeze f{};
+	uint8_t *combo = nullptr;
+	bool read = false;
+	const char *why;
+	pcieFreezeFailed_ = false;
+	if (bootArg("-rdna3-nopciefreeze")) {
+		why = "skipped (boot-arg -rdna3-nopciefreeze)";
+	} else if (!smuSetupOk_ || !smuMbOk_ || !smuLock_) {
+		why = "skipped: SMU setup not ok in this boot";
+	} else if (!(combo = static_cast<uint8_t *>(IOMalloc(smu13::kPpReadBytes)))) {
+		why = "out of memory";
+	} else {
+		read = readVramIndirect(regs::kSmuDriverTableVramOffset, reinterpret_cast<uint32_t *>(combo), smu13::kPpReadBytes);
+		smu13::parsePcie(read ? combo : nullptr, read ? smu13::kPpReadBytes : 0, &lv);
+		if (lv.status != smu13::kPcieOk) {
+			why = "not sent: PPTable PCIe levels did not parse";
+		} else {
+			const RegIo io = makeIo();
+			IOLockLock(smuLock_);
+			smu13::freezePcie(io, smuMb_, lv, smu13::kDefaultTimeoutUs, &f);
+			IOLockUnlock(smuLock_);
+			pcieFreezeFailed_ = !f.sent;
+			why = f.sent ? "ok" : (f.why ? f.why : smu13::pinStatusName(f.status));
+			if (f.sent) {
+				smuPinBits_ |= RDNA3_SMU_PIN_PCIE;
+				pcieGen_ = lv.freezeGen;
+				pcieLanes_ = lv.freezeLanes;
+			}
+		}
+	}
+	LOG("pciefreeze: PPTable fmt %u rev %u size %u: %s, %u LCLK levels (gen/lanes/MHz %u/%u/%u %u/%u/%u %u/%u/%u)",
+	    lv.formatRev, lv.tableRev, lv.tableSize, read ? smu13::pcieStatusName(lv.status) : "not read", lv.n, lv.gen[0],
+	    lv.lanes[0], lv.lclk[0], lv.gen[1], lv.lanes[1], lv.lclk[1], lv.gen[2], lv.lanes[2], lv.lclk[2]);
+	OSDictionary *d = OSDictionary::withCapacity(16);
+	OSArray *msgs = OSArray::withCapacity(smu13::kMaxPcieMsgs);
+	for (unsigned l = 0; l < f.n; l++) {
+		if (msgs)
+			pMsg(msgs, "OverridePcieParameters", smu13::kMsgOverridePcieParameters, f.arg[l], f.r[l]);
+		LOG("pciefreeze: OverridePcieParameters level %u arg 0x%08x -> %s resp 0x%x", l, f.arg[l],
+		    smu13::statusName(f.r[l].status), f.r[l].resp);
+	}
+	LOG("pciefreeze done: %s, every level -> gen %u lanes %u", why, pcieGen_, pcieLanes_);
+	if (d) {
+		pBool(d, "sent", f.sent);
+		pStr(d, "why", why);
+		pBool(d, "pptable_read", read);
+		pStr(d, "parse", read ? smu13::pcieStatusName(lv.status) : "not-read");
+		pNum(d, "pptable_format_rev", lv.formatRev);
+		pNum(d, "pptable_table_rev", lv.tableRev);
+		pNum(d, "pptable_table_size", lv.tableSize);
+		pNum(d, "levels", lv.n);
+		pNum(d, "freeze_gen", pcieGen_);
+		pNum(d, "freeze_lanes", pcieLanes_);
+		for (unsigned l = 0; l < smu13::kNumLinkLevels; l++) {   // gen << 24 | lanes << 16 | LCLK MHz
+			char k[16];
+			snprintf(k, sizeof(k), "level%u", l);
+			pHex(d, k, (static_cast<uint32_t>(lv.gen[l]) << 24) | (static_cast<uint32_t>(lv.lanes[l]) << 16) | lv.lclk[l]);
+		}
+		if (msgs)
+			d->setObject("messages_log", msgs);
+		setProperty("RDNA3PcieFreeze", d);
+		d->release();
+	}
+	if (msgs)
+		msgs->release();
+	if (combo)
+		IOFree(combo, smu13::kPpReadBytes);
+}
+
 void RDNA3Graphics::runSmuPin()
 {
 	OSDictionary *d = OSDictionary::withCapacity(24);
@@ -84,32 +159,29 @@ void RDNA3Graphics::runSmuPin()
 	}
 	smu13::PinPlan plan{};
 	smu13::PinResult *r = static_cast<smu13::PinResult *>(IOMalloc(sizeof(smu13::PinResult)));
-	uint8_t *combo = static_cast<uint8_t *>(IOMalloc(smu13::kPpReadBytes));
-	bool comboRead = false;
 	smuPinOk_ = false;
-	smuPinBits_ = 0;
+	smuPinBits_ &= RDNA3_SMU_PIN_PCIE;   // set by runPcieFreeze
 	if (r)
 		*r = smu13::PinResult{};
-	if (!r || !combo) {
+	if (!r) {
 		smuPinWhy_ = "out of memory";
 	} else if (bootArg("-rdna3-nosmupin")) {
 		smuPinWhy_ = "skipped (boot-arg -rdna3-nosmupin): Stage E will not run";
-		smuPinBits_ = RDNA3_SMU_PIN_SKIPPED;
+		smuPinBits_ |= RDNA3_SMU_PIN_SKIPPED;
 	} else if (!smuSetupOk_ || !smuMbOk_ || !smuLock_) {
 		smuPinWhy_ = "skipped: SMU setup not ok in this boot: Stage E will not run";
 	} else {
-		comboRead = readVramIndirect(regs::kSmuDriverTableVramOffset, reinterpret_cast<uint32_t *>(combo),
-		                             smu13::kPpReadBytes);
-		smu13::parsePcie(comboRead ? combo : nullptr, comboRead ? smu13::kPpReadBytes : 0, &plan.levels);
-		plan.pcie = plan.levels.status == smu13::kPcieOk;
 		plan.timeoutUs = smu13::kDefaultTimeoutUs;
 		const RegIo io = makeIo();
 		IOLockLock(smuLock_);
 		smu13::runPin(io, smuMb_, plan, r);
 		IOLockUnlock(smuLock_);
-		smuPinOk_ = smu13::pinAllowsScanout(*r);
-		smuPinWhy_ = smuPinOk_ ? (r->pcieSent ? "ok" : "ok (R-b not sent: PPTable PCIe levels did not parse)")
-		                       : (r->why ? r->why : smu13::pinStatusName(r->status));
+		// a failed R-b message still blocks Stage E (SMU error = stop rule); "not sent" does not
+		smuPinOk_ = smu13::pinAllowsScanout(*r) && !pcieFreezeFailed_;
+		smuPinWhy_ = smuPinOk_ ? ((smuPinBits_ & RDNA3_SMU_PIN_PCIE) ? "ok" : "ok (PCIe freeze not sent, see RDNA3PcieFreeze)")
+		             : r->why   ? r->why
+		             : pcieFreezeFailed_ ? "OverridePcieParameters failed"
+		                                 : smu13::pinStatusName(r->status);
 		if (r->uclk.ok) {
 			smuPinBits_ |= RDNA3_SMU_PIN_UCLK;
 			uclkPinMhz_ = r->uclk.maxMhz;
@@ -117,11 +189,6 @@ void RDNA3Graphics::runSmuPin()
 		if (r->fclk.ok) {
 			smuPinBits_ |= RDNA3_SMU_PIN_FCLK;
 			fclkPinMhz_ = r->fclk.maxMhz;
-		}
-		if (r->pcieSent) {
-			smuPinBits_ |= RDNA3_SMU_PIN_PCIE;
-			pcieGen_ = plan.levels.freezeGen;
-			pcieLanes_ = plan.levels.freezeLanes;
 		}
 		static const char *const kClk[2] = {"UCLK", "FCLK"};
 		const smu13::ClkPin *cp[2] = {&r->uclk, &r->fclk};
@@ -138,18 +205,6 @@ void RDNA3Graphics::runSmuPin()
 			    c.levels, c.maxMhz, c.ok ? "= top" : "NOT SET", smu13::statusName(c.count.status),
 			    smu13::statusName(c.top.status), smu13::statusName(c.set.status), c.set.resp);
 		}
-		for (unsigned l = 0; l < r->pcieN; l++) {
-			pMsg(msgs, "OverridePcieParameters", smu13::kMsgOverridePcieParameters, r->pcieArg[l], r->pcieR[l]);
-			LOG("smupin: OverridePcieParameters level %u arg 0x%08x -> %s resp 0x%x", l, r->pcieArg[l],
-			    smu13::statusName(r->pcieR[l].status), r->pcieR[l].resp);
-		}
-		LOG("smupin: PPTable fmt %u rev %u size %u: %s, %u LCLK levels (gen/lanes/MHz %u/%u/%u %u/%u/%u %u/%u/%u) -> "
-		    "freeze gen %u lanes %u (%s)",
-		    plan.levels.formatRev, plan.levels.tableRev, plan.levels.tableSize,
-		    smu13::pcieStatusName(plan.levels.status), plan.levels.n, plan.levels.gen[0], plan.levels.lanes[0],
-		    plan.levels.lclk[0], plan.levels.gen[1], plan.levels.lanes[1], plan.levels.lclk[1], plan.levels.gen[2],
-		    plan.levels.lanes[2], plan.levels.lclk[2], plan.levels.freezeGen, plan.levels.freezeLanes,
-		    r->pcieSent ? "sent" : "not sent");
 	}
 	pBool(d, "ok", smuPinOk_);
 	pStr(d, "why", smuPinWhy_);
@@ -161,21 +216,12 @@ void RDNA3Graphics::runSmuPin()
 		pStr(d, "status", smu13::pinStatusName(r->status));
 		pNum(d, "uclk_levels", r->uclk.levels);
 		pNum(d, "fclk_levels", r->fclk.levels);
-		pBool(d, "pcie_sent", r->pcieSent);
 		pNum(d, "messages", r->messages);
 		pNum(d, "mailbox_writes", r->writes);
 	}
-	pBool(d, "pptable_read", comboRead);
-	pStr(d, "pcie_parse", smu13::pcieStatusName(plan.levels.status));
-	pNum(d, "pcie_levels", plan.levels.n);
-	pNum(d, "pcie_freeze_gen", plan.levels.freezeGen);
-	pNum(d, "pcie_freeze_lanes", plan.levels.freezeLanes);
-	for (unsigned l = 0; l < smu13::kNumLinkLevels; l++) {
-		char k[24];
-		snprintf(k, sizeof(k), "pcie_level%u", l);
-		pHex(d, k, (static_cast<uint32_t>(plan.levels.gen[l]) << 24) | (static_cast<uint32_t>(plan.levels.lanes[l]) << 16) |
-		               plan.levels.lclk[l]);
-	}
+	pBool(d, "pcie_sent", (smuPinBits_ & RDNA3_SMU_PIN_PCIE) != 0);
+	pNum(d, "pcie_freeze_gen", pcieGen_);
+	pNum(d, "pcie_freeze_lanes", pcieLanes_);
 	d->setObject("messages_log", msgs);
 	setProperty("RDNA3SmuPin", d);
 	LOG("smupin done: %s (Stage E %s), UCLK %u MHz, FCLK %u MHz, PCIe gen %u lanes %u, bits 0x%x", smuPinWhy_,
@@ -184,14 +230,14 @@ void RDNA3Graphics::runSmuPin()
 	d->release();
 	if (r)
 		IOFree(r, sizeof(smu13::PinResult));
-	if (combo)
-		IOFree(combo, smu13::kPpReadBytes);
 }
 
 IOReturn RDNA3Graphics::smuMetrics(struct rdna3_smu_sample *out)
 {
 	if (!out)
 		return kIOReturnBadArgument;
+	if (!pciLinkAlive())   // task 046: an error, not a sample, so the guard stops the VM
+		return kIOReturnNotResponding;
 	memset(out, 0, sizeof(*out));
 	out->version = RDNA3_SMU_SAMPLE_VERSION;
 	out->uptime_us = monoUsNow();

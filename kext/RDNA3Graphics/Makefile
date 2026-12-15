@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.16.0
+VERSION  = 0.16.1
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -96,6 +96,11 @@ SMU_SRCS = tools/test_smu.cpp amd/smu13.cpp amd/smu13_setup.cpp amd/smu13_pin.cp
 $(BUILD)/test_smu: $(SMU_SRCS) tools/test_smu_pin.inc tools/test_smu_dal.inc amd/smu13_dal.hpp amd/smu13.hpp amd/smu13_setup.hpp amd/smu13_pin.hpp amd/n48n_abi.h amd/hwio.hpp
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(SMU_SRCS) -o $@
+# task 046: the PCIe dead-link latch
+LINK_SRCS = tools/test_link.cpp amd/smu13.cpp amd/smu13_pin.cpp
+$(BUILD)/test_link: $(LINK_SRCS) amd/link_guard.hpp amd/smu13.hpp amd/smu13_pin.hpp amd/vram_write.hpp amd/hwio.hpp
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(HOSTFLAGS) $(LINK_SRCS) -o $@
 SDMA_SRCS = tools/test_sdma.cpp amd/sdma6.cpp amd/gfxhub3.cpp amd/psp_ucode.cpp
 $(BUILD)/test_sdma: $(SDMA_SRCS) amd/sdma6.hpp amd/gfxhub3.hpp amd/navi31_regs.hpp amd/psp_ucode.hpp amd/hwio.hpp
 	@mkdir -p $(BUILD)
@@ -247,11 +252,12 @@ metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosur
     $(BUILD)/rdna3_fishbowl_bench $(BUILD)/rdna3_cgcanvas_bench $(BUILD)/rdna3_pass_hazard_test
 .PHONY: msl_test mtl_probe metal_tests
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma $(BUILD)/test_cg \
-      $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover $(BUILD)/test_vcn
+      $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover $(BUILD)/test_vcn $(BUILD)/test_link
 	python3 tools/check_infoplist.py Info.plist
 	./$(BUILD)/test_psp $(SOS_BIN) $(SMU_BIN)
 	./$(BUILD)/test_gfx $(FW)
 	./$(BUILD)/test_smu
+	./$(BUILD)/test_link
 	./$(BUILD)/test_sdma
 	./$(BUILD)/test_cg $(GC_OFFSET_H)
 	./$(BUILD)/test_cp $(FW)

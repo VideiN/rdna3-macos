@@ -101,33 +101,100 @@ static void test_pcie_parse()
 	CHECK(parsePcie(c.data(), kPpLclkOff, &l) == kPcieErrArgs);
 	CHECK(parsePcie(nullptr, kPpReadBytes, &l) == kPcieErrArgs);
 	CHECK(parsePcie(c.data(), kPpReadBytes, nullptr) == kPcieErrArgs);
+	// LCLK outside 1..kLclkMaxMhz on a present level: the offsets would be wrong
+	const uint16_t f0[3] = {300, 0, 619}, fh[3] = {300, 400, 2001};
+	c = makeCombo(g, w, f0);
+	CHECK(parsePcie(c.data(), (uint32_t)c.size(), &l) == kPcieErrValue);
+	c = makeCombo(g, w, fh);
+	CHECK(parsePcie(c.data(), (uint32_t)c.size(), &l) == kPcieErrValue);
 	CHECK(std::strcmp(pcieStatusName(kPcieErrHeader), "not-the-smu13.0.0-pptable-layout") == 0);
 }
 
-static PinPlan pinPlan(bool pcie)
+// Task 046: the bytes the RX 7900 XTX answered. Header: serial log of every boot ("COMBO_PPTABLE head read"); [2048, 2080):
+// the driver table read over BAR0 on 2026-12-16 (bridge/artifacts/046_combo_pptable_live.bin).
+static std::vector<uint8_t> liveCombo()
+{
+	static const uint8_t head[16] = {0x30, 0x15, 0x14, 0x00, 0x03, 0x00, 0x40, 0x03, 0x47, 0x0f, 0x00, 0x00, 0x55, 0x52, 0x00, 0x00};
+	static const uint8_t at2048[32] = {0xc0, 0x12, 0x00, 0x19, 0x40, 0x1f, 0x60, 0x22, 0x28, 0x23, 0xf0, 0x23, 0x00, 0x00, 0x00, 0x00,
+	                                   0x00, 0x01, 0x03, 0x01, 0x03, 0x06, 0x4e, 0x00, 0x9c, 0x00, 0x6f, 0x02, 0x00, 0x00, 0x37, 0x00};
+	std::vector<uint8_t> c(kPpReadBytes, 0);
+	std::memcpy(c.data(), head, sizeof(head));
+	std::memcpy(c.data() + 2048, at2048, sizeof(at2048));
+	return c;
+}
+
+static void test_pcie_live()
+{
+	std::vector<uint8_t> c = liveCombo();
+	PcieLevels l{};
+	CHECK(parsePcie(c.data(), (uint32_t)c.size(), &l) == kPcieOk);
+	CHECK(l.formatRev == 20 && l.tableRev == 3 && l.tableSize == 832 && l.n == 3);
+	CHECK(l.gen[0] == 0 && l.gen[1] == 1 && l.gen[2] == 3);
+	CHECK(l.lanes[0] == 1 && l.lanes[1] == 3 && l.lanes[2] == 6);
+	CHECK(l.lclk[0] == 78 && l.lclk[1] == 156 && l.lclk[2] == 623);
+	CHECK(l.freezeGen == 3 && l.freezeLanes == 6);
+	// only the two known pairs
+	c[kPpTableRevOff] = 2;
+	CHECK(parsePcie(c.data(), (uint32_t)c.size(), &l) == kPcieErrHeader);
+	c[kPpFormatRevOff] = 15;
+	CHECK(parsePcie(c.data(), (uint32_t)c.size(), &l) == kPcieOk);
+	c[kPpTableRevOff] = 3;
+	CHECK(parsePcie(c.data(), (uint32_t)c.size(), &l) == kPcieErrHeader);
+}
+
+static void test_pcie_freeze()
+{
+	const std::vector<uint8_t> c = liveCombo();
+	PcieLevels l{};
+	parsePcie(c.data(), (uint32_t)c.size(), &l);
+	{	// every level to Gen4 x16, on the main mailbox, nothing else
+		MbSim s;
+		s.regs[2] = kRespOk;
+		PcieFreeze f{};
+		CHECK(freezePcie(io_of(s), kMb, l, 2000, &f) == kPinOk && f.sent && f.n == 3);
+		CHECK(s.sent.size() == 3 && s.writes == 9 && f.writes == 9 && s.strayWrites == 0);
+		for (unsigned i = 0; i < 3; i++)
+			CHECK(s.sent[i].msg == kMsgOverridePcieParameters && s.sent[i].param == ((i << 16) | 0x306) &&
+			      isPinAllowed(s.sent[i].msg, s.sent[i].param));
+	}
+	{	// refused or unanswered: stops at once, not reported as sent
+		MbSim s, h;
+		s.regs[2] = h.regs[2] = kRespOk;
+		s.failMsg = h.hangMsg = kMsgOverridePcieParameters;
+		PcieFreeze f{};
+		CHECK(freezePcie(io_of(s), kMb, l, 2000, &f) == kPinErrMsg && !f.sent && f.n == 1 && s.sent.size() == 1);
+		CHECK(freezePcie(io_of(h), kMb, l, 2000, &f) == kPinErrMsg && !f.sent && h.sent.size() == 1);
+	}
+	{	// zero writes: an unparsed table, the DAL mailbox, bad arguments
+		MbSim s;
+		s.regs[2] = kRespOk;
+		PcieFreeze f{};
+		PcieLevels bad = l;
+		bad.status = kPcieErrHeader;
+		CHECK(freezePcie(io_of(s), kMb, bad, 2000, &f) == kPinErrArgs && !f.sent);
+		CHECK(freezePcie(io_of(s), Mailbox{kDalMsgDw, kDalArgDw, kDalRespDw}, l, 2000, &f) == kPinErrArgs);
+		CHECK(freezePcie(RegIo{}, kMb, l, 2000, &f) == kPinErrArgs);
+		CHECK(freezePcie(io_of(s), kMb, l, 2000, nullptr) == kPinErrArgs && s.writes == 0);
+	}
+}
+
+static PinPlan pinPlan()
 {
 	PinPlan p{};
-	p.pcie = pcie;
 	p.timeoutUs = 2000;
-	if (pcie) {
-		const uint8_t g[3] = {0, 2, 3}, w[3] = {6, 6, 6};
-		const uint16_t f[3] = {300, 400, 619};
-		std::vector<uint8_t> c = makeCombo(g, w, f);
-		parsePcie(c.data(), (uint32_t)c.size(), &p.levels);
-	}
 	return p;
 }
 
 static void test_pin_run()
 {
-	// happy path: UCLK (count, top, pin), FCLK (count, top, pin), 3 PCIe levels, all on the main mailbox
+	// happy path: UCLK (count, top, pin), FCLK (count, top, pin), all on the main mailbox
 	{
 		MbSim s;
 		s.regs[2] = kRespOk;
 		RegIo io = io_of(s);
 		PinResult r{};
-		CHECK(runPin(io, kMb, pinPlan(true), &r) == kPinOk && pinAllowsScanout(r));
-		CHECK(s.sent.size() == 9 && r.messages == 9 && s.writes == 27 && r.writes == 27 && s.strayWrites == 0);
+		CHECK(runPin(io, kMb, pinPlan(), &r) == kPinOk && pinAllowsScanout(r));
+		CHECK(s.sent.size() == 6 && r.messages == 6 && s.writes == 18 && r.writes == 18 && s.strayWrites == 0);
 		CHECK(r.uclk.ok && r.uclk.levels == 4 && r.uclk.maxMhz == 1249);
 		CHECK(r.fclk.ok && r.fclk.levels == 4 && r.fclk.maxMhz == 1400);
 		CHECK(s.sent[0].msg == kMsgGetDpmFreqByIndex && s.sent[0].param == ((kClkUclk << 16) | 0xff));
@@ -135,33 +202,18 @@ static void test_pin_run()
 		CHECK(s.sent[2].msg == kMsgSetHardMinByFreq && s.sent[2].param == ((kClkUclk << 16) | 1249));
 		CHECK(s.sent[3].param == ((kClkFclk << 16) | 0xff) && s.sent[4].param == ((kClkFclk << 16) | 3));
 		CHECK(s.sent[5].msg == kMsgSetHardMinByFreq && s.sent[5].param == ((kClkFclk << 16) | 1400));
-		CHECK(r.pcieSent && r.pcieN == 3);
-		// every LCLK level overridden to the same (gen, lanes)
-		for (unsigned l = 0; l < 3; l++) {
-			CHECK(s.sent[6 + l].msg == kMsgOverridePcieParameters && s.sent[6 + l].param == pcieArg(l, 3, 6));
-			CHECK((r.pcieArg[l] & 0xffff) == (r.pcieArg[0] & 0xffff));
-		}
 		for (const Sent &x : s.sent)
 			CHECK(isPinAllowed(x.msg, x.param));
 	}
-	// R-b not sent (PPTable did not parse): only the six clock messages, still allows Stage E
-	{
-		MbSim s;
-		s.regs[2] = kRespOk;
-		RegIo io = io_of(s);
-		PinResult r{};
-		CHECK(runPin(io, kMb, pinPlan(false), &r) == kPinOk && pinAllowsScanout(r) && !r.pcieSent);
-		CHECK(s.sent.size() == 6 && s.strayWrites == 0);
-	}
-	// a refused pin (CMD_FAIL on FCLK's SetHardMinByFreq): fail fast, no PCIe message, Stage E not allowed
+	// a refused pin (CMD_FAIL on FCLK's SetHardMinByFreq): fail fast, Stage E not allowed
 	{
 		MbSim s;
 		s.regs[2] = kRespOk;
 		s.failMsg = kMsgSetHardMinByFreq;
 		RegIo io = io_of(s);
 		PinResult r{};
-		CHECK(runPin(io, kMb, pinPlan(true), &r) == kPinErrMsg && !pinAllowsScanout(r));
-		CHECK(s.sent.size() == 3 && !r.uclk.ok && !r.fclk.ok && !r.pcieSent);   // the UCLK pin itself failed
+		CHECK(runPin(io, kMb, pinPlan(), &r) == kPinErrMsg && !pinAllowsScanout(r));
+		CHECK(s.sent.size() == 3 && !r.uclk.ok && !r.fclk.ok);   // the UCLK pin itself failed
 	}
 	{
 		// the FCLK pin times out after UCLK succeeded
@@ -170,7 +222,7 @@ static void test_pin_run()
 		RegIo io = io_of(s);
 		PinResult r{};
 		s.dpmN[kClkFclk] = 0;   // FCLK level count 0
-		CHECK(runPin(io, kMb, pinPlan(true), &r) == kPinErrLevels && r.uclk.ok && !r.fclk.ok && !pinAllowsScanout(r));
+		CHECK(runPin(io, kMb, pinPlan(), &r) == kPinErrLevels && r.uclk.ok && !r.fclk.ok && !pinAllowsScanout(r));
 		CHECK(s.sent.size() == 4);
 	}
 	{
@@ -180,7 +232,7 @@ static void test_pin_run()
 		s.dpmFlag = 0;
 		RegIo io = io_of(s);
 		PinResult r{};
-		CHECK(runPin(io, kMb, pinPlan(true), &r) == kPinErrFreq && !pinAllowsScanout(r) && s.sent.size() == 2);
+		CHECK(runPin(io, kMb, pinPlan(), &r) == kPinErrFreq && !pinAllowsScanout(r) && s.sent.size() == 2);
 	}
 	{
 		MbSim s;
@@ -188,18 +240,8 @@ static void test_pin_run()
 		s.hangMsg = kMsgGetDpmFreqByIndex;
 		RegIo io = io_of(s);
 		PinResult r{};
-		CHECK(runPin(io, kMb, pinPlan(true), &r) == kPinErrMsg && r.uclk.count.status == kErrTimeout);
+		CHECK(runPin(io, kMb, pinPlan(), &r) == kPinErrMsg && r.uclk.count.status == kErrTimeout);
 		CHECK(!pinAllowsScanout(r) && s.sent.size() == 1);
-	}
-	{
-		// an OverridePcieParameters failure fails the run (SMU error = stop rule)
-		MbSim s;
-		s.regs[2] = kRespOk;
-		s.failMsg = kMsgOverridePcieParameters;
-		RegIo io = io_of(s);
-		PinResult r{};
-		CHECK(runPin(io, kMb, pinPlan(true), &r) == kPinErrMsg && r.uclk.ok && r.fclk.ok && !r.pcieSent);
-		CHECK(!pinAllowsScanout(r) && s.sent.size() == 7);
 	}
 	// refusals with zero writes: DAL mailbox, bad plan, null result, bad io
 	{
@@ -208,14 +250,11 @@ static void test_pin_run()
 		RegIo io = io_of(s);
 		PinResult r{};
 		const Mailbox dal{kDalMsgDw, kDalArgDw, kDalRespDw};
-		CHECK(runPin(io, dal, pinPlan(true), &r) == kPinErrArgs && s.writes == 0);
+		CHECK(runPin(io, dal, pinPlan(), &r) == kPinErrArgs && s.writes == 0);
 		const Mailbox mixed{kMsg, kDalArgDw, kResp};
-		CHECK(runPin(io, mixed, pinPlan(true), &r) == kPinErrArgs && s.writes == 0);
-		PinPlan bad = pinPlan(true);
-		bad.levels.status = kPcieErrHeader;
-		CHECK(runPin(io, kMb, bad, &r) == kPinErrArgs && s.writes == 0);
-		CHECK(runPin(io, kMb, pinPlan(true), nullptr) == kPinErrArgs && s.writes == 0);
-		CHECK(runPin(RegIo{}, kMb, pinPlan(true), &r) == kPinErrArgs && s.writes == 0 && !pinAllowsScanout(r));
+		CHECK(runPin(io, mixed, pinPlan(), &r) == kPinErrArgs && s.writes == 0);
+		CHECK(runPin(io, kMb, pinPlan(), nullptr) == kPinErrArgs && s.writes == 0);
+		CHECK(runPin(RegIo{}, kMb, pinPlan(), &r) == kPinErrArgs && s.writes == 0 && !pinAllowsScanout(r));
 		CHECK(std::strcmp(pinStatusName(kPinErrMsg), "message-failed") == 0);
 	}
 	// metrics read: one message, main mailbox only
@@ -273,6 +312,8 @@ static void test_pin()
 {
 	test_pin_allowlist();
 	test_pcie_parse();
+	test_pcie_live();
+	test_pcie_freeze();
 	test_pin_run();
 	test_metrics();
 }

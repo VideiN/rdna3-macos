@@ -13,7 +13,8 @@
 //      OverridePcieParameters((level << 16) | (gen << 8) | lanes). The levels come from the COMBO_PPTABLE the setup
 //      already copied to the driver table: struct smu_13_0_0_powerplay_table (smu_v13_0_0_pptable.h) -> smc_pptable
 //      (PPTable_t) -> SkuTable.PcieGenSpeed / PcieLaneCount / LclkFreq[NUM_LINK_LEVELS]; a level with all three 0 is
-//      absent (Linux skips it).
+//      absent (Linux skips it). Task 046: sent by freezePcie() right after the SMU setup, before any engine starts, and
+//      never undone (-rdna3-lowpower unpins UCLK / FCLK only).
 // Every message is checked by smu13::isPinAllowed. Fail closed: the first failed message stops the sequence and the
 // result is not ok (the kext then skips Stage E).
 #pragma once
@@ -24,15 +25,21 @@ namespace rdna3 {
 namespace smu13 {
 
 // ---- COMBO_PPTABLE (byte offsets; tools/test_smu re-derives them from the Linux headers' layout) ----
-constexpr uint32_t kPpFormatRevOff = 2;         // header.format_revision (SMU13: 15)
-constexpr uint32_t kPpTableRevOff = 4;          // table_revision (SMU13: 2)
+constexpr uint32_t kPpFormatRevOff = 2;         // header.format_revision
+constexpr uint32_t kPpTableRevOff = 4;          // table_revision
 constexpr uint32_t kPpTableSizeOff = 6;         // table_size: the offset of smc_pptable
 constexpr uint32_t kPpSmcPptableOff = 832;      // offsetof(smu_13_0_0_powerplay_table, smc_pptable)
 constexpr uint32_t kPpPcieGenOff = 2064;        // smc_pptable.SkuTable.PcieGenSpeed[3]
 constexpr uint32_t kPpPcieLaneOff = 2067;       // smc_pptable.SkuTable.PcieLaneCount[3]
 constexpr uint32_t kPpLclkOff = 2070;           // smc_pptable.SkuTable.LclkFreq[3] (uint16_t)
 constexpr uint32_t kPpReadBytes = 2080;         // what the kext reads from the driver table (dword multiple)
+// The two layouts accepted. 15 / 2: the revision in the Linux header. 20 / 3: what the Sapphire NITRO+ RX 7900 XTX
+// (1da2:e471) really answers. Its table is 5424 bytes (the Linux struct: 4804), but the fields used here sit at the same
+// offsets: read from the live card (task 046, bridge/artifacts/046_combo_pptable_live.bin), gen {0,1,3}, lanes {1,3,6},
+// LCLK {78,156,623} MHz, with FreqTableUclk {97,457,773,1250} and FreqTableFclk {600..2300} at 1596 / 1684 as in Linux.
 constexpr uint8_t kPpFormatRev = 15, kPpTableRev = 2;
+constexpr uint8_t kPpFormatRevB = 20, kPpTableRevB = 3;
+constexpr uint16_t kLclkMaxMhz = 2000;          // sanity bound of a present level
 constexpr uint8_t kGenCap = 3, kLaneCap = 6;   // the host link: PCIe 4.0 (gen index 3) x16 (lane code 6)
 
 enum PcieStatus : int {
@@ -40,7 +47,7 @@ enum PcieStatus : int {
 	kPcieErrArgs = 200,
 	kPcieErrHeader,      // format / table revision or table_size not the SMU 13.0.0 layout
 	kPcieErrNoLevels,    // every level all-zero
-	kPcieErrValue,       // a present level with gen > 3 or lanes outside 1..6
+	kPcieErrValue,       // a present level with gen > 3, lanes outside 1..6 or LCLK outside 1..kLclkMaxMhz
 };
 struct PcieLevels {
 	int status;
@@ -78,23 +85,29 @@ struct ClkPin {
 };
 constexpr unsigned kMaxPcieMsgs = kNumLinkLevels;
 struct PinPlan {
-	bool pcie;               // send R-b (false: parse failed / not wanted -> logged as not sent)
-	PcieLevels levels;       // parsePcie() result (used when pcie)
 	uint32_t timeoutUs;      // per message; 0 = kDefaultTimeoutUs
 };
+// R-b: every present level -> (freezeGen, freezeLanes). levels must be a kPcieOk parse. The first failure stops it.
+struct PcieFreeze {
+	int status;               // PinStatus
+	const char *why;
+	bool sent;                // every level overridden OK
+	unsigned n;               // messages sent
+	uint32_t arg[kMaxPcieMsgs];
+	MsgResult r[kMaxPcieMsgs];
+	uint32_t writes;
+};
+int freezePcie(const RegIo &io, const Mailbox &mb, const PcieLevels &levels, uint32_t timeoutUs, PcieFreeze *res);
 struct PinResult {
 	int status;
 	const char *why;          // failure / skip detail
 	ClkPin uclk, fclk;
-	bool pcieSent;            // every level overridden OK
-	unsigned pcieN;
-	uint32_t pcieArg[kMaxPcieMsgs];
-	MsgResult pcieR[kMaxPcieMsgs];
 	uint32_t messages, writes;
 };
 int runPin(const RegIo &io, const Mailbox &mb, const PinPlan &plan, PinResult *res);
 // Stage E runs only on a boot whose R-a pins both answered OK (answer 026-3 #1: fail closed). R-b may be "not sent"
-// (PPTable PCIe fields did not parse) without blocking Stage E; a failed R-b message fails the whole run (status).
+// (PPTable PCIe fields did not parse, -rdna3-nopciefreeze) without blocking Stage E; a failed R-b message blocks it
+// (the kext checks PcieFreeze.status).
 inline bool pinAllowsScanout(const PinResult &r) { return r.status == kPinOk && r.uclk.ok && r.fclk.ok; }
 const char *pinStatusName(int s);
 const char *pcieStatusName(int s);

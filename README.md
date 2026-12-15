@@ -9,7 +9,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 - **Guest OS**: macOS Tahoe `26.7.3` (Darwin `25.6.0`, Build `25G342`, `x86_64`), OpenCore KVM/VFIO passthrough (`BAR0 = 1 GiB`)
 - **Host OS**: Ubuntu `26.04.1 LTS` (Linux `7.0.0-48-generic`, KVM/QEMU + `vfio-pci`)
 
-## Current Status (`RDNA3Graphics 0.16.0`, build 1600)
+## Current Status (`RDNA3Graphics 0.16.1`, build 1601)
 
 - **Kernel driver (`kext/RDNA3Graphics/`, 100% MIT / BSD-3-Clause)**:
   - PCI BAR0/2/5 bring-up, IP Discovery (`61/61` instances verified against Linux golden dump), RSMU/SMN access
@@ -19,6 +19,8 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
   - Hi-VRAM: the 22 GiB above the 1 GiB BAR0 (`[1, 23) GiB`; the top 1 GiB is never touched) for BOs the CPU never maps (`NO_CPU_ACCESS`: Vulkan `DEVICE_LOCAL`, Metal private storage), 256 KiB granules, zeroed by SDMA0 `CONST_FILL` before every hand-out; switched on only after a boot fill / read-back test (`RDNA3HiVram` in ioreg), `-rdna3-nohivram` turns it off. One process can map up to 24 GiB, and a closed context gives its page tables back
   - Submission path: user-queue ring / wptr writes go out write-combined with HDP flushes and no PCIe read-back (3 non-posted reads per submission instead of 524; `-rdna3-ringverify` restores the read-back), and fence polls read KCQ0 / KGQ0 fences straight through BAR0 without the GPU lock after a boot self-test (`fence_bar0_ok` in `RDNA3UserVmInit`; `-rdna3-nofencebar0` turns it off)
   - `gfx_v11_0` GFX clock gating + SMU UCLK/FCLK pin + Linux DCHUBBUB watermarks (`~68 W` pinned default) and opt-in `b15` low-power idle (`-rdna3-lowpower`: `DET0=9` + `DAL TABLE_WATERMARKS` + DRAM stutter + UCLK/FCLK unpin + `SetFclkSwitchAllow(1)` + 200 ms kernel underflow watchdog → **`18.2 W` @ 1080p60**, **`19.2 W` @ 2560×1440 120 Hz**, 0 RPM fan, 42°C hotspot, 0 underflows)
+  - PCIe dead-link guard: the first all-ones read confirmed by `RCC_CONFIG_MEMSIZE` latches for the boot, after which no register, doorbell or VRAM access by the driver reaches the device (`RDNA3LinkDead` in ioreg); checked before every bring-up stage
+  - PCIe link frozen at its top level (Gen4 ×16) right after the SMU setup, from the card's own `COMBO_PPTABLE` (`RDNA3PcieFreeze` in ioreg; `-rdna3-nopciefreeze` turns it off); `-rdna3-lowpower` leaves it in place
   - Hardened DAL `0x09` stale hard-minimum release (`145 MHz` true DPM0 on idle/noscanout, `156 MHz` for `1080p60`, `521 MHz` for `1440p120`)
   - Per-VMID `SQ_CMD` soft GPU recovery (`VMID 1..7`, `CHECK_VMID`) recovering both latched VM faults and endless shaders in `~1.02 s` without crashing `WindowServer`
   - Opt-in **VCN 4.0** hardware video engine (`-rdna3-vcn`: `vcn_4_0_0.bin` `0x09118010`, PSP `LOAD_IP_FW` 13/49, SMU `PowerUpVcn`/`PowerDownVcn`, DPG unified decode/encode ring + **MMHUB 3.0** user VM `VMID 1..7` + `N48N` `ip_type 7` submission — coexists with `b15` low-power & QHD 120 Hz at **`19.2 W` idle**, 0 MMHUB faults)

@@ -1396,6 +1396,10 @@ void RDNA3Graphics::dpwTick(IOTimerEventSource *)
 		IOLockUnlock(dpwLock_);
 		return;
 	}
+	if (!pciLinkCheck()) {   // task 046: all ones is no DP state; not re-armed
+		IOLockUnlock(dpwLock_);
+		return;
+	}
 	dpwatch::Watch &w = *dpw_;
 	const dpwatch::Io io{this, ioRead, ioWrite, ioUdelay};
 	const uint64_t now = monoUs(nullptr) / 1000u;
