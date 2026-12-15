@@ -38,3 +38,6 @@ target/
 *.metallib
 *.bundle
 __pycache__/
+
+# reference / scratch only, never committed (task 047)
+third_party/ffmpeg*/

@@ -41,6 +41,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 | `patches/mesa/` | Mesa RADV Darwin patches for Navi 31 |
 | `tools/vkvideo/` | Vulkan Video decode test: hardware pictures compared with a software decoder, sample by sample |
 | `userland/translator/` | Build instructions and provenance pointer for `libnvmtl_translate.dylib` (LGPL-3.0-or-later) |
+| `userland/video-decoder/` | VideoToolbox hardware decoder on VCN 4.0: H.264, HEVC and AV1 (MIT; uses FFmpeg n7.1, LGPL-2.1-or-later, not copied) |
 | `userland/metal-plugin/` | Patches and build script for `NVMTLDriver.bundle` (PolyForm-Noncommercial-1.0.0) |
 | `userland/accel-kext/` | Patches, ABI checks, build script, and staged installer for `VermilionAccel.kext` (PolyForm-Noncommercial-1.0.0) |
 | `docs/` | Architecture plan and Linux VFIO host setup guide |

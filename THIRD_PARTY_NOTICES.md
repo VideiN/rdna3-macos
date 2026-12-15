@@ -173,12 +173,26 @@ them is copied or distributed.
 ## Shader translator `libnvmtl_translate.dylib` (LGPL-3.0-or-later) — referenced, not copied
 
 `userland/translator/` points at Vermilion (https://github.com/leolivm/vermilion.git, commit
-`9f138ed265c7c6e2bee3f239e72534fa3d1e7482`) `src/translator`, unmodified: the `metal2vulkan` core (NullMoth
+`9f138ed265c7c6e2bee3f239e72534fa3d1e7482`) `src/translator`, changed by `userland/translator/patches/` (LGPL-3.0-or-later): the `metal2vulkan` core (NullMoth
 `nvidia-macos-driver` tag `v2.6.5`; upstream https://github.com/steelbrain/metal2vulkan, Anees Iqbal) and the
 `nvmtl_translate` wrapper with Vermilion's passes. It carries the LGPL 3.0 and GPL 3.0 texts shipped with that source
 (`userland/translator/LICENSE`, `COPYING`; `LICENSES/LGPL-3.0-or-later.txt`, `LICENSES/GPL-3.0-only.txt`), a sha256
 manifest of the 418 source files, and an MIT `build.sh`. The library is built from that source and only `dlopen`ed
 (by `rdna3_msl_test` and the Metal plugin), never linked or committed; it can be rebuilt and replaced.
+
+## Video decoder `libphxdec_hevc.dylib`, `PhxVideoDecoder.bundle` (MIT)
+
+`userland/video-decoder/` is adapted from Vermilion `src/video-decoder` (https://github.com/leolivm/vermilion.git, commit
+`9f138ed265c7c6e2bee3f239e72534fa3d1e7482`), MIT, Copyright (c) 2026 Vermilion contributors (`LICENSES/MIT-Vermilion.txt`):
+the VideoToolbox plug-in interface, the decoder, the static bundle, `stubreg.c` and the decode test. Ours (MIT): H.264 and
+AV1, the decoding thread, the copy, the paths and switches, and the other tests.
+
+## FFmpeg n7.1 (LGPL-2.1-or-later) — referenced, patched, not copied
+
+`userland/video-decoder/build_ffmpeg.sh` builds `libavcodec_phx.61.dylib` and `libavutil_phx.59.dylib` from FFmpeg `n7.1`
+(https://git.ffmpeg.org/ffmpeg.git, commit `b08d7969c550a804a59511c7b83f2dd8cc0499b8`), Copyright (c) the FFmpeg developers,
+without GPL or nonfree parts. `patches/ffmpeg/0001` is Vermilion's and `0002` is ours, both LGPL-2.1-or-later
+(`LICENSES/LGPL-2.1-or-later.txt`). The decoder links them as separate shared libraries, which can be rebuilt and replaced.
 
 ## Metal plugin `NVMTLDriver` (PolyForm-Noncommercial-1.0.0) — referenced, patched, not copied
 

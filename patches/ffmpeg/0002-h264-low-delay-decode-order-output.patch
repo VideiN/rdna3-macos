@@ -1,0 +1,29 @@
+From: rdna3-macos contributors
+Subject: [PATCH] h264: output every picture in decode order with AV_CODEC_FLAG_LOW_DELAY
+
+Patch on FFmpeg n7.1 (b08d7969c550a804a59511c7b83f2dd8cc0499b8), LGPL-2.1-or-later like the file it changes. The H.264
+counterpart of the HEVC change in 0001.
+
+diff -ru a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+--- a/libavcodec/h264_slice.c	2026-12-16 04:25:41.644801066 +0900
++++ b/libavcodec/h264_slice.c	2026-12-16 04:25:41.652870051 +0900
+@@ -1320,6 +1320,19 @@
+         h->avctx->has_b_frames = out_of_order;
+     }
+ 
++    /* rdna3-macos: with AV_CODEC_FLAG_LOW_DELAY every picture is output as soon as it is decoded, in decode order, as a
++     * VideoToolbox decoder must emit one frame per sample. has_b_frames above still tells the caller how many pictures
++     * to hold when it wants them in presentation order. */
++    if (h->avctx->flags & AV_CODEC_FLAG_LOW_DELAY) {
++        h->frame_recovered |= cur->recovered;
++        cur->recovered     |= h->frame_recovered & FRAME_RECOVERED_SEI;
++        if (cur->recovered || (h->avctx->flags & AV_CODEC_FLAG_OUTPUT_CORRUPT))
++            h->next_output_pic = cur;
++        if (!cur->recovered)
++            cur->f->flags |= AV_FRAME_FLAG_CORRUPT;
++        return 0;
++    }
++
+     pics = 0;
+     while (h->delayed_pic[pics])
+         pics++;
