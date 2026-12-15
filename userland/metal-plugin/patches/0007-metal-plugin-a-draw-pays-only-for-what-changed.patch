@@ -1,0 +1,354 @@
+From 4611b6c691c33915ddabd841a8c0a1dea62b3760 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Tue, 15 Dec 2026 15:00:16 +0900
+Subject: [PATCH] metal-plugin: a draw pays only for what changed
+
+Every draw repeated work whose result could not have changed. In Core
+Animation's drawing thread (2,000 canvas sprites) the plugin took about half
+of the time; this removes most of that. What reaches Vulkan is the same.
+
+- A function's constexpr samplers and whether it has argument-buffer fields
+  are kept as one C struct on the function: was two associated-object
+  lookups, three NSArray walks and a set insertion per sampler, for every
+  draw and stage. The command buffer holds the function, which owns them.
+- A command buffer's resource set finds recently added objects by address
+  (64 entries, two per hash), before any message; was a list of the last 8.
+- The per-draw address table writes only entries that can differ from what
+  its slot of the page already holds; was all 1.5 KB.
+- Polls for diagnostic request files read the clock every 64th call while
+  off; a pipeline's label is fetched only when NVMTL_DUMP_PSO is set; a
+  pipeline keeps its two functions instead of asking its descriptor.
+
+A command buffer not known to have finished is leaked with its pool instead
+of freed: RADV (rdna3-macos Mesa patch 0024) reuses a freed one's memory.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ NVMTLDevice.m   |  1 +
+ NVMTLEmbedded.m | 50 ++++++++++++++++++++++++++++++++++++-------------
+ NVMTLObjects.h  |  8 ++++++--
+ NVMTLObjects.m  | 47 ++++++++++++++++++++++++++++++----------------
+ nvmtl_vk.c      | 28 ++++++++++++++++++++++-----
+ 5 files changed, 98 insertions(+), 36 deletions(-)
+
+diff --git a/NVMTLDevice.m b/NVMTLDevice.m
+index cbafb57..79ef8a0 100644
+--- a/NVMTLDevice.m
++++ b/NVMTLDevice.m
+@@ -1831,6 +1831,7 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
+             (unsigned long)ad.offset, (unsigned long)ld.stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate];
+     }
+     ps->_vdesc = vdesc; ps->_descriptor = [d copy];
++    ps->_drawVert = (NVMTLFunction *)ps->_descriptor.vertexFunction; ps->_drawFrag = (NVMTLFunction *)ps->_descriptor.fragmentFunction;
+     /* _descriptor keeps the caller's (unlinked) functions; a pixel-sampler variant re-translates from these, the
+      * stages the pipeline was actually built from (RenderBox's custom_fn fragments only translate once linked). */
+     ps->_linkedVert = vf; ps->_linkedFrag = noFrag ? nil : ff;
+diff --git a/NVMTLEmbedded.m b/NVMTLEmbedded.m
+index 20caafe..6e60c78 100644
+--- a/NVMTLEmbedded.m
++++ b/NVMTLEmbedded.m
+@@ -228,25 +228,49 @@ static void nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint
+         nvmtl_vk_bind_storage_view(&cb->_c, set, slot, NULL);
+     }
+ }
+-void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
++// What every draw needs of a function: its constexpr samplers as plain C (slot, sampler), the sampler slots it keeps, and
++// whether it has argument-buffer fields at all. Built once from the two arrays above, which never change after that. Was:
++// two associated-object lookups, three walks over NSArrays of NSNumber/sampler pairs and a set insertion per sampler for
++// every draw and stage - a fifth of Core Animation's drawing thread.
++struct nvmtl_embfast { uint32_t nstat, keep, nemb; struct { uint32_t slot; __unsafe_unretained NVMTLSamplerState *s; } st[]; };
++static const struct nvmtl_embfast *nvmtl_embfast_get(__unsafe_unretained NVMTLFunction *fn)
+ {
+-    if (!cb || !fn) return;
++    struct nvmtl_embfast *q = __atomic_load_n(&fn->_embFast, __ATOMIC_ACQUIRE);
++    if (q) return q;
+     NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
+     NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
+-    // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
+-    uint32_t keep = 0;
+-    for (NSArray *pair in statics) { uint32_t i = [pair[0] unsignedIntValue]; if (i < 32) keep |= 1u << i; }
+-    for (NVMTLEmbeddedPlan *plan in embedded) if (plan->wantSampler && plan->slot < 32) keep |= 1u << plan->slot;
+-    nvmtl_vk_parked_samplers_keep(&cb->_c, set, keep);
++    q = calloc(1, sizeof *q + statics.count * sizeof q->st[0]);
++    if (!q) return NULL;
+     for (NSArray *pair in statics) {
+-        NVMTLSamplerState *s = pair[1];
+-        nvmtl_retain_resource(cb, s);
+-        if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, [pair[0] unsignedIntValue], &s->_s))
+-            nvlog("static sampler slot %@: bind FAILED", pair[0]);
+-        nvtrace("  STATIC %s set %u slot %u -> %p (min %u mag %u)", fn->_fname.UTF8String, set, [pair[0] unsignedIntValue], s->_s.s,
++        const uint32_t i = [pair[0] unsignedIntValue]; if (i < 32) q->keep |= 1u << i;
++        q->st[q->nstat].slot = i; q->st[q->nstat].s = pair[1]; q->nstat++;   // fn holds the array, the array the sampler
++    }
++    for (NVMTLEmbeddedPlan *plan in embedded) if (plan->wantSampler && plan->slot < 32) q->keep |= 1u << plan->slot;
++    q->nemb = (uint32_t)embedded.count;
++    struct nvmtl_embfast *was = NULL;
++    if (!__atomic_compare_exchange_n(&fn->_embFast, &was, q, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(q); q = was; }
++    return q;
++}
++void nvmtl_bind_embedded(NVMTLCommandBuffer *__unsafe_unretained cb, uint32_t set, NVMTLFunction *__unsafe_unretained fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
++{
++    if (!cb || !fn) return;
++    const struct nvmtl_embfast *q = nvmtl_embfast_get(fn);
++    if (!q) { nvlog("embedded: out of memory - %s draws without its own samplers", fn->_fname.UTF8String ?: "?"); return; }
++    // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
++    nvmtl_vk_parked_samplers_keep(&cb->_c, set, q->keep);
++    if (q->nstat) {
++        nvmtl_retain_resource(cb, fn);   // the function owns its constexpr samplers: one entry holds them all
++        const int trace = nvmtl_trace_on();
++        for (uint32_t k = 0; k < q->nstat; k++) {
++            __unsafe_unretained NVMTLSamplerState *s = q->st[k].s;
++            if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, q->st[k].slot, &s->_s))
++                nvlog("static sampler slot %u: bind FAILED", q->st[k].slot);
++            if (trace) nvtrace("  STATIC %s set %u slot %u -> %p (min %u mag %u)", fn->_fname.UTF8String, set, q->st[k].slot, s->_s.s,
+                 s->_s.desc.min_filter, s->_s.desc.mag_filter);
++        }
+     }
+-    if (!embedded.count) return;
++    if (!q->nemb) return;
++    NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
+     extern int nvmtl_vk_emb_same(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
+     extern void nvmtl_vk_emb_note(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
+     uint64_t embKey[480]; uint32_t embN = 0; BOOL embKeyed = embedded.count * 3 <= 480, embSurf = NO;
+diff --git a/NVMTLObjects.h b/NVMTLObjects.h
+index 64f4edb..24c615b 100644
+--- a/NVMTLObjects.h
++++ b/NVMTLObjects.h
+@@ -231,7 +231,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
+ @end
+ 
+ NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function);
+-void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
++void nvmtl_bind_embedded(NVMTLCommandBuffer *__unsafe_unretained cb, uint32_t set, NVMTLFunction *__unsafe_unretained fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
+ void nvmtl_bind_embedded_dict(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NSDictionary *bufferAtIndex);
+ uint64_t nvmtl_resid_for_texture(id t);
+ uint64_t nvmtl_resid_for_sampler(id s);
+@@ -262,12 +262,14 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
+ } @end
+ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
+ #include <os/lock.h>
+-@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[8]; unsigned _mruNext; }
++@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_dm[64]; }
+ - (NVMTLResSet *)nvmtlTakeAll;
+ @end
+ @interface NVMTLFunction () { @public NSString *_label; } @end
+ // machine code compiled ahead of time for this function (NVMTLSass.m), nil otherwise
+ @interface NVMTLFunction () { @public id _sassKernel; } @end
++// what a draw needs of this function's own samplers and argument-buffer fields, built once (NVMTLEmbedded.m)
++@interface NVMTLFunction () { @public struct nvmtl_embfast *_embFast; } @end
+ @interface NVMTLLibrary () { @public NSString *_label; } @end
+ @interface NVMTLCommandQueue () { @public NSString *_label; } @end
+ @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
+@@ -280,6 +282,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
+ // _sassKernel: machine code that runs before the Vulkan pipeline; _sassOnly: there is no Vulkan pipeline
+ @interface NVMTLComputePipelineState () { @public id _sassKernel; BOOL _sassOnly; } @end
+ @interface NVMTLRenderPipelineState () { @public uint64_t _resid; } @end
++// _descriptor's functions: the descriptor is this pipeline's own copy and never changes, so a draw need not ask it
++@interface NVMTLRenderPipelineState () { @public NVMTLFunction *_drawVert, *_drawFrag; } @end
+ // macOS 26 required threadgroup sizes, as the pipeline descriptor gave them (0x0x0 = not set). Apps read them back from
+ // the pipeline; without the getters the read is an unrecognized selector and the app stops.
+ @interface NVMTLRenderPipelineState () { @public MTLSize _reqObj, _reqMesh; } @end
+diff --git a/NVMTLObjects.m b/NVMTLObjects.m
+index d745d77..5e03b73 100644
+--- a/NVMTLObjects.m
++++ b/NVMTLObjects.m
+@@ -177,26 +177,32 @@ static inline void nvmtl_resref(id o, int d) {
+ // for-in runs only over a command buffer part's own copy (one thread), never over a set still being encoded into
+ - (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)st objects:(id __unsafe_unretained [])b count:(NSUInteger)n {
+     return [_s countByEnumeratingWithState:st objects:b count:n]; }
+-// _mru: objects added lately, each in the set until it is removed (the set retains it, so its address cannot be reused
+-// while it is listed). Encoders add the same few buffers, pipelines and samplers draw after draw (Apple's GL rebinds its
+-// vertex, index and uniform buffers for every draw), and a hit skips the set's hash lookup.
+-- (void)addObject:(id)o { if (!o) return; const void *p = (__bridge const void *)o; os_unfair_lock_lock(&_lk);
+-    for (unsigned k = 0; k < 8; k++) if (_mru[k] == p) { os_unfair_lock_unlock(&_lk); return; }
++// _dm: objects added lately, by address, each in the set until it is removed (the set retains it, so its address cannot
++// be reused while it is listed). Encoders add the same few buffers, pipelines and samplers draw after draw (Apple's GL
++// rebinds its vertex, index and uniform buffers for every draw), and a hit skips the set's hash lookup. Was a list of
++// the last 8: Core Animation goes round more objects than that, so most adds missed.
++// Two entries per address hash, the newer first.
++#define NVMTL_DM(p) ((((uintptr_t)(p) >> 4) ^ ((uintptr_t)(p) >> 10)) & 62)
++static inline BOOL nvmtl_dm_has(const void *const *dm, const void *p) { const unsigned h = NVMTL_DM(p); return dm[h] == p || dm[h + 1] == p; }
++static inline void nvmtl_dm_put(const void **dm, const void *p) { const unsigned h = NVMTL_DM(p); if (dm[h] != p) { dm[h + 1] = dm[h]; dm[h] = p; } }
++static inline void nvmtl_dm_drop(const void **dm, const void *p) { const unsigned h = NVMTL_DM(p); if (dm[h] == p) dm[h] = NULL; if (dm[h + 1] == p) dm[h + 1] = NULL; }
++- (void)addObject:(id)o { if (!o) return; os_unfair_lock_lock(&_lk);
++    if (nvmtl_dm_has(_dm, (__bridge const void *)o)) { os_unfair_lock_unlock(&_lk); return; }
+     id member = [_s member:o]; BOOL had = member != nil;
+     if (!had) { [_s addObject:o]; member = o; }
+     // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.
+-    _mru[_mruNext++ & 7] = (__bridge const void *)member;
++    nvmtl_dm_put(_dm, (__bridge const void *)member);
+     os_unfair_lock_unlock(&_lk); if (!had) nvmtl_resref(o, 1); }
+ - (void)removeObject:(id)o { if (!o) return; os_unfair_lock_lock(&_lk); id member = [_s member:o];
+     if (member) [_s removeObject:member];
+-    for (unsigned k = 0; k < 8; k++) if (_mru[k] == (__bridge const void *)member) _mru[k] = NULL;
++    if (member) nvmtl_dm_drop(_dm, (__bridge const void *)member);
+     os_unfair_lock_unlock(&_lk); if (member) nvmtl_resref(member, -1); }
+ // Clearing, copying and sealing never go through -allObjects. That array is autoreleased into the CALLER's pool, and
+ // these run on the app's own commit thread: Geekbench 7 never drains that pool, so every resource a command buffer had
+ // ever touched stayed alive, and Super Resolution filled VRAM with 9 MB MPS buffers until allocations were refused.
+ // The sets below are owned (+1) and released at the end of scope.
+ - (void)removeAllObjects { NSMutableSet *fresh = [NSMutableSet new], *old;
+-    os_unfair_lock_lock(&_lk); old = _s; _s = fresh; memset(_mru, 0, sizeof _mru); os_unfair_lock_unlock(&_lk);
++    os_unfair_lock_lock(&_lk); old = _s; _s = fresh; memset(_dm, 0, sizeof _dm); os_unfair_lock_unlock(&_lk);
+     for (id o in old) nvmtl_resref(o, -1); }
+ - (id)copyWithZone:(NSZone *)z { atomic_fetch_add(&gRes2Tick, 1);
+     NVMTLResSet *c = [NVMTLResSet new];
+@@ -211,7 +217,7 @@ static inline void nvmtl_resref(id o, int d) {
+ // new owner, so each resource's residency count is unchanged; the new set's -dealloc gives it back.
+ - (NVMTLResSet *)nvmtlTakeAll { atomic_fetch_add(&gRes2Tick, 1);
+     NVMTLResSet *taken = [NVMTLResSet new]; NSMutableSet *empty = taken->_s;
+-    os_unfair_lock_lock(&_lk); taken->_s = _s; _s = empty; memset(_mru, 0, sizeof _mru); os_unfair_lock_unlock(&_lk);
++    os_unfair_lock_lock(&_lk); taken->_s = _s; _s = empty; memset(_dm, 0, sizeof _dm); os_unfair_lock_unlock(&_lk);
+     return taken; }
+ - (void)dealloc { for (id o in _s) nvmtl_resref(o, -1); }
+ @end
+@@ -987,7 +993,7 @@ static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+ // binding fell back to the dummy image and every write vanished: HDR photos decoded black. The kernel now writes a
+ // storage twin of the same VkFormat in optimal tiling, filled from the texture when this encoder first binds it and
+ // copied back after every dispatch (nvmtl_storage_twins_out), the IOSurface marked dirty as for a direct write.
+-static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource);
++static void nvmtl_retain_resource(NVMTLCommandBuffer *__unsafe_unretained cb, __unsafe_unretained id resource);
+ // `writes`: the shader declares a storage binding there. A texture made with MTLTextureUsageUnknown (0) may be used
+ // any way Metal allows - ImageIO makes its HDR output IOSurface textures that way and writes them.
+ static void *nvmtl_storage_view_for(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOOL writes) {
+@@ -1052,6 +1058,10 @@ static int nvmtl_trace_on(void) {
+     return 0;   // the request files are refused in release builds (nvmtl_rel_access), so tracing never turns on
+ #endif
+     static uint64_t next; static int on;
++    // Off, only every 64th call reads the clock: a draw has a dozen of these sites, and the clock alone was 3% of a busy
++    // Core Animation thread. A request file is then seen up to 63 sites late.
++    static unsigned quiet;
++    if (!on && (++quiet & 63)) return 0;
+     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW_APPROX);
+     static int cap = 2500;
+     if (now >= next) { next = now + 250000000ull; int was = on; on = access("/tmp/nvmtl-trace-request", F_OK) == 0;
+@@ -1959,6 +1969,7 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
+     }
+ }
+ @implementation NVMTLFunction
++- (void)dealloc { free(_embFast); }
+ - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
+     static char key;
+     NSDictionary *cached = objc_getAssociatedObject(self, &key);
+@@ -2798,10 +2809,14 @@ static uint64_t nvmtl_resid_pipe(id o, uint64_t *slot) {
+ @end
+ 
+ #pragma mark - encoder
+-static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource) {
++static void nvmtl_retain_resource(NVMTLCommandBuffer *__unsafe_unretained cb, __unsafe_unretained id resource) {
+     if (!resource) return;
+     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
+-    [cb->_resources addObject:resource];
++    // already in the set: no message, no retain/release pair (several of these run for every draw)
++    __unsafe_unretained NVMTLResSet *rs = (NVMTLResSet *)cb->_resources;
++    const void *p = (__bridge const void *)resource;
++    os_unfair_lock_lock(&rs->_lk); const BOOL had = nvmtl_dm_has(rs->_dm, p); os_unfair_lock_unlock(&rs->_lk);
++    if (!had) [rs addObject:resource];
+ }
+ 
+ @implementation NVMTLCounter
+@@ -2987,10 +3002,10 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
+             _sampLastPs=_ps; _sampLastKey=_pixelSamplerKey; _sampLastSel=selected;
+         }
+     }
+-    if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
++    nvmtl_retain_resource(_cb, selected);
+     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
+-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   (NVMTLFunction *)_ps->_descriptor.vertexFunction,   _vbufAt, _vbufOff);
+-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, (NVMTLFunction *)_ps->_descriptor.fragmentFunction, _fbufAt, _fbufOff);
++    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _ps->_drawVert, _vbufAt, _vbufOff);
++    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _ps->_drawFrag, _fbufAt, _fbufOff);
+     nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
+     return YES;
+ }
+@@ -3161,7 +3176,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
+     // NVMTL_DUMP_PSO=<text>: the first encoder that sets a pipeline whose label contains it has the fragment buffers bound
+     // at its end dumped, as NVMTL_DUMP_GROUP does, for apps that label pipelines but push no debug groups (diagnostic)
+     { static const char *want; static int once; static _Atomic int armed; if (!once) { once = 1; want = getenv("NVMTL_DUMP_PSO"); }
+-      NSString *lbl = ps.label;
++      NSString *lbl = want ? ps.label : nil;   // the label is a message and a copy per pipeline change: only when asked for
+       if (want && !strcmp(want, "?") && lbl) { static NSMutableSet *seen; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+           pthread_mutex_lock(&mu); if (!seen) seen = [NSMutableSet new]; BOOL n = ![seen containsObject:lbl]; if (n) [seen addObject:lbl];
+           pthread_mutex_unlock(&mu); if (n) nvlog("NVMTL_DUMP_PSO: pipeline label %s", lbl.UTF8String); }
+diff --git a/nvmtl_vk.c b/nvmtl_vk.c
+index f84e26f..d65dbbf 100644
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -2193,6 +2193,7 @@ static int nvmtl_dirty_only_on(void)
+ #define NVMTL_SETCACHE_N 32
+ #define NVMTL_SETKEY_SLOTS 24
+ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
++                 uint32_t texhi[2];   /* one past the highest texture slot ever bound here: above it, every table entry is 0 */
+                  uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2]; uint64_t lastw[2][4];
+                  uint64_t chg[2][4]; uint64_t texgen[2]; const void *emb_fn[2]; uint64_t emb_gen[2]; uint32_t emb_n[2];
+                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
+@@ -2672,6 +2673,8 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
+         if (kind != NVMTL_SLOT_BUF || sl->kind != NVMTL_SLOT_BUF) t->texgen[set]++;
+     }
+     sl->kind = kind; sl->h = h; sl->off = off;
++    if (kind == NVMTL_SLOT_TEX && binding >= NVMTL_NBUF && binding < NVMTL_NBUF + NVMTL_NTEX && binding - NVMTL_NBUF >= t->texhi[set])
++        t->texhi[set] = binding - NVMTL_NBUF + 1;
+     return 0;
+ }
+ 
+@@ -2706,7 +2709,10 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
+ 
+ #define NVMTL_TABLES_PER_PAGE 256
+ #define NVMTL_TABLE_BYTES ((2 * NVMTL_NBUF + NVMTL_NTEX) * sizeof(uint64_t))
+-typedef struct nvmtl_address_page { nvk_buffer buffer; struct nvmtl_address_page *next; uint64_t self; } nvmtl_address_page;
++typedef struct nvmtl_address_page { nvk_buffer buffer; struct nvmtl_address_page *next; uint64_t self;
++    /* per table: 0 = never written; otherwise 1 + how many of its texture entries may hold something other than 0 */
++    uint8_t wrote[NVMTL_TABLES_PER_PAGE]; } nvmtl_address_page;
++_Static_assert(NVMTL_NTEX < 255, "nvmtl_address_page.wrote holds 1 + a texture count");
+ #define NVMTL_KEEP 256
+ static pthread_mutex_t g_keep_lock = PTHREAD_MUTEX_INITIALIZER;
+ static VkCommandPool g_keep_pool[NVMTL_KEEP]; static unsigned g_keep_npool;
+@@ -2878,8 +2884,13 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
+     static uint64_t dummy;
+     if (!dummy) dummy = nvmtl_vk_buffer_address(&g_dummyBuf);
+     if (!page->self) page->self = nvmtl_vk_buffer_address(&page->buffer);
++    // Only what can differ from what the table in this slot of the page already holds is written. The page's own addresses
++    // never change, and a texture entry past both the last table's and this one's highest bound slot is 0 already. Was:
++    // all 1.5 KB for every draw and stage. The table's contents are the same as before.
+     uint64_t tab[2 * NVMTL_NBUF + NVMTL_NTEX];
+     nvmtl_bindtable *t = c->table;
++    const uint32_t wrote = page->wrote[slot], texhi = t ? t->texhi[which] : 0;
++    uint32_t texn = !wrote ? NVMTL_NTEX : wrote - 1 > texhi ? wrote - 1 : texhi;
+     for (unsigned i = 0; i < NVMTL_NBUF; ++i) {
+         nvmtl_slot *s = t ? &t->s[which][i] : NULL;
+         tab[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : dummy;
+@@ -2887,12 +2898,18 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
+     uint64_t self = page->self;
+     if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
+     else self += slot * NVMTL_TABLE_BYTES;
+-    for (unsigned i = 0; i < NVMTL_NBUF; ++i) tab[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
+-    for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
++    if (!wrote) for (unsigned i = 0; i < NVMTL_NBUF; ++i) tab[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
++    for (unsigned i = 0; i < texn; ++i) {
+         const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
+         tab[2 * NVMTL_NBUF + i] = (s && s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
+     }
+-    memcpy((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES, tab, sizeof tab);
++    uint64_t *dst = (uint64_t *)((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES);
++    if (!wrote) memcpy(dst, tab, sizeof tab);
++    else {
++        memcpy(dst, tab, NVMTL_NBUF * sizeof *tab);
++        if (texn) memcpy(dst + 2 * NVMTL_NBUF, tab + 2 * NVMTL_NBUF, texn * sizeof *tab);
++    }
++    page->wrote[slot] = self ? (uint8_t)(1 + texhi) : 0;   // no page address yet: the next table here is written whole
+     *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
+     c->address_count++;
+     return 0;
+@@ -6047,7 +6064,8 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
+     c->address_pages = NULL; c->address_count = 0;
+     if (c->cb && c->pool) {
+         VkCommandBuffer cb = (VkCommandBuffer)c->cb;
+-        pvkFreeCommandBuffers(g_dev, (VkCommandPool)c->pool, 1, &cb);
++        // not known to have finished: the command buffer stays with its leaked pool, or RADV would reuse its memory
++        if (keep >= 0) pvkFreeCommandBuffers(g_dev, (VkCommandPool)c->pool, 1, &cb);
+         if (keep >= 0 && !(keep > 0 && nvmtl_keep_pool_push((VkCommandPool)c->pool))) pvkDestroyCommandPool(g_dev, (VkCommandPool)c->pool, NULL);
+         c->cb = NULL; c->pool = NULL;
+     }
+-- 
+2.53.0
+

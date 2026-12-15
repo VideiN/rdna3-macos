@@ -1,0 +1,376 @@
+From 3c6bc7c92ca48836af126ea5ea675f9413a5271e Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Tue, 15 Dec 2026 15:00:16 +0900
+Subject: [PATCH] radv/darwin: reuse the IB BOs of idle command buffers
+
+SPDX-License-Identifier: MIT
+Generated-by: LLM
+---
+ src/amd/vulkan/radv_cmd_buffer.c              |   6 +
+ src/amd/vulkan/radv_radeon_winsys.h           |   3 +
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c | 195 ++++++++++++++----
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h |   4 +
+ .../vulkan/winsys/amdgpu/radv_amdgpu_winsys.c |   8 +
+ .../vulkan/winsys/amdgpu/radv_amdgpu_winsys.h |  21 ++
+ 6 files changed, 199 insertions(+), 38 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index f4d8df5..663f48c 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1415,6 +1415,9 @@ radv_create_cmd_buffer(struct vk_command_pool *pool, VkCommandBufferLevel level,
+          radv_destroy_cmd_buffer(&cmd_buffer->vk);
+          return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       }
++
++      if (device->ws->cs_set_idle_release)
++         device->ws->cs_set_idle_release(cmd_buffer->cs->b);
+    }
+ 
+    if (device->utrace.context) {
+@@ -2055,6 +2058,9 @@ radv_gang_init(struct radv_cmd_buffer *cmd_buffer)
+       return false;
+    }
+ 
++   if (device->ws->cs_set_idle_release)
++      device->ws->cs_set_idle_release(cmd_buffer->gang.cs->b);
++
+    return true;
+ }
+ 
+diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
+index 6ea0575..ea5bb03 100644
+--- a/src/amd/vulkan/radv_radeon_winsys.h
++++ b/src/amd/vulkan/radv_radeon_winsys.h
+@@ -274,6 +274,9 @@ struct radeon_winsys {
+ 
+    void (*cs_destroy)(struct ac_cmdbuf *cs);
+ 
++   /* Optional. The caller only resets or destroys this CS once the GPU is done with it. */
++   void (*cs_set_idle_release)(struct ac_cmdbuf *cs);
++
+    void (*cs_reset)(struct ac_cmdbuf *cs);
+ 
+    bool (*cs_chain)(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_en);
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+index c2b6633..3b0bb08 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -59,6 +59,7 @@ struct radv_amdgpu_cs {
+    struct radv_amdgpu_cs_ib_info ib;
+ 
+    struct radeon_winsys_bo *ib_buffer;
++   bool idle_release;
+    uint8_t *ib_mapped;
+    unsigned max_num_buffers;
+    unsigned num_buffers;
+@@ -178,34 +179,6 @@ radv_amdgpu_cs_free_annotation(struct hash_entry *entry)
+    free(entry->data);
+ }
+ 
+-static void
+-radv_amdgpu_cs_destroy(struct ac_cmdbuf *rcs)
+-{
+-   struct radv_amdgpu_cs *cs = radv_amdgpu_cs(rcs);
+-
+-   _mesa_hash_table_destroy(cs->annotations, radv_amdgpu_cs_free_annotation);
+-
+-   if (cs->ib_buffer)
+-      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
+-
+-   for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
+-      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffers[i].bo);
+-
+-   free(cs->ib_buffers);
+-   free(cs->handles);
+-   free(cs->err_buf);
+-   free(cs);
+-}
+-
+-static void
+-radv_amdgpu_init_cs(struct radv_amdgpu_cs *cs, enum amd_ip_type ip_type)
+-{
+-   for (int i = 0; i < ARRAY_SIZE(cs->buffer_hash_table); ++i)
+-      cs->buffer_hash_table[i] = -1;
+-
+-   cs->hw_ip = ip_type;
+-}
+-
+ static enum radeon_bo_domain
+ radv_amdgpu_cs_domain(const struct radeon_winsys *_ws)
+ {
+@@ -230,22 +203,165 @@ radv_amdgpu_cs_domain(const struct radeon_winsys *_ws)
+    return use_sam ? RADEON_DOMAIN_VRAM : RADEON_DOMAIN_GTT;
+ }
+ 
+-static VkResult
+-radv_amdgpu_cs_bo_create(struct radv_amdgpu_cs *cs, uint32_t ib_size)
++static void
++radv_amdgpu_cs_bo_params(const struct radv_amdgpu_cs *cs, enum radeon_bo_domain *domain, enum radeon_bo_flag *flags)
+ {
+-   struct radeon_winsys *ws = &cs->ws->base;
+-
+    /* Avoid memcpy from VRAM when a secondary cmdbuf can't always rely on IB2. */
+    const bool can_always_use_ib2 = cs->ws->info.gfx_level >= GFX8 && cs->hw_ip == AMD_IP_GFX;
+    const bool avoid_vram = cs->is_secondary && !can_always_use_ib2;
+-   const enum radeon_bo_domain domain = avoid_vram ? RADEON_DOMAIN_GTT : radv_amdgpu_cs_domain(ws);
+    const enum radeon_bo_flag gtt_wc_flag = avoid_vram ? 0 : RADEON_FLAG_GTT_WC;
++
++   *domain = avoid_vram ? RADEON_DOMAIN_GTT : radv_amdgpu_cs_domain(&cs->ws->base);
+    /* Bypass GL2 because command buffers are read only once and it's better for latency. */
+-   const enum radeon_bo_flag flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
+-                                     RADEON_FLAG_READ_ONLY | RADEON_FLAG_GL2_BYPASS | gtt_wc_flag;
++   *flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY |
++            RADEON_FLAG_GL2_BYPASS | gtt_wc_flag;
++}
++
++#ifdef HAVE_AMDGPU_DARWIN
++static struct radeon_winsys_bo *
++radv_amdgpu_ib_cache_get(struct radv_amdgpu_winsys *ws, uint64_t size, uint32_t alignment,
++                         enum radeon_bo_domain domain, enum radeon_bo_flag flags)
++{
++   struct radeon_winsys_bo *bo = NULL;
++
++   simple_mtx_lock(&ws->ib_cache.lock);
++   for (uint32_t i = ws->ib_cache.count; i-- > 0;) {
++      if (ws->ib_cache.entries[i].size != size || ws->ib_cache.entries[i].alignment != alignment ||
++          ws->ib_cache.entries[i].domain != domain || ws->ib_cache.entries[i].flags != flags)
++         continue;
++
++      bo = ws->ib_cache.entries[i].bo;
++      ws->ib_cache.size -= size;
++      ws->ib_cache.count--;
++      memmove(&ws->ib_cache.entries[i], &ws->ib_cache.entries[i + 1],
++              (ws->ib_cache.count - i) * sizeof(ws->ib_cache.entries[0]));
++      break;
++   }
++   simple_mtx_unlock(&ws->ib_cache.lock);
++
++   return bo;
++}
++
++static void
++radv_amdgpu_ib_cache_put(struct radv_amdgpu_winsys *ws, struct radeon_winsys_bo *bo, uint32_t alignment,
++                         enum radeon_bo_domain domain, enum radeon_bo_flag flags)
++{
++   struct radeon_winsys_bo *evicted[RADV_AMDGPU_IB_CACHE_COUNT];
++   const uint64_t size = bo->size;
++   uint32_t num_evicted = 0;
++
++   if (size > RADV_AMDGPU_IB_CACHE_SIZE) {
++      ws->base.buffer_destroy(&ws->base, bo);
++      return;
++   }
++
++   simple_mtx_lock(&ws->ib_cache.lock);
++   while (ws->ib_cache.count - num_evicted == RADV_AMDGPU_IB_CACHE_COUNT ||
++          ws->ib_cache.size + size > RADV_AMDGPU_IB_CACHE_SIZE) {
++      ws->ib_cache.size -= ws->ib_cache.entries[num_evicted].size;
++      evicted[num_evicted] = ws->ib_cache.entries[num_evicted].bo;
++      num_evicted++;
++   }
++   ws->ib_cache.count -= num_evicted;
++   memmove(&ws->ib_cache.entries[0], &ws->ib_cache.entries[num_evicted],
++           ws->ib_cache.count * sizeof(ws->ib_cache.entries[0]));
++
++   const uint32_t idx = ws->ib_cache.count++;
++   ws->ib_cache.entries[idx].bo = bo;
++   ws->ib_cache.entries[idx].size = size;
++   ws->ib_cache.entries[idx].alignment = alignment;
++   ws->ib_cache.entries[idx].domain = domain;
++   ws->ib_cache.entries[idx].flags = flags;
++   ws->ib_cache.size += size;
++   simple_mtx_unlock(&ws->ib_cache.lock);
++
++   for (uint32_t i = 0; i < num_evicted; i++)
++      ws->base.buffer_destroy(&ws->base, evicted[i]);
++}
++
++void
++radv_amdgpu_ib_cache_finish(struct radv_amdgpu_winsys *ws)
++{
++   for (uint32_t i = 0; i < ws->ib_cache.count; i++)
++      ws->base.buffer_destroy(&ws->base, ws->ib_cache.entries[i].bo);
++   ws->ib_cache.count = 0;
++   ws->ib_cache.size = 0;
++   simple_mtx_destroy(&ws->ib_cache.lock);
++}
++#endif
++
++static VkResult
++radv_amdgpu_cs_bo_create(struct radv_amdgpu_cs *cs, uint32_t ib_size)
++{
++   struct radeon_winsys *ws = &cs->ws->base;
++   const uint32_t alignment = cs->ws->info.ip[cs->hw_ip].ib_alignment;
++   enum radeon_bo_domain domain;
++   enum radeon_bo_flag flags;
++
++   radv_amdgpu_cs_bo_params(cs, &domain, &flags);
+ 
+-   return ws->buffer_create(ws, ib_size, cs->ws->info.ip[cs->hw_ip].ib_alignment, domain, flags, RADV_BO_PRIORITY_CS, 0,
+-                            &cs->ib_buffer);
++#ifdef HAVE_AMDGPU_DARWIN
++   struct radeon_winsys_bo *bo = radv_amdgpu_ib_cache_get(cs->ws, ib_size, alignment, domain, flags);
++   if (bo) {
++      cs->ib_buffer = bo;
++      return VK_SUCCESS;
++   }
++#endif
++
++   return ws->buffer_create(ws, ib_size, alignment, domain, flags, RADV_BO_PRIORITY_CS, 0, &cs->ib_buffer);
++}
++
++static void
++radv_amdgpu_cs_bo_release(struct radv_amdgpu_cs *cs, struct radeon_winsys_bo *bo)
++{
++#ifdef HAVE_AMDGPU_DARWIN
++   if (cs->idle_release) {
++      enum radeon_bo_domain domain;
++      enum radeon_bo_flag flags;
++
++      radv_amdgpu_cs_bo_params(cs, &domain, &flags);
++      radv_amdgpu_ib_cache_put(cs->ws, bo, cs->ws->info.ip[cs->hw_ip].ib_alignment, domain, flags);
++      return;
++   }
++#endif
++
++   cs->ws->base.buffer_destroy(&cs->ws->base, bo);
++}
++
++#ifdef HAVE_AMDGPU_DARWIN
++static void
++radv_amdgpu_cs_set_idle_release(struct ac_cmdbuf *rcs)
++{
++   radv_amdgpu_cs(rcs)->idle_release = true;
++}
++#endif
++
++static void
++radv_amdgpu_cs_destroy(struct ac_cmdbuf *rcs)
++{
++   struct radv_amdgpu_cs *cs = radv_amdgpu_cs(rcs);
++
++   _mesa_hash_table_destroy(cs->annotations, radv_amdgpu_cs_free_annotation);
++
++   if (cs->ib_buffer)
++      radv_amdgpu_cs_bo_release(cs, cs->ib_buffer);
++
++   for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
++      radv_amdgpu_cs_bo_release(cs, cs->ib_buffers[i].bo);
++
++   free(cs->ib_buffers);
++   free(cs->handles);
++   free(cs->err_buf);
++   free(cs);
++}
++
++static void
++radv_amdgpu_init_cs(struct radv_amdgpu_cs *cs, enum amd_ip_type ip_type)
++{
++   for (int i = 0; i < ARRAY_SIZE(cs->buffer_hash_table); ++i)
++      cs->buffer_hash_table[i] = -1;
++
++   cs->hw_ip = ip_type;
+ }
+ 
+ static VkResult
+@@ -584,7 +700,7 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
+    cs->ws->base.cs_add_buffer(&cs->base, cs->ib_buffer);
+ 
+    for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
+-      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffers[i].bo);
++      radv_amdgpu_cs_bo_release(cs, cs->ib_buffers[i].bo);
+ 
+    cs->num_ib_buffers = 0;
+    cs->ib.ib_mc_address = radv_amdgpu_winsys_bo(cs->ib_buffer)->base.va;
+@@ -1944,6 +2060,9 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
+    ws->base.cs_domain = radv_amdgpu_cs_domain;
+    ws->base.cs_create = radv_amdgpu_cs_create;
+    ws->base.cs_destroy = radv_amdgpu_cs_destroy;
++#ifdef HAVE_AMDGPU_DARWIN
++   ws->base.cs_set_idle_release = radv_amdgpu_cs_set_idle_release;
++#endif
+    ws->base.cs_grow = radv_amdgpu_cs_grow;
+    ws->base.cs_finalize = radv_amdgpu_cs_finalize;
+    ws->base.cs_reset = radv_amdgpu_cs_reset;
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h
+index 77f8e02..ed8f47d 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h
+@@ -43,4 +43,8 @@ radv_amdgpu_ctx(struct radeon_winsys_ctx *base)
+ 
+ void radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws);
+ 
++#ifdef HAVE_AMDGPU_DARWIN
++void radv_amdgpu_ib_cache_finish(struct radv_amdgpu_winsys *ws);
++#endif
++
+ #endif /* RADV_AMDGPU_CS_H */
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+index cf7ab40..4442247 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+@@ -171,6 +171,10 @@ radv_amdgpu_winsys_destroy(struct radeon_winsys *rws)
+          ws->base.buffer_destroy(&ws->base, ws->null_prt_bug.bo);
+    }
+ 
++#ifdef HAVE_AMDGPU_DARWIN
++   radv_amdgpu_ib_cache_finish(ws);
++#endif
++
+    u_rwlock_destroy(&ws->global_bo_list.lock);
+    free(ws->global_bo_list.bos);
+ 
+@@ -284,6 +288,10 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const BITSET_W
+    radv_amdgpu_bo_init_functions(ws);
+    radv_amdgpu_cs_init_functions(ws);
+ 
++#ifdef HAVE_AMDGPU_DARWIN
++   simple_mtx_init(&ws->ib_cache.lock, mtx_plain);
++#endif
++
+    if (ws->info.compiler_info.has_smem_with_null_prt_bug)
+       simple_mtx_init(&ws->null_prt_bug.lock, mtx_plain);
+ 
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
+index bf1236b..279f667 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
+@@ -37,6 +37,11 @@ struct radv_amdgpu_alloc_tracker {
+    uint32_t refcount;
+ };
+ 
++#ifdef HAVE_AMDGPU_DARWIN
++#define RADV_AMDGPU_IB_CACHE_COUNT 32
++#define RADV_AMDGPU_IB_CACHE_SIZE  (32ull * 1024 * 1024)
++#endif
++
+ struct radv_amdgpu_winsys {
+    struct radeon_winsys base;
+    ac_drm_device *dev;
+@@ -70,6 +75,22 @@ struct radv_amdgpu_winsys {
+    uint32_t vm_timeline_syncobj;
+    uint64_t vm_timeline_seq_num;
+ 
++#ifdef HAVE_AMDGPU_DARWIN
++   /* Idle IB BOs, oldest first. */
++   struct {
++      struct {
++         struct radeon_winsys_bo *bo;
++         uint64_t size;
++         uint32_t alignment;
++         enum radeon_bo_domain domain;
++         enum radeon_bo_flag flags;
++      } entries[RADV_AMDGPU_IB_CACHE_COUNT];
++      uint32_t count;
++      uint64_t size;
++      simple_mtx_t lock;
++   } ib_cache;
++#endif
++
+    struct {
+       /* A zero-allocated BO used to map the LOW address space of virtual allocations. */
+       struct radeon_winsys_bo *bo;
+-- 
+2.53.0
+

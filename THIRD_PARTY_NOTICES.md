@@ -159,7 +159,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Mesa RADV Darwin patches (MIT, as Mesa)
 
-`patches/mesa/0018`..`0023` (rdna3-macos, MIT) apply on top of Mesa `f5cb8ee0` plus Vermilion's
+`patches/mesa/0018`..`0024` (rdna3-macos, MIT) apply on top of Mesa `f5cb8ee0` plus Vermilion's
 `patches/mesa/0001..0017`, which this repository references but does not copy. Those 17 patches are MIT, as Mesa:
 `0001..0009` are Cobalt64's Navi48-MacOS RADV Darwin backend (`LICENSES/MIT-Cobalt64.txt`; the same work is in
 `twhippp/7000-macos` `mesa-patches/`), `0010..0017` are Vermilion's (`LICENSES/MIT-Vermilion.txt`). The Mesa tree and
@@ -182,7 +182,7 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 
 `userland/metal-plugin/` points at Vermilion `src/metal-plugin` (same commit): NullMoth Systems' NVIDIA Metal plugin
 with Vermilion's changes, PolyForm-Noncommercial-1.0.0 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`,
-`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0006` are
+`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0007` are
 rdna3-macos changes to that source (`NVMTL_RUNTIME_DIR`, a bundle-relative `libvulkan_radeon.dylib`, an RDNA3Graphics
 GPU selects RADV, the system GPUCompiler `libLLVM.dylib` as the in-memory bitcode reader, GPU copy-out of unaligned
 IOSurfaces, whole framebuffer-fetch draws in Safari's GPU process, no framebuffer fetch where the compiled shader

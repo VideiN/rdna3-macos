@@ -167,5 +167,12 @@ installed copies) together; backups `*.pre-040`. The two work with each other's 
 
 - **Run:** `sudo sh ~/rdna3-staging/install_nvmtl_040.sh`, then reopen Safari.
 - **Roll back:** `sudo ROLLBACK=1 sh install_nvmtl_040.sh` (back to 037 + RADV 035).
+
+**Metal plugin and RADV, task 041 (metal-plugin 0007 + Mesa 0024):** [`install_nvmtl_041.sh`](install_nvmtl_041.sh) (MIT)
+installs `~/rdna3-staging/NVMTLDriver-041` (sha256 `843d5e4b…`) and `libvulkan_radeon-041.dylib` (`837e64a8…`); backups
+`*.pre-041`. Install both or neither: that RADV reuses memory which an older plugin may free too early.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_nvmtl_041.sh`, then reopen Safari.
+- **Roll back:** `sudo ROLLBACK=1 sh install_nvmtl_041.sh` (back to what was installed before, i.e. 040).
 - **Tested** against copies: install, re-run, `rdna3_unaligned_surface_test` (9/0), `rdna3_fishbowl_bench --fish 2000
   --check` with and without `--fetch` (PASS), rollback to the original bytes.

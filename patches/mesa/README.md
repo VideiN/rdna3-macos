@@ -33,6 +33,13 @@ Apply in order, with `git am`:
    `nvmtl_radv_fragment_uses_set_v1(VkPipeline, set)`: 1 or 0 from the compiled fragment shader's `desc_set_used_mask`
    (gathered from the optimised NIR, so a declared but dead descriptor reads as unused), negative when unknown. Read-only;
    nothing in RADV changes. Metal-plugin patch 0006 uses it; without it that plugin behaves as before.
+8. `0024-radv-darwin-reuse-the-ib-bos-of-idle-command-buffers.patch` (task 041): on Darwin, the command-stream (IB) BOs of
+   a reset or destroyed command buffer go to a per-winsys cache (at most 32 BOs and 32 MiB, oldest out first) and the
+   next command stream takes one of the same size, placement and flags. A command buffer starts at 80 KiB and doubles, and
+   each step was an IOKit create plus a CPU map: about 2.4 ms per frame at 6,000 canvas sprites. Only command buffers opt
+   in (`cs_set_idle_release`), since Vulkan lets them be freed only once the GPU is done; queue preambles may still be in
+   flight when RADV destroys them and are freed as before. Needs metal-plugin patch 0007, which no longer frees a command
+   buffer whose completion it did not see.
 
 ```
 git init mesa && cd mesa
@@ -45,4 +52,4 @@ Build (macOS x86_64; meson >= 1.4, Python >= 3.10 with mako / pyyaml / markupsaf
 glslangValidator): Vermilion `scripts/build/radv.sh` options (`-Dvulkan-drivers=amd -Dllvm=disabled
 -Dgallium-drivers= -Dplatforms= ...`), `ninja src/amd/vulkan/libvulkan_radeon.dylib`, `codesign -fs -`.
 
-License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0023; see `THIRD_PARTY_NOTICES.md`).
+License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0024; see `THIRD_PARTY_NOTICES.md`).
