@@ -1,0 +1,132 @@
+From f99a96bb2f6a2fa316c72444a0d55062b85e363d Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Tue, 15 Dec 2026 16:07:53 +0900
+Subject: [PATCH] radv/darwin: query what a graphics pipeline touches besides
+ its attachments
+
+SPDX-License-Identifier: MIT
+Generated-by: LLM
+---
+ src/amd/vulkan/radv_shader_info.c             |  7 ++++++
+ src/amd/vulkan/radv_shader_info.h             |  2 ++
+ .../winsys/amdgpu/radv_darwin_scanout.c       | 25 +++++++++++++++++++
+ .../winsys/amdgpu/radv_darwin_scanout.h       |  8 ++++++
+ 4 files changed, 42 insertions(+)
+
+diff --git a/src/amd/vulkan/radv_shader_info.c b/src/amd/vulkan/radv_shader_info.c
+index 21d94dd..574cd91 100644
+--- a/src/amd/vulkan/radv_shader_info.c
++++ b/src/amd/vulkan/radv_shader_info.c
+@@ -311,6 +311,7 @@ gather_intrinsic_info(const nir_shader *nir, const nir_intrinsic_instr *instr, s
+    case nir_intrinsic_image_deref_samples: {
+       nir_variable *var = nir_deref_instr_get_variable(nir_def_as_deref(instr->src[0].ssa));
+       mark_sampler_desc(var, info);
++      info->uses_image = true;
+       break;
+    }
+    case nir_intrinsic_load_input:
+@@ -349,6 +350,8 @@ gather_intrinsic_info(const nir_shader *nir, const nir_intrinsic_instr *instr, s
+ static void
+ gather_tex_info(const nir_shader *nir, const nir_tex_instr *instr, struct radv_shader_info *info)
+ {
++   info->uses_image = true;
++
+    for (unsigned i = 0; i < instr->num_srcs; i++) {
+       switch (instr->src[i].src_type) {
+       case nir_tex_src_texture_deref:
+@@ -1065,6 +1068,8 @@ radv_nir_shader_info_pass(const struct radv_compiler_info *compiler_info, const
+ {
+    struct nir_function *func = (struct nir_function *)exec_list_get_head_const(&nir->functions);
+ 
++   info->writes_memory |= nir->info.writes_memory;
++
+    if (layout->use_dynamic_descriptors) {
+       info->loads_dynamic_offsets = true;
+ 
+@@ -1538,6 +1543,8 @@ radv_nir_shader_info_merge(const struct radv_shader_stage *src, struct radv_shad
+    dst_info->loads_dynamic_offsets |= src_info->loads_dynamic_offsets;
+    dst_info->loads_dynamic_descriptors_offset_addr |= src_info->loads_dynamic_descriptors_offset_addr;
+    dst_info->desc_set_used_mask |= src_info->desc_set_used_mask;
++   dst_info->writes_memory |= src_info->writes_memory;
++   dst_info->uses_image |= src_info->uses_image;
+    dst_info->uses_view_index |= src_info->uses_view_index;
+    dst_info->uses_prim_id |= src_info->uses_prim_id;
+    dst_info->inline_push_constant_mask |= src_info->inline_push_constant_mask;
+diff --git a/src/amd/vulkan/radv_shader_info.h b/src/amd/vulkan/radv_shader_info.h
+index c141007..47772b4 100644
+--- a/src/amd/vulkan/radv_shader_info.h
++++ b/src/amd/vulkan/radv_shader_info.h
+@@ -82,6 +82,8 @@ struct radv_shader_info {
+    uint64_t inline_push_constant_mask;
+    uint32_t push_constant_size;
+    uint32_t desc_set_used_mask;
++   bool writes_memory;
++   bool uses_image; /* any texture or storage image access */
+    uint32_t user_data_0;
+    uint32_t num_tess_patches;
+    uint32_t esgs_itemsize;       /* Only for VS or TES as ES */
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
+index db61adc..c2bfc06 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
+@@ -14,6 +14,7 @@
+ #include "radv_device.h"
+ #include "radv_device_memory.h"
+ #include "radv_pipeline.h"
++#include "radv_pipeline_graphics.h"
+ #include "radv_shader.h"
+ 
+ struct acd_kext *ac_drm_darwin_kext(ac_drm_device *dev, uint32_t *abi_minor);
+@@ -70,6 +71,30 @@ nvmtl_radv_fragment_uses_set_v1(VkPipeline _pipeline, uint32_t set)
+    return !!(fs->info.desc_set_used_mask & (1u << set));
+ }
+ 
++API int
++nvmtl_radv_graphics_traits_v1(VkPipeline _pipeline)
++{
++   VK_FROM_HANDLE(radv_pipeline, pipeline, _pipeline);
++   if (!pipeline || pipeline->type != RADV_PIPELINE_GRAPHICS)
++      return -EINVAL;
++
++   const VkShaderStageFlags stages = radv_pipeline_to_graphics(pipeline)->active_stages;
++   if (stages & ~(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT))
++      return -ENOTSUP;
++
++   const struct radv_shader *vs = pipeline->shaders[MESA_SHADER_VERTEX];
++   const struct radv_shader *fs = pipeline->shaders[MESA_SHADER_FRAGMENT];
++   if (!vs || ((stages & VK_SHADER_STAGE_FRAGMENT_BIT) && !fs))
++      return -ENOENT;
++
++   int traits = 0;
++   if (vs->info.writes_memory || (fs && fs->info.writes_memory))
++      traits |= NVMTL_RADV_WRITES_MEMORY;
++   if (vs->info.uses_image)
++      traits |= NVMTL_RADV_VERTEX_USES_IMAGE;
++   return traits;
++}
++
+ API int
+ radv_darwin_n48n_call(VkDevice dev, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
+                       uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz)
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
+index 5449f30..9553b3a 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
+@@ -34,6 +34,14 @@ int radv_darwin_scanout_release(VkDevice dev, uint64_t out[2]);
+ uint32_t nvmtl_nvk_surface_dirty(VkDevice dev, uint32_t surface_id, uint32_t plane);
+ int nvmtl_radv_fragment_uses_set_v1(VkPipeline pipeline, uint32_t set);
+ 
++/* What a vertex + fragment pipeline does besides drawing to its attachments, or < 0 when unknown. A driver with this
++ * entry point waits for a barrier whose destination is only the fragment, depth and colour stages at the ME (not later)
++ * when the next command isn't a draw.
++ */
++#define NVMTL_RADV_WRITES_MEMORY     1
++#define NVMTL_RADV_VERTEX_USES_IMAGE 2
++int nvmtl_radv_graphics_traits_v1(VkPipeline pipeline);
++
+ /* ABI 1.11 (Navi48 M6 Stage 1b): the instance-2 (the monitor B's) scanout selectors 22..26 through the SAME connection. radv_darwin_n48n_call passes selectors 22..26 ONLY (anything else: -EPERM; a
+  * kernel with ABI minor < 11: -ENOSYS, and the caller must keep instance 2 OFF). The argument conventions are kcall's: scalar in / out words, one optional struct in and out. radv_darwin_n48n_bo_handle returns
+  * the kernel BO handle of a VkDeviceMemory (for n48n_scan_reg). The six exports above are unchanged. */
+-- 
+2.53.0
+

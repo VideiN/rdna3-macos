@@ -185,6 +185,10 @@ $(BUILD)/rdna3_cgcanvas_bench: tools/rdna3_cgcanvas_bench.m
 	@mkdir -p $(BUILD)
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_cgcanvas_bench.m -framework Foundation -framework CoreGraphics \
 	    -framework IOSurface -o $@
+# task 043: passes that read what the pass before them wrote, as early as a pipeline can
+$(BUILD)/rdna3_pass_hazard_test: tools/rdna3_pass_hazard_test.m
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_pass_hazard_test.m -framework Foundation -framework Metal -o $@
 # task 026 R-f: selector 97 telemetry (run with sudo)
 $(BUILD)/rdna3_telemetry: tools/rdna3_telemetry.c amd/n48n_abi.h
 	@mkdir -p $(BUILD)
@@ -233,7 +237,7 @@ $(BUILD)/rdna3_metal3d_test: tools/rdna3_metal3d_test.m
 msl_test: $(BUILD)/rdna3_msl_test
 mtl_probe: $(BUILD)/rdna3_mtl_probe
 metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosurface_test $(BUILD)/rdna3_unaligned_surface_test \
-    $(BUILD)/rdna3_fishbowl_bench $(BUILD)/rdna3_cgcanvas_bench
+    $(BUILD)/rdna3_fishbowl_bench $(BUILD)/rdna3_cgcanvas_bench $(BUILD)/rdna3_pass_hazard_test
 .PHONY: msl_test mtl_probe metal_tests
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma $(BUILD)/test_cg \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover $(BUILD)/test_vcn

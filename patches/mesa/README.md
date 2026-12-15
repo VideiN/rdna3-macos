@@ -40,6 +40,20 @@ Apply in order, with `git am`:
    in (`cs_set_idle_release`), since Vulkan lets them be freed only once the GPU is done; queue preambles may still be in
    flight when RADV destroys them and are freed as before. Needs metal-plugin patch 0007, which no longer frees a command
    buffer whose completion it did not see.
+9. `0025-vulkan-runtime-no-transfer-stage-in-the-transitions-.patch` (task 043): the automatic layout transitions of a
+   render pass name the transfer stage only if the pass has a resolve attachment. Otherwise it made RADV wait in the command
+   processor instead of in front of the depth/colour stages.
+10. `0026-radv-darwin-query-what-a-graphics-pipeline-touches-b.patch` (task 043): Darwin export
+   `nvmtl_radv_graphics_traits_v1(VkPipeline)`: bit 0 a shader writes memory, bit 1 the vertex stage reads an image,
+   negative when unknown or when the pipeline has stages other than vertex and fragment. Metal-plugin patch 0008 uses it;
+   without it that plugin keeps its full barriers.
+
+**Do not backport upstream's order of `num_rb` and `tcc_rb_non_coherent` (`ac_gpu_info.c`) for this card.** Here
+`tcc_rb_non_coherent` is computed before `num_rb` is set, so it is always true and RADV writes back and invalidates L2 before
+a drawn image is read. In upstream's order Navi31 (24 RBs, 24 TCC blocks) counts as coherent and RADV leaves that out.
+Task 043 tried it, with the same rule for barriers that name no image and metal-plugin 0008: a mip level of a compressed
+1800x1600 image, drawn and read by the next pass, came back with old 8x8 blocks in about 1 of 500 to 1,000 reads
+(`rdna3_pass_hazard_test 2000 images`). The cause inside the GPU is not known.
 
 ```
 git init mesa && cd mesa
@@ -52,4 +66,4 @@ Build (macOS x86_64; meson >= 1.4, Python >= 3.10 with mako / pyyaml / markupsaf
 glslangValidator): Vermilion `scripts/build/radv.sh` options (`-Dvulkan-drivers=amd -Dllvm=disabled
 -Dgallium-drivers= -Dplatforms= ...`), `ninja src/amd/vulkan/libvulkan_radeon.dylib`, `codesign -fs -`.
 
-License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0024; see `THIRD_PARTY_NOTICES.md`).
+License: MIT, as Mesa (`LICENSES/MIT.txt` for 0018..0026; see `THIRD_PARTY_NOTICES.md`).

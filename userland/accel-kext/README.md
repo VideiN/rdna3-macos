@@ -176,3 +176,12 @@ installs `~/rdna3-staging/NVMTLDriver-041` (sha256 `843d5e4b…`) and `libvulkan
 - **Roll back:** `sudo ROLLBACK=1 sh install_nvmtl_041.sh` (back to what was installed before, i.e. 040).
 - **Tested** against copies: install, re-run, `rdna3_unaligned_surface_test` (9/0), `rdna3_fishbowl_bench --fish 2000
   --check` with and without `--fetch` (PASS), rollback to the original bytes.
+
+**Metal plugin and RADV, task 043 (metal-plugin 0008 + Mesa 0025, 0026):** [`install_nvmtl_043.sh`](install_nvmtl_043.sh)
+(MIT) installs `~/rdna3-staging/NVMTLDriver-043` (sha256 `b225423f…`) and `libvulkan_radeon-043.dylib` (`0081846f…`) over
+041; backups `*.pre-043`.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_nvmtl_043.sh`, then reopen Safari.
+- **Roll back:** `sudo ROLLBACK=1 sh install_nvmtl_043.sh` (back to what was installed before, i.e. 041).
+- **Turn off without rolling back:** `NVMTL_SMALL_PASS=0` in a process's environment.
+- **Tested** against copies: install, re-run, rollback to the original bytes.

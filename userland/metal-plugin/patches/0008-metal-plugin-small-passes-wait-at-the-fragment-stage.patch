@@ -1,0 +1,283 @@
+From efece45076bba5d1c5b227fc1c8dc37e1867cad8 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Tue, 15 Dec 2026 16:08:39 +0900
+Subject: [PATCH] metal-plugin: small passes wait at the fragment stages
+
+Core Animation draws a rotated or grouped sprite with two small passes: one
+into a 128x64 texture, cleared, and one back into the canvas. The GPU spent
+its time between them, not in them: every pass was waited for at the top of
+the pipe with a full L2 write-back, and the clear was a separate draw between
+two more barriers because the pass covers only part of its texture.
+
+- A pass that writes nothing but its attachments ends with a dependency to
+  the fragment stages instead of ALL_COMMANDS, and a pass that directly
+  follows one in the same command buffer starts with the same. A pipeline
+  that writes memory, or whose vertex stage reads an image, bound later in
+  the pass puts the full barrier back; so do attachments that share memory
+  with a buffer or heap, any dispatch, copy or clear between the passes,
+  framebuffer fetch, multisampling, and stages other than vertex and
+  fragment. RADV tells what a pipeline does (Mesa patch 0026); without that
+  export nothing changes.
+- A pass that clears its one colour attachment and draws to part of it widens
+  its render area to the attachment and keeps the draws in the asked area with
+  the scissor.
+
+NVMTL_SMALL_PASS=0 turns both off (bit 0: the waits, bit 1: the clear).
+
+Generated-by: LLM
+---
+ nvmtl_vk.c | 109 ++++++++++++++++++++++++++++++++++++++++++++++++++---
+ nvmtl_vk.h |  10 ++++-
+ 2 files changed, 112 insertions(+), 7 deletions(-)
+
+diff --git a/nvmtl_vk.c b/nvmtl_vk.c
+index d65dbbf..7fc24be 100644
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -233,6 +233,23 @@ void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, siz
+     X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkDeviceWaitIdle) X(vkFreeCommandBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetPrimitiveTopology) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdBindVertexBuffers) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkDestroyDescriptorSetLayout) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkCreateSampler) X(vkDestroySampler) X(vkFreeDescriptorSets) X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetDepthBias) X(vkCmdFillBuffer) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkGetBufferDeviceAddress) X(vkCmdWriteTimestamp) X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdCopyQueryPoolResults) X(vkGetQueryPoolResults) X(vkDestroyQueryPool) X(vkResetQueryPool) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatchIndirect) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) \
+     X(vkDestroyBuffer) X(vkFreeMemory) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyFramebuffer) X(vkDestroyCommandPool) \
+     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetDepthBiasEnable)
++/* Task 043. Counts the commands, in any command buffer, that may write memory outside a render pass. Two passes of one
++   command buffer with no such command in between can only depend on each other's attachments (see nvmtl_narrow_exit). */
++static uint64_t g_nonpass_seq = 1;
++#define NVMTL_NONPASS(call) (__atomic_fetch_add(&g_nonpass_seq, 1, __ATOMIC_RELAXED), (call))
++#define pvkCmdDispatch(...)                        NVMTL_NONPASS((pvkCmdDispatch)(__VA_ARGS__))
++#define pvkCmdDispatchIndirect(...)                NVMTL_NONPASS((pvkCmdDispatchIndirect)(__VA_ARGS__))
++#define pvkCmdCopyBuffer(...)                      NVMTL_NONPASS((pvkCmdCopyBuffer)(__VA_ARGS__))
++#define pvkCmdFillBuffer(...)                      NVMTL_NONPASS((pvkCmdFillBuffer)(__VA_ARGS__))
++#define pvkCmdCopyBufferToImage(...)               NVMTL_NONPASS((pvkCmdCopyBufferToImage)(__VA_ARGS__))
++#define pvkCmdCopyImageToBuffer(...)               NVMTL_NONPASS((pvkCmdCopyImageToBuffer)(__VA_ARGS__))
++#define pvkCmdCopyImage(...)                       NVMTL_NONPASS((pvkCmdCopyImage)(__VA_ARGS__))
++#define pvkCmdBlitImage(...)                       NVMTL_NONPASS((pvkCmdBlitImage)(__VA_ARGS__))
++#define pvkCmdClearColorImage(...)                 NVMTL_NONPASS((pvkCmdClearColorImage)(__VA_ARGS__))
++#define pvkCmdClearDepthStencilImage(...)          NVMTL_NONPASS((pvkCmdClearDepthStencilImage)(__VA_ARGS__))
++#define pvkCmdCopyQueryPoolResults(...)            NVMTL_NONPASS((pvkCmdCopyQueryPoolResults)(__VA_ARGS__))
++#define pvkCmdBuildAccelerationStructuresKHR(...)  NVMTL_NONPASS((pvkCmdBuildAccelerationStructuresKHR)(__VA_ARGS__))
++#define pvkCmdCopyAccelerationStructureKHR(...)    NVMTL_NONPASS((pvkCmdCopyAccelerationStructureKHR)(__VA_ARGS__))
+ static int g_dyn3;
+ static int g_provoking;   /* provoking vertex is per-draw dynamic state, and the last vertex can provoke */
+ static int g_divisor;     /* per-instance step rates (VK_KHR_vertex_attribute_divisor), up to g_max_divisor */
+@@ -542,6 +559,7 @@ typedef struct { uint32_t version, surfaceID, plane, pad; uint64_t size_B; } nvm
+ static void (*pnvk_stage_import)(const nvmtl_vram_rec *);
+ static uint32_t (*pnvk_surface_dirty)(VkDevice, uint32_t, uint32_t);
+ static int (*pnvk_sparse)(void);
++static int (*pradv_traits)(VkPipeline);   /* rdna3-macos Mesa patch 0026: bit 0 a stage writes memory, bit 1 the vertex stage reads images, < 0 unknown */
+ static int (*pradv_fs_uses_set)(VkPipeline, uint32_t);   /* 1 read, 0 not read, < 0 unknown (RADV, rdna3-macos Mesa patch 0023) */
+ static int g_qsparse, g_sparse;
+ static int g_extfd;
+@@ -793,6 +811,7 @@ static int nvmtl_vk_initialize(void)
+             pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_image_v1");
+             pnvk_sparse = (int (*)(void))dlsym(g_lib, "nvmtl_nvk_sparse_bind_v1");
+             pradv_fs_uses_set = (int (*)(VkPipeline, uint32_t))dlsym(g_lib, "nvmtl_radv_fragment_uses_set_v1");
++            pradv_traits = (int (*)(VkPipeline))dlsym(g_lib, "nvmtl_radv_graphics_traits_v1");
+         }
+         else { nvlog("vk: %s has no vkGetInstanceProcAddr", NVMTL_ICD_LIB); dlclose(g_lib); g_lib = NULL; }
+     } else {
+@@ -3939,13 +3958,23 @@ static VkResult nvmtl_make_render_pass(const nvk_pipeline *p, uint32_t load, VkR
+     }
+     VkSubpassDescription sp = { 0, VK_PIPELINE_BIND_POINT_GRAPHICS, fetch ? ncol : 0, fetch ? iref : NULL, ncol, ncol ? cref : NULL, anyres ? rref : NULL,
+         p->has_depth ? &dref : NULL, 0, NULL };
+-    const VkSubpassDependency deps[3] = {
++    VkSubpassDependency deps[3] = {
+         { VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
+         { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
+         { 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT } };
++    const VkPipelineStageFlags frag = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
++                                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++    const VkAccessFlags awr = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++    for (int i = 0; i < 2; i++) {   /* see nvmtl_narrow_exit */
++        if (!(load & (i ? NVMTL_RP_NARROW_EXIT : NVMTL_RP_NARROW_ENTRY))) continue;
++        deps[i].srcStageMask = frag; deps[i].srcAccessMask = awr;
++        deps[i].dstStageMask = frag | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        deps[i].dstAccessMask = awr | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
++                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
++    }
+     /* Drag-lag K1 (NVMTL_RP_K1=1): no entry dependency. The previous pass's exit dependency already orders it; Apple's AMD
+        driver also leaves its start-of-pass flush out unless a sampled-after-write hazard is tracked. */
+     const int k1 = nvmtl_rp_k1_on();
+@@ -4327,7 +4356,8 @@ refuse:
+ }
+ _Static_assert(sizeof(((nvk_pipeline *)0)->tess_vb) / sizeof(uint32_t) == NVMTL_TESS_NVB, "nvk_pipeline.tess_vb holds NVMTL_TESS_NVB slots");
+ _Static_assert(NVMTL_LOAD_ALL == (1u << (NVMTL_NCOL + 2)) - 1u, "NVMTL_LOAD_ALL must be every load bit: NVMTL_NCOL colour + depth + stencil");
+-_Static_assert(NVMTL_RPX_MAX == (1u << (NVMTL_NCOL + 2)) - 4u, "NVMTL_RPX_MAX must be every nonzero load key minus the 3 that rpv[] holds");
++_Static_assert((NVMTL_LOAD_ALL | NVMTL_RP_NARROW_EXIT | NVMTL_RP_NARROW_ENTRY) == (1u << (NVMTL_NCOL + 4)) - 1u, "the narrow bits must follow the load bits");
++_Static_assert(NVMTL_RPX_MAX == (1u << (NVMTL_NCOL + 4)) - 4u, "NVMTL_RPX_MAX must be every nonzero load / narrow key minus the 3 that rpv[] holds");
+ 
+ static void nvmtl_failed_pipeline(nvk_pipeline *pipeline)
+ {
+@@ -5116,7 +5146,7 @@ static void *nvmtl_rp_variant(nvk_pipeline *p, uint32_t load, uint32_t was)
+     uint32_t cf[NVMTL_NCOL], rmask, ncol = nvmtl_rt_shape(p, cf, &rmask), keep = 0;
+     for (uint32_t i = 0; i < ncol; i++) if (cf[i]) keep |= NVMTL_LOAD_COLOUR(i);
+     if (p->has_depth) keep |= NVMTL_LOAD_DEPTH | (p->has_stencil ? NVMTL_LOAD_STENCIL : 0u);
+-    load &= keep;
++    load &= keep | NVMTL_RP_NARROW_EXIT | NVMTL_RP_NARROW_ENTRY;
+     {
+         static uint32_t seenmrt, seenany;
+         if (ncol >= 2 && !(__atomic_fetch_or(&seenmrt, 1u << ncol, __ATOMIC_RELAXED) & (1u << ncol)))
+@@ -5180,7 +5210,38 @@ static void nvmtl_clear_colour(VkClearColorValue *cv, uint32_t fmt, const float
+     }
+ }
+ 
++/* Task 043: small passes. Core Animation draws a rotated or grouped sprite with two small passes, and waiting for the previous
++   pass at the top of the pipe (what ALL_COMMANDS -> ALL_COMMANDS asks for) kept the command processor idle between them.
++   A pass that writes nothing but its attachments can be waited for by the fragment stages of the next pass, as long as
++   nothing before those stages can see an attachment:
++   - EXIT is narrow when the pass's attachments share no memory with a buffer or a heap neighbour and its first pipeline
++     writes no memory. If a later pipeline of the pass does (or is unknown), end_render adds the wide barrier.
++   - ENTRY is narrow when a narrow pass was the last command before this one in the same command buffer and the first
++     pipeline's vertex stage reads no image. If a later pipeline's does, bind_pipeline adds the wide barrier.
++   Commands other than draws still wait before they start: the RADV that exports nvmtl_radv_graphics_traits_v1 waits at the
++   ME for them, and without that export nothing is narrowed. NVMTL_SMALL_PASS: bit 0 this, bit 1 the clear below. */
++static unsigned nvmtl_small_pass(void)
++{
++    static int v = -1;
++    if (v < 0) { const char *e = getenv("NVMTL_SMALL_PASS"); v = e && *e ? atoi(e) & 3 : 3; }
++    return (unsigned)v;
++}
++static int nvmtl_traits(nvk_pipeline *p)
++{
++    if (!p->pipe || !pradv_traits) return -1;
++    if (__atomic_load_n(&p->traits_of, __ATOMIC_ACQUIRE) == p->pipe) return p->traits;
++    const int t = pradv_traits((VkPipeline)p->pipe);   /* two threads may both ask: the answer is the same */
++    __atomic_store_n(&p->traits, t, __ATOMIC_RELAXED); __atomic_store_n(&p->traits_of, p->pipe, __ATOMIC_RELEASE);
++    return t;
++}
++static int nvmtl_narrow_exit(const nvk_pass *ps, const nvk_pipeline *p, int traits, uint32_t ncol)
++{
++    if (!(nvmtl_small_pass() & 1u) || traits < 0 || (traits & 1) || p->samples > 1 || p->fetch_mask || !ncol) return 0;
++    for (uint32_t i = 0; i < NVMTL_NCOL; i++) if (ps->col[i] && ps->col[i]->placed) return 0;
++    return !(ps->ds && ps->ds->placed);
++}
+ static void nvmtl_private_depth_layout(nvk_cmdbuf *, nvk_image *, VkImageLayout);
++void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c);
+ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+ {
+     if (!p->rp || !ps->w || !ps->h) { nvlog("begin_render: apps2 no render pass or a %ux%u pass — pass REFUSED", ps->w, ps->h); return -1; }
+@@ -5221,6 +5282,16 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+         if (ps->ds->fmt != p->dfmt) { static int said; if (said++ < 4) nvlog("begin_render: apps2 depth: the pipeline's format %u on a format-%u texture (census)", p->dfmt, ps->ds->fmt); }
+     }
+     nvk_pass full;
++    c->area_w = c->area_h = 0;
++    /* One colour attachment, larger than the render area, cleared: the pass itself clears it, with the render area widened to
++       the attachment and the draws held to the asked area by the scissor, instead of two barriers and a separate clear. */
++    if ((nvmtl_small_pass() & 2u) && ncol == 1 && cf[0] && ps->col[0] && !ps->ds && !ps->dsview && !p->has_depth && p->samples <= 1 &&
++        !ps->res[0] && ps->layers <= 1 && !(ps->load & NVMTL_LOAD_COLOUR(0)) && !c->in_rp && ps->col[0]->mtl_type != 7 &&
++        (!ps->colfmt[0] || ps->colfmt[0] == ps->col[0]->fmt) && ps->colw[0] >= ps->w && ps->colh[0] >= ps->h &&
++        (ps->colw[0] > ps->w || ps->colh[0] > ps->h)) {
++        c->area_w = ps->w; c->area_h = ps->h;
++        full = *ps; full.w = ps->colw[0]; full.h = ps->colh[0]; ps = &full;
++    }
+     {
+         uint32_t add = 0;
+         const uint32_t nl = ps->layers > 1 ? ps->layers : 1u;
+@@ -5331,7 +5402,13 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+     VkClearValue cv[2 * NVMTL_NCOL + 1]; uint32_t ncv = 0; memset(cv, 0, sizeof cv);
+     for (uint32_t i = 0; i < ncol; i++) if (cf[i]) { nvmtl_clear_colour(&cv[ncv].color, cf[i], ps->clear[i]); ncv++; }
+     if (p->has_depth) { cv[ncv].depthStencil.depth = ps->clear_depth; cv[ncv].depthStencil.stencil = ps->clear_stencil; ncv++; }
+-    void *rpUse = rpShape ? rpShape : nvmtl_rp_variant(p, ps->load, was);
++    const int traits = rpShape ? -1 : nvmtl_traits(p);
++    c->rp_exit_narrow = !rpShape && nvmtl_narrow_exit(ps, p, traits, ncol);
++    c->rp_entry_narrow = c->rp_exit_narrow && !(traits & 2) && c->narrow_seq &&
++                         c->narrow_seq == __atomic_load_n(&g_nonpass_seq, __ATOMIC_RELAXED);
++    c->rp_writes = 0; c->narrow_seq = 0;
++    void *rpUse = rpShape ? rpShape : nvmtl_rp_variant(p, ps->load | (c->rp_exit_narrow ? NVMTL_RP_NARROW_EXIT : 0u) |
++                                                             (c->rp_entry_narrow ? NVMTL_RP_NARROW_ENTRY : 0u), was);
+     if (!rpUse) rpUse = p->rp;
+     VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, (VkRenderPass)rpUse, c->fb,
+         { { 0, 0 }, { ps->w, ps->h } }, ncv, cv };
+@@ -5362,7 +5439,8 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
+     for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
+     c->fetch_set = NULL;
+     if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
+-    VkViewport vp = { 0, (float)ps->h, (float)ps->w, -(float)ps->h, 0, 1 }; VkRect2D sc = { { 0, 0 }, { ps->w, ps->h } };
++    const uint32_t aw = c->area_w ? c->area_w : ps->w, ah = c->area_h ? c->area_h : ps->h;
++    VkViewport vp = { 0, (float)ah, (float)aw, -(float)ah, 0, 1 }; VkRect2D sc = { { 0, 0 }, { aw, ah } };
+     pvkCmdSetViewport(c->cb, 0, 1, &vp); pvkCmdSetScissor(c->cb, 0, 1, &sc);
+     return 0;
+ }
+@@ -5884,11 +5962,25 @@ void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t i
+     NVMTL_SEMU_DRAW(c, pvkCmdDraw(c->cb, count, n, first, baseInstance));
+ }
+ void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h)
+-{ VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, 0, 1, &r); }
++{
++    if (c->area_w) {   /* the render area is wider than the pass asked for: the scissor holds the draws to it */
++        const uint32_t x0 = x > 0 ? (uint32_t)x : 0u, y0 = y > 0 ? (uint32_t)y : 0u;
++        const int64_t x1 = (int64_t)x + w, y1 = (int64_t)y + h;
++        const int64_t ex = x1 < (int64_t)c->area_w ? x1 : (int64_t)c->area_w, ey = y1 < (int64_t)c->area_h ? y1 : (int64_t)c->area_h;
++        x = (int32_t)x0; y = (int32_t)y0;
++        w = ex > (int64_t)x0 ? (uint32_t)(ex - x0) : 0u; h = ey > (int64_t)y0 ? (uint32_t)(ey - y0) : 0u;
++    }
++    VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, 0, 1, &r);
++}
+ void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
+     if (p->pipe && c->graphics_pipeline == p->pipe) return;
+     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe);
+     c->graphics_pipeline = p->pipe;
++    if (c->in_rp && (c->rp_exit_narrow || c->rp_entry_narrow)) {
++        const int traits = nvmtl_traits(p);
++        if (traits < 0 || (traits & 1)) c->rp_writes = 1;
++        if (c->rp_entry_narrow && traits) { nvmtl_vk_cmd_barrier(c); c->rp_entry_narrow = 0; }
++    }
+ }
+ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
+     static const VkPrimitiveTopology map[5] = { VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+@@ -6022,6 +6114,11 @@ int nvmtl_pt_armed(void)
+ }
+ void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
+     pvkCmdEndRenderPass(c->cb); c->in_rp = 0;
++    if (c->rp_exit_narrow) {
++        if (c->rp_writes) nvmtl_vk_cmd_barrier(c);
++        else c->narrow_seq = __atomic_load_n(&g_nonpass_seq, __ATOMIC_RELAXED);
++    }
++    c->rp_exit_narrow = c->rp_entry_narrow = 0; c->area_w = c->area_h = 0;
+     if (c->pt_open && c->pt_pool) { pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--; }
+     (void)nvmtl_counter_flush(c); }
+ 
+diff --git a/nvmtl_vk.h b/nvmtl_vk.h
+index 2681f51..4e91525 100644
+--- a/nvmtl_vk.h
++++ b/nvmtl_vk.h
+@@ -14,12 +14,15 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc;
+ #define NVMTL_NVAR 16
+ #define NVMTL_NVAR_MAX 4096
+ #define NVMTL_NCOL 8
+-#define NVMTL_RPX_MAX  1020
++#define NVMTL_RPX_MAX  4092
+ #define NVMTL_RPX_GROW 4
+ #define NVMTL_LOAD_COLOUR(i) ((i) ? (1u << ((i) + 2)) : 1u)
+ #define NVMTL_LOAD_DEPTH 2u
+ #define NVMTL_LOAD_STENCIL 4u
+ #define NVMTL_LOAD_ALL 0x3ffu
++/* render pass variant bits next to the load bits: external dependencies that end / start at the fragment stages (task 043) */
++#define NVMTL_RP_NARROW_EXIT  0x400u
++#define NVMTL_RP_NARROW_ENTRY 0x800u
+ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2];
+     void *rpv[4]; uint32_t cfmt;
+     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
+@@ -41,6 +44,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
+     uint32_t skip_draws;   /* NVMTL_SKIP_FS names this fragment shader: its draws are not recorded (hang bisection) */
+     uint32_t fetch_tag;    /* fetch_mask != 0: FNV-1a of the fragment SPIR-V, the fetch census's name for this pipeline */
+     uint32_t fetch_dead;   /* the declared [[color(n)]] mask when the compiled shader reads none of it: fetch_mask is 0 (task 040) */
++    void *traits_of; int traits;   /* what RADV says of the VkPipeline `traits_of`, asked once (task 043) */
+ } nvk_pipeline;
+ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
+ typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
+@@ -89,6 +93,10 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
+                  uint32_t dynb_mask[2]; /* NVMTL_DYNBUF: the dynamic buffer slots that set holds a real buffer in, per stage */
+                  /* Vulkan graphics bindings persist until changed; compute has its own bind point. */
+                  void *graphics_pipeline, *graphics_layout, *graphics_sets[3];
++                 /* task 043: the open pass's external dependencies are narrow; it bound a pipeline that may write memory; the
++                    value of g_nonpass_seq when the last narrow pass of this command buffer ended (0: none). The scissor limit
++                    of a pass whose render area was widened to clear its whole attachment (0: none). */
++                 unsigned rp_exit_narrow, rp_entry_narrow, rp_writes; uint64_t narrow_seq; uint32_t area_w, area_h;
+                  uint32_t graphics_set_count, graphics_offset_count, graphics_offsets[2 * (NVMTL_DYNBUF_MAX + 1)];
+                } nvk_cmdbuf;
+ int  nvmtl_vk_init(void);
+-- 
+2.53.0
+

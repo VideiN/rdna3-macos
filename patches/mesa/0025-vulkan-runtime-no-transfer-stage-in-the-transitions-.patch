@@ -1,0 +1,123 @@
+From 64e42395a954fd30f87f9ce8d1b74c9c2010db46 Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Tue, 15 Dec 2026 16:07:53 +0900
+Subject: [PATCH] vulkan/runtime: no transfer stage in the transitions of a
+ render pass without resolves
+
+SPDX-License-Identifier: MIT
+Generated-by: LLM
+---
+ src/vulkan/runtime/vk_render_pass.c | 26 ++++++++++++++++++--------
+ src/vulkan/runtime/vk_render_pass.h |  3 +++
+ 2 files changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_render_pass.c b/src/vulkan/runtime/vk_render_pass.c
+index e63faa8..d480d30 100644
+--- a/src/vulkan/runtime/vk_render_pass.c
++++ b/src/vulkan/runtime/vk_render_pass.c
+@@ -521,6 +521,8 @@ vk_common_CreateRenderPass2(VkDevice _device,
+             vk_find_struct_const(desc->pNext, MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
+       if (mrtss && !mrtss->multisampledRenderToSingleSampledEnable)
+          mrtss = NULL;
++      if (mrtss)
++         pass->has_resolve = true;
+ 
+       subpass->attachment_count = num_subpass_attachments2(desc);
+       subpass->attachments = next_subpass_attachment;
+@@ -577,6 +579,7 @@ vk_common_CreateRenderPass2(VkDevice _device,
+ 
+       if (desc->pResolveAttachments) {
+          subpass->color_resolve_count = desc->colorAttachmentCount;
++         pass->has_resolve = true;
+          subpass->color_resolve_attachments = next_subpass_attachment;
+          next_subpass_attachment += desc->colorAttachmentCount;
+ 
+@@ -610,6 +613,7 @@ vk_common_CreateRenderPass2(VkDevice _device,
+       if (ds_resolve) {
+          if (ds_resolve->pDepthStencilResolveAttachment &&
+              ds_resolve->pDepthStencilResolveAttachment->attachment != VK_ATTACHMENT_UNUSED) {
++            pass->has_resolve = true;
+             subpass->depth_stencil_resolve_attachment = next_subpass_attachment++;
+ 
+             vk_subpass_attachment_init(subpass->depth_stencil_resolve_attachment,
+@@ -1439,7 +1443,8 @@ vk_image_layout_are_all_aspects_read_only(VkImageLayout layout,
+ }
+ 
+ static struct stage_access
+-stage_access_for_layout(VkImageLayout layout, VkImageAspectFlags aspects)
++stage_access_for_layout(VkImageLayout layout, VkImageAspectFlags aspects,
++                        bool may_resolve)
+ {
+    VkPipelineStageFlagBits2 stages = 0;
+    VkAccessFlagBits2 access = 0;
+@@ -1457,8 +1462,10 @@ stage_access_for_layout(VkImageLayout layout, VkImageAspectFlags aspects)
+          access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+ 
+          /* It might be a resolve attachment */
+-         stages |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+-         access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
++         if (may_resolve) {
++            stages |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++            access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
++         }
+       }
+    } else {
+       /* Color */
+@@ -1469,8 +1476,10 @@ stage_access_for_layout(VkImageLayout layout, VkImageAspectFlags aspects)
+                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+ 
+          /* It might be a resolve attachment */
+-         stages |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+-         access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
++         if (may_resolve) {
++            stages |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++            access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
++         }
+       }
+    }
+ 
+@@ -1482,6 +1491,7 @@ stage_access_for_layout(VkImageLayout layout, VkImageAspectFlags aspects)
+ 
+ static void
+ transition_image_range(const struct vk_image_view *image_view,
++                       bool may_resolve,
+                        VkImageSubresourceRange range,
+                        VkImageLayout old_layout,
+                        VkImageLayout new_layout,
+@@ -1521,8 +1531,8 @@ transition_image_range(const struct vk_image_view *image_view,
+           * possible for the given layouts.
+           */
+          struct stage_access src_sa, dst_sa;
+-         src_sa = stage_access_for_layout(old_layout, range.aspectMask);
+-         dst_sa = stage_access_for_layout(new_layout, range.aspectMask);
++         src_sa = stage_access_for_layout(old_layout, range.aspectMask, may_resolve);
++         dst_sa = stage_access_for_layout(new_layout, range.aspectMask, may_resolve);
+ 
+          assert(*barrier_count < max_barrier_count);
+          barriers[(*barrier_count)++] = (VkImageMemoryBarrier2) {
+@@ -1794,7 +1804,7 @@ transition_attachment(struct vk_command_buffer *cmd_buffer,
+          range.layerCount = framebuffer->layers;
+       }
+ 
+-      transition_image_range(image_view, range,
++      transition_image_range(image_view, pass->has_resolve, range,
+                              att_view_state->layout, layout,
+                              att_view_state->stencil_layout, stencil_layout,
+                              att_view_state->sample_locations,
+diff --git a/src/vulkan/runtime/vk_render_pass.h b/src/vulkan/runtime/vk_render_pass.h
+index 302a960..8597715 100644
+--- a/src/vulkan/runtime/vk_render_pass.h
++++ b/src/vulkan/runtime/vk_render_pass.h
+@@ -268,6 +268,9 @@ struct vk_render_pass {
+     */
+    bool is_multiview;
+ 
++   /** True if a subpass may resolve to one of the attachments */
++   bool has_resolve;
++
+    /** Views used by this render pass or 1 for non-multiview */
+    uint32_t view_mask;
+ 
+-- 
+2.53.0
+
