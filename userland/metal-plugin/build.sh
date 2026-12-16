@@ -12,7 +12,8 @@ OUT=$(mkdir -p "${3:?output dir}" && cd "$3" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 W="$OUT/metal-plugin-src"
 (cd "$(dirname "$SRC")" && shasum -a 256 -c "$HERE/SOURCE.sha256" --quiet) || { echo "source does not match SOURCE.sha256" >&2; exit 1; }
-rm -rf "$W" && cp -R "$SRC" "$W" && chmod -R u+w "$W"
+if [ -e "$W" ]; then mv "$W" "$W.old-$(date +%Y%m%d%H%M%S)"; fi   # nothing is deleted
+cp -R "$SRC" "$W" && chmod -R u+w "$W"
 for p in "$HERE"/patches/*.patch; do patch -s -p1 -d "$W" < "$p"; done
 B="$OUT/NVMTLDriver.bundle/Contents"
 mkdir -p "$B/MacOS"

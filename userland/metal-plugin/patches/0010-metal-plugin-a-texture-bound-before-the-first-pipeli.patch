@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000010 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Wed, 16 Dec 2026 13:06:00 +0900
+Subject: [PATCH] metal-plugin: a texture bound before the first pipeline
+
+A texture reaches a shader as a slot in the bindless heap, and the heap was made
+with the process's first pipeline. A texture bound before that got slot 0, the
+dummy, and the draw read transparent black. RenderBox binds first and makes the
+pipeline afterwards, so in a process whose first drawing was an icon made from a
+bitmap, that icon lost its picture.
+
+The heap is now made when the first texture asks for a slot.
+
+Generated-by: LLM
+---
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -2621,7 +2621,9 @@
+ static int nvmtl_bl_find_locked(const void *v) { uint32_t h = nvmtl_bl_hash(v); while (g_bl_key[h]) { if (g_bl_key[h] == v) return (int)h; h = (h + 1) & (NVMTL_BL_CAP - 1); } return -1; }
+ uint32_t nvmtl_bl_slot(void *view)
+ {
+-    if (!view || !g_heapSet) return 0;
++    // The heap is made with the first pipeline, and an encoder may bind a texture before that (RenderBox does: an icon
++    // drawn from a bitmap is the first thing its process draws). WAS: such a texture got slot 0 and the draw read the dummy.
++    if (!view || (!g_heapSet && ensure_descriptors()) || !g_heapSet) return 0;
+     pthread_mutex_lock(&g_bl_lock);
+     if (!g_bl_key) { g_bl_key = (void **)calloc(NVMTL_BL_CAP, sizeof *g_bl_key); g_bl_val = (uint32_t *)calloc(NVMTL_BL_CAP, sizeof *g_bl_val);
+         if (!g_bl_key || !g_bl_val) { free(g_bl_key); free(g_bl_val); g_bl_key = NULL; g_bl_val = NULL; pthread_mutex_unlock(&g_bl_lock); return 0; } }
+--
+rdna3-macos

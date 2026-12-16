@@ -177,6 +177,17 @@ installs `~/rdna3-staging/NVMTLDriver-041` (sha256 `843d5e4b…`) and `libvulkan
 - **Tested** against copies: install, re-run, `rdna3_unaligned_surface_test` (9/0), `rdna3_fishbowl_bench --fish 2000
   --check` with and without `--fetch` (PASS), rollback to the original bytes.
 
+**Metal plugin, task 050 (metal-plugin 0009, 0010: app icons):** [`install_050.sh`](install_050.sh) (MIT) installs
+`~/rdna3-staging/NVMTLDriver-050` (sha256 `0dff321b…`) over 043's; RADV 045, translator 047 and the decoder stay. Backup
+`NVMTLDriver.bundle-NVMTLDriver.pre-050`.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_050.sh`, then restart. Blank pictures that IconServices stored before the
+  update can stay: move its store aside before the restart (nothing is deleted):
+  `sudo mv /Library/Caches/com.apple.iconservices.store{,.off-050}`,
+  `C=$(getconf DARWIN_USER_CACHE_DIR); mv "${C}com.apple.iconservices" "${C}com.apple.iconservices.off-050"; mv "${C}com.apple.dock.iconcache" "${C}com.apple.dock.iconcache.off-050"`.
+- **Roll back:** `sudo ROLLBACK=1 sh install_050.sh`, then restart.
+- **Tested** against a copy: install, re-run, rollback, reinstall, a wrong staged file. The icon commands were not run.
+
 **RADV, task 045 (Mesa 0027, Vulkan Video decode):** [`install_vulkan_045.sh`](install_vulkan_045.sh) (MIT) installs
 `~/rdna3-staging/libvulkan_radeon-045.dylib` (sha256 `824ca377…`) over 043's; the Metal plugin stays. Backups `*.pre-045`.
 

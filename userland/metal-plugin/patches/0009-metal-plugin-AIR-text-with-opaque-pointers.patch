@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000009 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Wed, 16 Dec 2026 13:05:00 +0900
+Subject: [PATCH] metal-plugin: AIR text with opaque pointers
+
+Every app icon in macOS 26's Apps view was transparent. The system's libLLVM
+(patch 0003) prints typed pointers, `float addrspace(2)* %x`, while this plugin
+and the translator are written for `ptr addrspace(2) %x`. Most shaders came out
+right anyway; what did not, did so without an error:
+
+- a vertex function that walks a buffer with a pointer (a phi of pointers) read
+  zero through it. RenderBox's path_exterior_vertex does, for every curve, and
+  an icon's last step is a rounded-rectangle mask: nothing was left of it.
+- the translator found no visible-function references, so RenderBox's custom
+  effects were refused instead of being linked.
+
+The reader now asks its own LLVMContext for opaque pointers (a C++ method that
+library exports; contexts of other users in the process are not touched).
+Without the method, or with NVMTL_TYPED_POINTERS=1, nothing changes.
+
+Both caches get another name with it: the text cache by file extension, the
+SPIR-V cache by its tag. Library functions are cached by their bitcode, so
+without that the zeros translated earlier would keep being used.
+
+Generated-by: LLM
+---
+--- a/NVMTLLibraryLoad.m
++++ b/NVMTLLibraryLoad.m
+@@ -97,6 +97,7 @@
+ static nvmtl_lower_mesh2_fn xlate_lower_mesh2;
+ static char kNVMTLTableFns;
+ 
++static BOOL nvmtl_air_text_opaque(void);
+ static int nvmtl_xlate_ready(void) {
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+@@ -107,6 +108,9 @@
+         void *h = dlopen(xpath, RTLD_NOW | RTLD_LOCAL);
+         if (h) nvmtl_translator_cache_tag(xpath, gXlateTag, sizeof gXlateTag);
+         if (!getenv("NVMTL_NO_AIR_UNROLL")) strlcat(gXlateTag, "-u2", sizeof gXlateTag);
++        // Library functions are cached by their bitcode, not by the text the translator read: what an earlier build translated
++        // from typed-pointer text must not answer for this one.
++        if (nvmtl_air_text_opaque()) strlcat(gXlateTag, "-op", sizeof gXlateTag);
+         if (!h) { nvlog("translate: dlopen(%s): %s", NVMTL_XLATE_LIB, dlerror()); return; }
+         xlate = (nvmtl_translate_fn)dlsym(h, "nvmtl_translate");
+         { char tid[1200];
+@@ -481,7 +485,7 @@
+     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+     return [[nvmtl_aircache_dir() stringByAppendingPathComponent:@(hex)] stringByAppendingPathExtension:
+-            nvmtl_air_unroll_wanted(air) ? @"u2.ll" : @"ll"];
++            [(nvmtl_air_text_opaque() ? @"op." : @"") stringByAppendingString:nvmtl_air_unroll_wanted(air) ? @"u2.ll" : @"ll"]];
+ }
+ 
+ static BOOL nvmtl_run_air_opt(const char *input, const char *output) {
+@@ -522,6 +526,10 @@
+ static void (*nvLLVMDisposeMemoryBuffer)(void *);
+ static int (*nvLLVMParseBitcodeInContext2)(void *, void *, void **);
+ static char *(*nvLLVMPrintModuleToString)(void *);
++// rdna3-macos (task 050): LLVMContext::setOpaquePointers(bool) const, per context. The system's libLLVM prints typed pointers
++// (`float addrspace(2)* %x`) by default, while this plugin and the translator are written for `ptr addrspace(2) %x`: with the
++// old spelling the translator finds no visible-function references and reads zeros through a pointer phi, without an error.
++static void (*nvLLVMContextSetOpaquePointers)(const void *context, bool enable);
+ static void (*nvLLVMDisposeModule)(void *);
+ static void (*nvLLVMDisposeMessage)(char *);
+ static char *(*nvLLVMGetDiagInfoDescription)(void *);
+@@ -642,11 +650,15 @@
+             nvLLVMRunPasses = NULL; nvlog("library: air unroll unavailable - libLLVM lacks the pass-builder API"); }
+         if (nvLLVMRunPasses && !nvmtl_llvm_walk_load(&gLLVMWalk, library)) {
+             nvLLVMRunPasses = NULL; nvlog("library: air unroll unavailable - libLLVM lacks the IR-walk API the byte-GEP retype needs"); }
++        if (!getenv("NVMTL_TYPED_POINTERS"))
++            nvLLVMContextSetOpaquePointers = (void (*)(const void *, bool))dlsym(library, "_ZNK4llvm11LLVMContext17setOpaquePointersEb");
+         ready = YES;
+-        nvlog("library: in-memory bitcode reader ready");
++        nvlog("library: in-memory bitcode reader ready (%s)", nvLLVMContextSetOpaquePointers ? "opaque pointers" : "pointers as this libLLVM prints them");
+     });
+     return ready;
+ }
++// Text cached by a build that printed typed pointers must not be found again: it has another file name.
++static BOOL nvmtl_air_text_opaque(void) { return nvmtl_bitcode_reader_ready() && nvLLVMContextSetOpaquePointers != NULL; }
+ #define NVMTL_AIR_UNROLL_PIPELINE "function(sroa,loop(loop-rotate),indvars,loop-unroll<O3>,sroa,simplifycfg,early-cse)"
+ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
+     static int off = -1; if (off < 0) off = getenv("NVMTL_NO_AIR_UNROLL") != NULL;
+@@ -667,6 +679,7 @@
+     }
+     void *context = nvLLVMContextCreate();
+     if (!context) return nil;
++    if (nvLLVMContextSetOpaquePointers) nvLLVMContextSetOpaquePointers(context, true);   // before the context has any pointer type
+     nvLLVMContextSetDiagnosticHandler(context, nvmtl_llvm_diagnostic, NULL);
+     void *buffer = nvLLVMCreateMemoryBufferWithMemoryRangeCopy(air.bytes, air.length, "nvmtl-air");
+     void *module = NULL; NSString *result = nil;
+--
+rdna3-macos
