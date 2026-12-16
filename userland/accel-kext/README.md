@@ -203,6 +203,18 @@ installs `~/rdna3-staging/NVMTLDriver-041` (sha256 `843d5e4b…`) and `libvulkan
 rest stays. Backup `NVMTLDriver.bundle-NVMTLDriver.pre-053`. Run and roll back as for 051, with `install_053.sh`.
 - **Tested** against a copy: install, re-run, rollback, reinstall, a wrong staged file.
 
+**Metal plugin and translator, task 054 (metal-plugin 0013, translator 0002, PerfPowerServices):**
+[`install_054.sh`](install_054.sh) (MIT) installs `~/rdna3-staging/NVMTLDriver-054` (sha256 `850dd99c…`: the shader cache
+works in Safari's sandbox) and `libnvmtl_translate-054.dylib` (`9160e65b…`: the iOS Simulator's ASTC decoder), and sets
+`SMCMonitorCadence` to 0 in `/Library/Preferences/com.apple.powerlogd`. PerfPowerServices asks the SMC for its keys by index
+until the SMC says that the index is out of range (0xB8). QEMU's `isa-applesmc` answers "bad command" (0x82) to every index,
+so the loop never ends and takes one virtual CPU. With 0 that monitor does not start. `KEEP_SMC_MONITOR=1` leaves it out.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_054.sh`, then restart. The first login is slower once: a new translator makes
+  every cached shader again.
+- **Roll back:** `sudo ROLLBACK=1 sh install_054.sh`, then restart (backups `*.pre-054` next to the bundle).
+- **Tested** against a copy of the bundle and of the preferences file: install, re-run, rollback, reinstall.
+
 **Metal plugin, task 050 (metal-plugin 0009, 0010: app icons):** [`install_050.sh`](install_050.sh) (MIT) installs
 `~/rdna3-staging/NVMTLDriver-050` (sha256 `0dff321b…`) over 043's; RADV 045, translator 047 and the decoder stay. Backup
 `NVMTLDriver.bundle-NVMTLDriver.pre-050`.

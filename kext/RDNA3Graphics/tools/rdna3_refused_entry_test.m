@@ -5,9 +5,10 @@
 // The iOS Simulator makes a library from the same bytes again and again and asks for its ASTC kernel each time; every
 // request cost 0.3 s or more of CPU and failed (metal-plugin patch 0012).
 //   rdna3_refused_entry_test <file.metallib> <refused function> [<working function>]
-// e.g. default.metallib of the simulator runtime's MTLSimDriver.framework, function astc. Both functions are asked for
-// N times from new libraries. PASS: the refused one is nil every time and later requests take under 20 ms; the working
-// one is found every time. Exit 2 = the translator now accepts the function, so the test says nothing. Uses the
+//   rdna3_refused_entry_test build/rdna3_refused_entry_test.metallib refused accepted
+// Both functions are asked for N times from new libraries. PASS: the refused one is nil every time, and later requests
+// take under 20 ms and under a fifth of the first; the working one is found every time. Exit 2 = the translator accepts the
+// function, so the test says nothing (the simulator's own `astc` since translator patch 0002, task 054). Uses the
 // installed plugin.
 // Build: clang -fobjc-arc -O2 -Wall -Wextra -Werror rdna3_refused_entry_test.m -framework Foundation -framework Metal
 //          -o rdna3_refused_entry_test
@@ -36,7 +37,7 @@ int main(int argc, char **argv)
 			if (i == 0) first = ms; else if (ms > worst) worst = ms;
 			if (argc > 3 && ![lib newFunctionWithName:@(argv[3])]) { printf("%s not found, request %d\n", argv[3], i); bad++; }
 		}
-		const BOOL ok = !bad && worst < 20;
+		const BOOL ok = !bad && worst < 20 && worst < first / 5;
 		printf("%s on %s: first %.1f ms, slowest of the next %d %.3f ms, working function missing %d times -> %s\n",
 		       argv[2], dev.name.UTF8String, first, N - 1, worst, bad, ok ? "PASS" : "FAIL");
 		return ok ? 0 : 1;

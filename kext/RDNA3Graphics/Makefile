@@ -219,9 +219,25 @@ $(BUILD)/rdna3_dest_read_test: tools/rdna3_dest_read_test.m
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_dest_read_test.m -framework Foundation -framework Metal \
 	    -framework IOSurface -o $@
 # task 053: a kernel the translator refuses is translated once, not at every request
-$(BUILD)/rdna3_refused_entry_test: tools/rdna3_refused_entry_test.m
+$(BUILD)/rdna3_refused_entry_test: tools/rdna3_refused_entry_test.m tools/rdna3_refused_entry_test.metal
 	@mkdir -p $(BUILD)
+	xcrun metal -O2 -std=metal3.0 tools/rdna3_refused_entry_test.metal -o $@.metallib
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_refused_entry_test.m -framework Foundation -framework Metal -o $@
+# task 054: the shader cache inside Safari's GPU process sandbox
+$(BUILD)/rdna3_sandbox_cache_test: tools/rdna3_sandbox_cache_test.m
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_sandbox_cache_test.m -framework Foundation \
+	    -framework IOSurface -framework Metal -o $@
+# task 054: the iOS Simulator's ASTC decoder against Mesa's. Needs a configured Mesa tree: make astc_test MESA=<dir>
+# MESABUILD=<its build dir>; Mesa's decoder is compiled in from there
+MESABUILD ?= $(MESA)/build-x86_64
+$(BUILD)/rdna3_astc_test: tools/rdna3_astc_test.mm
+	@mkdir -p $(BUILD)
+	@[ -n "$(MESA)" ] || { echo "MESA=<Mesa source dir> is needed" >&2; exit 1; }
+	xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wno-everything -I$(MESA)/include -I$(MESA)/src -I$(MESA)/src/util \
+	    -I$(MESABUILD)/src -I$(MESABUILD)/src/util -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -DUTIL_ARCH_LITTLE_ENDIAN=1 \
+	    -DUTIL_ARCH_BIG_ENDIAN=0 tools/rdna3_astc_test.mm -framework Foundation -framework Metal -o $@
+astc_test: $(BUILD)/rdna3_astc_test
 # task 026 R-f: selector 97 telemetry (run with sudo)
 $(BUILD)/rdna3_telemetry: tools/rdna3_telemetry.c amd/n48n_abi.h
 	@mkdir -p $(BUILD)
@@ -271,8 +287,9 @@ msl_test: $(BUILD)/rdna3_msl_test
 mtl_probe: $(BUILD)/rdna3_mtl_probe
 metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosurface_test $(BUILD)/rdna3_unaligned_surface_test \
     $(BUILD)/rdna3_fishbowl_bench $(BUILD)/rdna3_cgcanvas_bench $(BUILD)/rdna3_pass_hazard_test \
-    $(BUILD)/rdna3_icon_test $(BUILD)/rdna3_dest_read_test $(BUILD)/rdna3_refused_entry_test
-.PHONY: msl_test mtl_probe metal_tests
+    $(BUILD)/rdna3_icon_test $(BUILD)/rdna3_dest_read_test $(BUILD)/rdna3_refused_entry_test \
+    $(BUILD)/rdna3_sandbox_cache_test
+.PHONY: msl_test mtl_probe metal_tests astc_test
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma $(BUILD)/test_cg \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover $(BUILD)/test_vcn $(BUILD)/test_link
 	python3 tools/check_infoplist.py Info.plist

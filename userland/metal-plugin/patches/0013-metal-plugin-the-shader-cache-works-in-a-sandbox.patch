@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000013 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Wed, 16 Dec 2026 16:30:00 +0900
+Subject: [PATCH] metal-plugin: the shader cache works in a sandbox
+
+Safari's GPU process picked its own cache folder and could make it, but every
+store failed ("0 stored", "STORE FAILED ... Operation not permitted"), so each
+Safari launch read and translated its shaders again (task 054). The folder is
+not the problem: Foundation's writers are refused there, atomic or not, while
+open, write and rename of a file in the same folder are allowed.
+
+Every cache file (AIR text, SPIR-V, function constants, reflection, linked and
+variant shaders, library index and key) now goes through one function that uses
+those calls. A folder counts as writable when a file could be stored in it, not
+when access() says so. The order of the folders is as before, with the process's
+own named folder (WindowServer) and the Darwin user temporary folder added
+behind the user cache folder for processes that can use none of the earlier
+ones. The choice is still made once per process.
+
+License: PolyForm-Noncommercial-1.0.0, like the file it changes.
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+
+---
+
+--- a/NVMTLLibraryLoad.m
++++ b/NVMTLLibraryLoad.m
+@@ -150,20 +150,52 @@
+ 
+ static _Atomic unsigned long gAirHit, gAirMiss, gAirStored;
+ 
++// Every cache file is stored here: a temporary file beside it, then a rename. Foundation's own writers are refused in
++// Safari's GPU process: its sandbox allows the folder, but not every system call Foundation makes to fill a file or to pick
++// a temporary one, so each Safari launch translated its shaders again (task 054).
++static BOOL nvmtl_store_file(NSString *path, NSData *data, int *why) {
++    if (!path || !data.length) { if (why) *why = EINVAL; return NO; }
++    static _Atomic unsigned serial;
++    char tmp[PATH_MAX]; const char *to = path.fileSystemRepresentation;
++    if (snprintf(tmp, sizeof tmp, "%s.%d.%u.tmp", to, getpid(), atomic_fetch_add(&serial, 1)) >= (int)sizeof tmp) { if (why) *why = ENAMETOOLONG; return NO; }
++    const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
++    if (fd < 0) { if (why) *why = errno; return NO; }
++    const uint8_t *b = data.bytes; size_t left = data.length; int bad = 0;
++    while (left) {
++        const ssize_t n = write(fd, b, MIN(left, (size_t)1 << 30));
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) { bad = n ? errno : EIO; break; }
++        b += n; left -= (size_t)n;
++    }
++    if (close(fd) != 0 && !bad) bad = errno;
++    if (!bad && rename(tmp, to) != 0) bad = errno;
++    if (bad) unlink(tmp);
++    if (why) *why = bad;
++    return !bad;
++}
++// Whether a cache file can be stored in the folder (made if need be): asked by storing one, because a sandbox can allow the
++// folder and its access() check and still refuse the file. Each folder is asked about once per process.
++static BOOL nvmtl_dir_writable(NSString *d) {
++    if (!d || ![[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
++    NSString *probe = [d stringByAppendingPathComponent:[NSString stringWithFormat:@".probe-%d", getpid()]];
++    const BOOL ok = nvmtl_store_file(probe, [NSData dataWithBytes:"ok" length:2], NULL);
++    if (ok) unlink(probe.fileSystemRepresentation);
++    return ok;
++}
+ // Writability is checked against the effective uid (AT_EACCESS): loginwindow runs with ruid 0 / euid 501, so plain
+ // access() said yes for root-only folders, every write then failed and the lock screen re-translated the Memoji shaders
+ // at each lock (~6 s, 10-29). The euid's own ~/Library/Caches comes before the ruid-derived confstr/TMPDIR folders.
+ static BOOL nvmtl_eaccess_dir(NSString *d) {
+     if (!d) return NO;
+     [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+-    return faccessat(AT_FDCWD, d.fileSystemRepresentation, W_OK, AT_EACCESS) == 0;
++    return faccessat(AT_FDCWD, d.fileSystemRepresentation, W_OK, AT_EACCESS) == 0 && nvmtl_dir_writable(d);
+ }
+ static NSString *nvmtl_aircache_dir(void) {
+     static NSString *dir; static dispatch_once_t once;
+     dispatch_once(&once, ^{
+         const char *e = getenv("NVMTL_AIRCACHE");
+         if (e) { dir = @(e); return; }
+-        if (faccessat(AT_FDCWD, NVMTL_AIRCACHE_DIR, W_OK, AT_EACCESS) == 0) { dir = @NVMTL_AIRCACHE_DIR; return; }
++        if (faccessat(AT_FDCWD, NVMTL_AIRCACHE_DIR, W_OK, AT_EACCESS) == 0 && nvmtl_dir_writable(@NVMTL_AIRCACHE_DIR)) { dir = @NVMTL_AIRCACHE_DIR; return; }
+         NSMutableArray<NSString *> *cand = [NSMutableArray array];
+         const struct passwd *pw = getpwuid(geteuid());
+         if (pw && pw->pw_dir) [cand addObject:[@(pw->pw_dir) stringByAppendingPathComponent:@"Library/Caches/nvmtl/aircache"]];
+@@ -171,7 +203,14 @@
+         if (c.count) [cand addObject:[c[0] stringByAppendingPathComponent:@"nvmtl/aircache"]];
+         char ucd[PATH_MAX];
+         const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+-        if (n > 0 && n <= sizeof ucd) [cand addObject:[@(ucd) stringByAppendingPathComponent:@"nvmtl/aircache"]];
++        if (n > 0 && n <= sizeof ucd) {
++            [cand addObject:[@(ucd) stringByAppendingPathComponent:@"nvmtl/aircache"]];
++            // WindowServer may write only inside its own named folder there (see nvmtl_spvcache_dir)
++            [cand addObject:[[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/aircache"]];
++        }
++        char utd[PATH_MAX];   // usually NSTemporaryDirectory() too, unless TMPDIR names another folder
++        const size_t tn = confstr(_CS_DARWIN_USER_TEMP_DIR, utd, sizeof utd);
++        if (tn > 0 && tn <= sizeof utd) [cand addObject:[@(utd) stringByAppendingPathComponent:@"nvmtl/aircache"]];
+         [cand addObject:[NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/aircache"]];
+         for (NSString *d in cand) if (nvmtl_eaccess_dir(d)) { dir = d; break; }
+         if (!dir) { dir = cand.lastObject; nvlog("aircache: no folder writable by euid %d (%s) - nothing is cached", (int)geteuid(), dir.UTF8String); }
+@@ -307,13 +346,6 @@
+     if (atomic_load_explicit(&nvmtl_touch_refused, memory_order_relaxed)) return;
+     if (utimes(path, NULL) != 0 && (errno == EPERM || errno == EACCES)) atomic_store(&nvmtl_touch_refused, 1);
+ }
+-static BOOL nvmtl_dir_writable(NSString *d) {
+-    if (!d || ![[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+-    NSString *probe = [d stringByAppendingPathComponent:[NSString stringWithFormat:@".probe-%d", getpid()]];
+-    const BOOL ok = [[NSData data] writeToFile:probe options:0 error:nil];
+-    if (ok) unlink(probe.fileSystemRepresentation);
+-    return ok;
+-}
+ // A cache entry's name carries the build of the translator that made it, so after a driver update none of the older
+ // entries can ever be found again: they are dead weight, and the first login after an update pays to translate
+ // everything from scratch while they sit there. The folder is swept once per process, on a background queue, so no
+@@ -709,7 +741,7 @@
+     gAirMiss++;
+     NSString *memoryIR = nvmtl_air_in_memory(air);
+     if (memoryIR.length) {
+-        if ([memoryIR writeToFile:cache atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++;
++        if (nvmtl_store_file(cache, [memoryIR dataUsingEncoding:NSUTF8StringEncoding], NULL)) gAirStored++;
+         return nvmtl_air_text_made(memoryIR);
+     }
+ 
+@@ -726,7 +758,7 @@
+         NSError *mkerr = nil;
+         [[NSFileManager defaultManager] createDirectoryAtPath:nvmtl_aircache_dir()
+                                   withIntermediateDirectories:YES attributes:nil error:&mkerr];
+-        if ([ll writeToFile:cache atomically:YES encoding:NSUTF8StringEncoding error:nil]) gAirStored++;
++        if (nvmtl_store_file(cache, [ll dataUsingEncoding:NSUTF8StringEncoding], NULL)) gAirStored++;
+     }
+     return nvmtl_air_text_made(ll);
+ }
+@@ -954,13 +986,13 @@
+                 if (error) *error = why; return nil;
+             }
+             spvData = [NSData dataWithBytes:spv length:spvn];
+-            { NSError *werr = nil;
+-              if (spvp && [spvData writeToFile:spvp options:NSDataWritingAtomic error:&werr]) {
++            { int werr = 0;
++              if (spvp && nvmtl_store_file(spvp, spvData, &werr)) {
+                   gSpvStored++;
+                   atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)spvData.length, memory_order_relaxed);
+               } else if (spvp) {
+                   nvlog("spvcache: STORE FAILED %s (%zu bytes): %s", spvp.lastPathComponent.UTF8String,
+-                        (size_t)spvData.length, werr.localizedDescription.UTF8String ?: "?");
++                        (size_t)spvData.length, strerror(werr));
+               } }
+         }
+         if (spv && xlate_free) xlate_free(spv, spvn);
+@@ -1153,10 +1185,10 @@
+         NSArray *ext = nvmtl_externs_of_airs(ai) ?: @[];
+         NSData *out = [NSPropertyListSerialization dataWithPropertyList:@{@"v": @1, @"length": @(lib.length), @"blobs": rec, @"externs": ext}
+                                                                  format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+-        NSString *tmp = [p stringByAppendingFormat:@".%d.tmp", getpid()];
+-        if (out && [out writeToFile:tmp atomically:NO] && rename(tmp.fileSystemRepresentation, p.fileSystemRepresentation) == 0)
++        int why = 0;
++        if (nvmtl_store_file(p, out, &why))
+             nvlog("library index: disk record stored (%lu blobs, %lu externs) %s", (unsigned long)rec.count, (unsigned long)ext.count, p.lastPathComponent.UTF8String);
+-        else { unlink(tmp.fileSystemRepresentation); nvlog("library index: could not store the disk record %s", p.lastPathComponent.UTF8String); }
++        else nvlog("library index: could not store the disk record %s: %s", p.lastPathComponent.UTF8String, strerror(why));
+     }
+     return fns;
+ }
+@@ -1220,11 +1252,10 @@
+     r.mts = now.st_mtimespec.tv_sec; r.mtn = now.st_mtimespec.tv_nsec; r.cts = now.st_ctimespec.tv_sec; r.ctn = now.st_ctimespec.tv_nsec;
+     memcpy(r.edge, edge, sizeof edge); memcpy(r.key, key.bytes, sizeof r.key);
+     [[NSFileManager defaultManager] createDirectoryAtPath:nvmtl_aircache_dir() withIntermediateDirectories:YES attributes:nil error:nil];
+-    NSString *tmp = [rp stringByAppendingFormat:@".%d.tmp", getpid()];
+-    if ([[NSData dataWithBytes:&r length:sizeof r] writeToFile:tmp atomically:NO] && rename(tmp.fileSystemRepresentation, rp.fileSystemRepresentation) == 0) {
++    if (nvmtl_store_file(rp, [NSData dataWithBytes:&r length:sizeof r], NULL)) {
+         const unsigned long st = atomic_fetch_add(&gLkStored, 1) + 1;
+         if (!(st & (st - 1))) nvlog("library key memo: stored %lu (%lu B %s)", st, (unsigned long)lib.length, path.lastPathComponent.UTF8String);
+-    } else { unlink(tmp.fileSystemRepresentation); nvlog("library key memo: could not store %s", name); }
++    } else nvlog("library key memo: could not store %s", name);
+     return key;
+ }
+ NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSData *knownKey, NSDictionary **stageOut, NSDictionary **airOut);
+@@ -1417,7 +1448,7 @@
+     gFcMiss++;
+     NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+     if (result) {
+-        if (path && [result writeToFile:path atomically:YES]) gFcStored++;
++        if (path && nvmtl_store_file(path, result, NULL)) gFcStored++;
+         if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
+         nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
+               (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
+@@ -1499,7 +1530,7 @@
+     NSData *d = [NSData dataWithBytes:j length:jn];
+     if (xlate_free) xlate_free(j, jn);
+     id obj = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
+-    if (path && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count] && [d writeToFile:path atomically:YES]) gRfStored++;
++    if (path && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count] && nvmtl_store_file(path, d, NULL)) gRfStored++;
+     if (useCache && [obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) [nvmtl_memo() setObject:d forKey:memoKey cost:d.length];
+     if (!(mn & (mn - 1))) nvlog("refl cache: miss %s %zu B %.2f ms [%lu hit, %lu miss, %lu stored]", function ? function->_fname.UTF8String : "?",
+                                 jn, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, (unsigned long)gRfHit, mn, (unsigned long)gRfStored);
+@@ -1538,7 +1569,7 @@
+     }
+     unsigned long mn = ++gLkMiss;
+     NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+-    if (result && path && [result writeToFile:path atomically:YES]) gLkStored++;
++    if (result && path && nvmtl_store_file(path, result, NULL)) gLkStored++;
+     if (!(mn & (mn - 1))) nvlog("link cache: miss %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)result.length,
+                                 (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, (unsigned long)gLkHit, mn, (unsigned long)gLkStored);
+     return result;
+@@ -1964,7 +1995,7 @@
+     NSData *hit=path?[NSData dataWithContentsOfFile:path]:nil;uint32_t magic=0;
+     if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){[nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
+     NSData *result=nvmtl_translate_variant_uncached(fn,states,tgLen,err);
+-    if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:memoKey cost:result.length];BOOL stored=path&&[result writeToFile:path atomically:YES];nvlog("variant cache: miss %s stored=%d",fn->_fname.UTF8String,stored);}
++    if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:memoKey cost:result.length];BOOL stored=path&&nvmtl_store_file(path,result,NULL);nvlog("variant cache: miss %s stored=%d",fn->_fname.UTF8String,stored);}
+     return result;
+ }
+ 
+@@ -1990,7 +2021,7 @@
+     uint8_t *out=NULL;size_t len=0;char e[1024]={0};
+     if(xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e)) {if(err)*err=@(e);return nil;}
+     NSData *data=[NSData dataWithBytes:out length:len];xlate_free(out,len);
+-    if(memoKey && nvmtl_is_spirv(data)){[nvmtl_memo() setObject:data forKey:memoKey cost:data.length];if(path)[data writeToFile:path atomically:YES];}
++    if(memoKey && nvmtl_is_spirv(data)){[nvmtl_memo() setObject:data forKey:memoKey cost:data.length];if(path)nvmtl_store_file(path,data,NULL);}
+     return data;
+ }
+ 

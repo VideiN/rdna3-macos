@@ -1,0 +1,997 @@
+From: rdna3-macos contributors
+SPDX-License-Identifier: LGPL-3.0-or-later
+Subject: [PATCH] retry a module whose local union is also read by byte, with the union as an array of bytes
+
+The iOS Simulator's renderer (MTLSimDriver, default.metallib) decodes ASTC textures with the kernel `astc`. It copies each
+16-byte block into a local `union { uint4; uchar[16]; ... }` and reads it as `uchar[16]` at computed offsets, as `ulong` and
+as `ushort4`, mostly in helpers that take the union's address. Logical SPIR-V has no pointer cast and a struct member index
+must be a constant, so the translator refused the kernel and the simulator had no ASTC decoder.
+
+When a module fails with "a struct member index must be an OpConstant", it is tried once more with each such object declared
+as `[N x i8]`: addresses become byte offsets, and wider loads and stores are put together from bytes. The rewrite is all or
+nothing (native/byte_viewed_objects.rs says when it declines). A module that translates as written never gets there, so its
+SPIR-V does not change.
+
+Tests: translator/tests/byte_viewed_local_union.rs. Decoded texels: kext/RDNA3Graphics/tools/rdna3_astc_test.mm.
+---
+diff -ruN a/translator/src/lib.rs b/translator/src/lib.rs
+--- a/translator/src/lib.rs	2026-12-16 16:02:55.529305642 +0900
++++ b/translator/src/lib.rs	2026-12-16 16:02:55.573851209 +0900
+@@ -1751,6 +1751,12 @@
+     native::inline_and_forward_object_fields(ll)
+ }
+ 
++/// The retry form of an AIR module that failed because a local object of words is also read by byte: the object as an array
++/// of bytes (see native::byte_viewed_objects). None when the module holds no such object or uses one in another way.
++pub fn lower_byte_viewed_objects(ll: &str) -> Option<String> {
++    native::lower_byte_viewed_objects(ll)
++}
++
+ thread_local! {
+     static ARGBUF_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+diff -ruN a/translator/src/native/byte_viewed_objects.rs b/translator/src/native/byte_viewed_objects.rs
+--- a/translator/src/native/byte_viewed_objects.rs	1970-01-01 09:00:00.000000000 +0900
++++ b/translator/src/native/byte_viewed_objects.rs	2026-12-16 16:16:44.533974592 +0900
+@@ -0,0 +1,716 @@
++//! A small local object of words or vectors that is also read by byte becomes an array of bytes.
++//!
++//! The iOS Simulator's ASTC decoder (`astc` in MTLSimDriver) copies a 16-byte block into a local union of `<4 x i32>` and
++//! then reads it as `uchar[16]` at computed offsets, as `ulong` and as `ushort4`, partly in helper functions that take the
++//! union's address. Logical SPIR-V has no pointer cast, and a member index must be a constant, so the byte address has no
++//! spelling on the object as declared:
++//!
++//! ```text
++//! index 0 into %1264 (TypeStruct %513) is %1835 (UConvert %1834), and a struct member index must be an OpConstant ...
++//! ```
++//!
++//! Byte arrays are a shape the emitter already handles, so the object is declared as `[N x i8]`. Every address into it
++//! becomes a byte offset from the object (or from the helper's parameter), byte accesses stay as they are, and wider loads
++//! and stores are put together from bytes, low byte first as in memory on every Metal target.
++//!
++//! All or nothing: `None` unless every use of every such object is understood, including in the helpers it is passed to, and
++//! every caller of such a helper passes one, or an object that is an array of bytes to begin with. Only used to retry a module that failed as written.
++
++use super::ir::LlType;
++use super::lex::{instruction_without_attachments, split_top_level};
++use super::parse::parse_type;
++use crate::fxhash::{HashMap, HashSet};
++use std::fmt::Write as _;
++
++/// Larger objects are tables, not unions; splitting their accesses into bytes is not worth it.
++const MAX_OBJECT_BYTES: u64 = 256;
++
++struct Function {
++    name: String,
++    params: Vec<String>,
++    header: usize,
++    end: usize,
++}
++
++/// One object seen from one function: the alloca itself, or a parameter that points into one.
++#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
++struct Root {
++    function: usize,
++    name: String,
++    /// The object's size for an alloca; 0 for a parameter.
++    bytes: u64,
++}
++
++enum Access {
++    Alloca { align: String },
++    /// `result = base + constant + sum(index * stride)`
++    Address { result: String, base: String, constant: i64, terms: Vec<(String, String, u64)> },
++    Load { result: String, ty: LlType, text: String, pointer: String },
++    Store { value: String, ty: LlType, text: String, pointer: String },
++    Lifetime,
++    Call { callee: usize, arguments: Vec<(usize, String)> },
++}
++
++struct Source<'a> {
++    lines: Vec<&'a str>,
++    types: HashMap<String, LlType>,
++    functions: Vec<Function>,
++}
++
++pub(super) fn lower_byte_viewed_objects(san_ll: &str) -> Option<String> {
++    let source = Source::parse(san_ll)?;
++    let mut accepted = HashMap::<Root, Vec<(usize, Access)>>::default();
++    for (index, function) in source.functions.iter().enumerate() {
++        for line in &source.lines[function.header + 1..function.end] {
++            let Some((name, ty)) = parse_alloca(line) else { continue };
++            let Some((bytes, _)) = source.size_align(&ty) else { continue };
++            if bytes == 0 || bytes > MAX_OBJECT_BYTES || source.is_bytes(&ty) {
++                continue;
++            }
++            let root = Root { function: index, name, bytes };
++            if let Some(found) = source.understand(root) {
++                accepted.extend(found);
++            }
++        }
++    }
++    if accepted.is_empty() || !source.every_caller_passes_an_object(&accepted) {
++        return None;
++    }
++    Some(source.rewrite(&accepted, san_ll.ends_with('\n')))
++}
++
++impl<'a> Source<'a> {
++    fn parse(san_ll: &'a str) -> Option<Self> {
++        let lines = san_ll.lines().collect::<Vec<_>>();
++        let mut types = HashMap::default();
++        let mut functions = Vec::new();
++        let mut at = 0;
++        while at < lines.len() {
++            let line = lines[at];
++            if let Some((name, definition)) = line.split_once(" = type ") {
++                if let Ok(ty) = parse_type(definition) {
++                    // a packed struct has no padding and the layout below would be wrong for it: leave it unknown
++                    if name.starts_with('%') && !definition.trim_start().starts_with("<{") {
++                        types.insert(name.to_string(), ty);
++                    }
++                }
++            } else if line.starts_with("define") && line.trim_end().ends_with('{') {
++                let end = (at + 1..lines.len()).find(|&j| lines[j].trim() == "}")?;
++                let (name, params) = parse_symbol_and_list(line)?;
++                let params = params.iter().map(|p| last_token(p).to_string()).collect();
++                functions.push(Function { name, params, header: at, end });
++                at = end;
++            }
++            at += 1;
++        }
++        Some(Source { lines, types, functions })
++    }
++
++    fn resolve<'t>(&'t self, mut ty: &'t LlType) -> Option<&'t LlType> {
++        for _ in 0..16 {
++            let LlType::Named(name) = ty else { return Some(ty) };
++            ty = self.types.get(name).or_else(|| self.types.get(&format!("%{name}")))?;
++        }
++        None
++    }
++
++    /// Size and alignment under the AIR data layout; `None` for anything without a plain byte image.
++    fn size_align(&self, ty: &LlType) -> Option<(u64, u64)> {
++        match self.resolve(ty)? {
++            LlType::Int(bits @ (8 | 16 | 32 | 64)) => Some((u64::from(bits / 8), u64::from(bits / 8))),
++            LlType::Half | LlType::BFloat => Some((2, 2)),
++            LlType::Float => Some((4, 4)),
++            LlType::Vector(element, lanes) => {
++                let (size, _) = self.size_align(element)?;
++                let padded = (size * u64::from(*lanes)).next_power_of_two();
++                Some((padded, padded))
++            }
++            LlType::Array(element, len) => {
++                let (size, align) = self.size_align(element)?;
++                Some((size.checked_mul(u64::from(*len))?, align))
++            }
++            LlType::Struct(_) => {
++                let (end, align) = self.struct_end(ty, usize::MAX)?;
++                Some((end.next_multiple_of(align), align))
++            }
++            _ => None,
++        }
++    }
++
++    /// The end of the members before `count`, and the largest alignment among them.
++    fn struct_end(&self, ty: &LlType, count: usize) -> Option<(u64, u64)> {
++        let LlType::Struct(fields) = self.resolve(ty)? else { return None };
++        let (mut end, mut largest) = (0u64, 1u64);
++        for field in fields.iter().take(count) {
++            let (size, align) = self.size_align(field)?;
++            end = end.next_multiple_of(align) + size;
++            largest = largest.max(align);
++        }
++        Some((end, largest))
++    }
++
++    fn is_bytes(&self, ty: &LlType) -> bool {
++        match self.resolve(ty) {
++            Some(LlType::Int(8)) => true,
++            Some(LlType::Array(element, _)) => self.is_bytes(element),
++            _ => false,
++        }
++    }
++
++    /// Every use of the object, in its function and in the helpers it is passed to; `None` when one is not understood or no
++    /// byte is read at a computed offset (then something else made the module fail).
++    fn understand(&self, object: Root) -> Option<HashMap<Root, Vec<(usize, Access)>>> {
++        let mut found = HashMap::default();
++        let mut pending = vec![object];
++        let mut computed_byte = false;
++        while let Some(root) = pending.pop() {
++            if found.contains_key(&root) {
++                continue;
++            }
++            let function = &self.functions[root.function];
++            let mut pointers = HashSet::<String>::default();
++            pointers.insert(root.name.clone());
++            let mut accesses = Vec::new();
++            for at in function.header + 1..function.end {
++                let line = self.lines[at];
++                if !tokens(line).any(|token| pointers.contains(token)) {
++                    continue;
++                }
++                let access = self.parse_access(line, &root, &pointers, &mut computed_byte)?;
++                match &access {
++                    Access::Address { result, .. } => {
++                        pointers.insert(result.clone());
++                    }
++                    Access::Call { callee, arguments } => {
++                        for (position, _) in arguments {
++                            let name = self.functions[*callee].params.get(*position)?;
++                            pending.push(Root { function: *callee, name: name.clone(), bytes: 0 });
++                        }
++                    }
++                    _ => {}
++                }
++                accesses.push((at, access));
++            }
++            // a use that stands above the address it names (a loop's phi) was not seen on the way down
++            let seen = accesses.iter().map(|(at, _)| *at).collect::<HashSet<_>>();
++            let missed = (function.header + 1..function.end)
++                .any(|at| !seen.contains(&at) && tokens(self.lines[at]).any(|token| pointers.contains(token)));
++            if missed {
++                return None;
++            }
++            found.insert(root, accesses);
++        }
++        computed_byte.then_some(found)
++    }
++
++    fn parse_access(
++        &self,
++        line: &str,
++        root: &Root,
++        pointers: &HashSet<String>,
++        computed_byte: &mut bool,
++    ) -> Option<Access> {
++        let text = instruction_without_attachments(line.trim());
++        let (result, body) = match text.split_once(" = ") {
++            Some((result, body)) if result.starts_with('%') => (Some(result.trim().to_string()), body.trim()),
++            _ => (None, text),
++        };
++        if let Some(rest) = body.strip_prefix("alloca ") {
++            if result.as_deref() != Some(root.name.as_str()) {
++                return None;
++            }
++            let align = split_top_level(rest, ',').into_iter().find(|part| part.starts_with("align "));
++            return Some(Access::Alloca { align: align.unwrap_or("align 16").to_string() });
++        }
++        if let Some(rest) = body.strip_prefix("bitcast ptr ") {
++            let base = rest.strip_suffix(" to ptr")?.trim();
++            return Some(Access::Address { result: result?, base: base.to_string(), constant: 0, terms: Vec::new() });
++        }
++        if let Some(rest) = body.strip_prefix("getelementptr ") {
++            return self.parse_address(result?, rest, pointers, computed_byte);
++        }
++        if let Some(rest) = body.strip_prefix("load ") {
++            let parts = split_top_level(rest, ',');
++            let ty = parse_type(parts.first()?).ok()?;
++            self.lanes(&ty)?;
++            let pointer = parts.get(1)?.strip_prefix("ptr ")?.trim().to_string();
++            return Some(Access::Load { result: result?, ty, text: parts[0].to_string(), pointer });
++        }
++        if let Some(rest) = body.strip_prefix("store ") {
++            let parts = split_top_level(rest, ',');
++            let pointer = parts.get(1)?.strip_prefix("ptr ")?.trim().to_string();
++            let (text, value) = split_type_and_value(parts.first()?)?;
++            let ty = parse_type(text).ok()?;
++            self.lanes(&ty)?;
++            // the object's address stored as a value is a use this does not follow
++            if tokens(value).any(|token| pointers.contains(token)) || !pointers.contains(&pointer) {
++                return None;
++            }
++            return Some(Access::Store { value: value.to_string(), ty, text: text.to_string(), pointer });
++        }
++        if body.starts_with("call ") || body.starts_with("tail call ") {
++            let (name, list) = parse_symbol_and_list(body)?;
++            if name.starts_with("llvm.lifetime.") {
++                return Some(Access::Lifetime);
++            }
++            let callee = self.functions.iter().position(|f| f.name == name)?;
++            let mut arguments = Vec::new();
++            for (position, argument) in list.iter().enumerate() {
++                if pointers.contains(last_token(argument)) {
++                    arguments.push((position, last_token(argument).to_string()));
++                } else if tokens(argument).any(|token| pointers.contains(token)) {
++                    return None;
++                }
++            }
++            return Some(Access::Call { callee, arguments });
++        }
++        None
++    }
++
++    fn parse_address(
++        &self,
++        result: String,
++        rest: &str,
++        pointers: &HashSet<String>,
++        computed_byte: &mut bool,
++    ) -> Option<Access> {
++        let rest = rest.strip_prefix("inbounds ").unwrap_or(rest);
++        let parts = split_top_level(rest, ',');
++        let mut ty = parse_type(parts.first()?).ok()?;
++        let base = parts.get(1)?.strip_prefix("ptr ")?.trim().to_string();
++        if !pointers.contains(&base) {
++            return None;
++        }
++        let (mut constant, mut terms) = (0i64, Vec::new());
++        for (position, index) in parts.iter().skip(2).enumerate() {
++            let (index_ty, value) = split_type_and_value(index)?;
++            if !matches!(index_ty, "i8" | "i16" | "i32" | "i64") {
++                return None;
++            }
++            if position != 0 {
++                let element = match self.resolve(&ty)? {
++                    LlType::Struct(fields) => {
++                        let member = value.parse::<usize>().ok()?;
++                        let field = fields.get(member)?.clone();
++                        let (end, _) = self.struct_end(&ty, member)?;
++                        let (_, align) = self.size_align(&field)?;
++                        constant = constant.checked_add(i64::try_from(end.next_multiple_of(align)).ok()?)?;
++                        ty = field;
++                        continue;
++                    }
++                    LlType::Array(element, _) | LlType::Vector(element, _) => (**element).clone(),
++                    _ => return None,
++                };
++                ty = element;
++            }
++            let (stride, _) = self.size_align(&ty)?;
++            if let Ok(number) = value.parse::<i64>() {
++                constant = constant.checked_add(number.checked_mul(i64::try_from(stride).ok()?)?)?;
++            } else if value.starts_with('%') && !pointers.contains(value) {
++                *computed_byte |= stride == 1;
++                terms.push((index_ty.to_string(), value.to_string(), stride));
++            } else {
++                return None;
++            }
++        }
++        Some(Access::Address { result, base, constant, terms })
++    }
++
++    /// Lane count and lane type of a value that can be put together from bytes.
++    fn lanes(&self, ty: &LlType) -> Option<(u32, LlType)> {
++        let (lanes, lane) = match ty {
++            LlType::Vector(element, lanes) => (*lanes, (**element).clone()),
++            scalar => (1, scalar.clone()),
++        };
++        let plain = matches!(
++            lane,
++            LlType::Int(8 | 16 | 32 | 64) | LlType::Float | LlType::Half | LlType::BFloat
++        );
++        plain.then_some((lanes, lane))
++    }
++
++    /// Whether a name is an address inside a local array of bytes, which needs no change.
++    fn points_into_bytes(&self, function: &Function, name: &str) -> bool {
++        let mut name = name.to_string();
++        for _ in 0..16 {
++            let definition = format!("{name} = ");
++            let Some(body) = self.lines[function.header + 1..function.end]
++                .iter()
++                .find_map(|line| line.trim_start().strip_prefix(&definition))
++            else {
++                return false;
++            };
++            let base = if body.starts_with("alloca ") {
++                return parse_alloca(&format!("{definition}{body}")).is_some_and(|(_, ty)| self.is_bytes(&ty));
++            } else if let Some(rest) = body.strip_prefix("bitcast ptr ") {
++                rest.split_whitespace().next()
++            } else if body.starts_with("getelementptr ") {
++                split_top_level(instruction_without_attachments(body), ',').get(1).and_then(|part| part.strip_prefix("ptr "))
++            } else {
++                None
++            };
++            let Some(base) = base else { return false };
++            name = base.trim().to_string();
++        }
++        false
++    }
++
++    /// A helper's parameter changes meaning for all of its callers, so each of them has to pass bytes there.
++    fn every_caller_passes_an_object(&self, accepted: &HashMap<Root, Vec<(usize, Access)>>) -> bool {
++        let wanted = accepted
++            .keys()
++            .filter(|root| root.bytes == 0)
++            .filter_map(|root| {
++                let position = self.functions[root.function].params.iter().position(|p| *p == root.name)?;
++                Some((root.function, position))
++            })
++            .collect::<Vec<_>>();
++        if wanted.is_empty() {
++            return true;
++        }
++        let passed = accepted
++            .values()
++            .flatten()
++            .filter_map(|(at, access)| match access {
++                Access::Call { arguments, .. } => Some(arguments.iter().map(move |(position, _)| (*at, *position))),
++                _ => None,
++            })
++            .flatten()
++            .collect::<HashSet<_>>();
++        wanted.iter().all(|(function, position)| {
++            let symbol = format!("@{}", self.functions[*function].name);
++            self.lines.iter().enumerate().all(|(at, line)| {
++                at == self.functions[*function].header
++                    || line.starts_with('!')
++                    || !symbols(line).any(|name| name == symbol)
++                    || passed.contains(&(at, *position))
++                    || self.passes_bytes(at, line, &symbol, *position)
++            })
++        })
++    }
++
++    fn passes_bytes(&self, at: usize, line: &str, symbol: &str, position: usize) -> bool {
++        let text = instruction_without_attachments(line.trim());
++        let Some(caller) = self.functions.iter().find(|f| f.header < at && at < f.end) else { return false };
++        let Some((name, arguments)) = parse_symbol_and_list(text) else { return false };
++        // called here, and not also passed as a value
++        text.contains("call ")
++            && symbol[1..] == name
++            && symbols(text).filter(|s| *s == symbol).count() == 1
++            && arguments.get(position).is_some_and(|argument| self.points_into_bytes(caller, last_token(argument)))
++    }
++
++    fn rewrite(&self, accepted: &HashMap<Root, Vec<(usize, Access)>>, trailing_newline: bool) -> String {
++        // line -> (what comes before it, what replaces it)
++        let mut before = HashMap::<usize, String>::default();
++        let mut replaced = HashMap::<usize, String>::default();
++        let mut fresh = Fresh { next: 0, prefix: self.unused_prefix() };
++        let mut roots = accepted.iter().collect::<Vec<_>>();
++        roots.sort_by(|a, b| a.0.cmp(b.0));
++        for (root, accesses) in roots {
++            let mut offsets = HashMap::<String, Offset>::default();
++            offsets.insert(root.name.clone(), Offset::default());
++            for (at, access) in accesses {
++                let mut out = String::new();
++                match access {
++                    Access::Alloca { align } => {
++                        let _ = writeln!(out, "  {} = alloca [{} x i8], {align}", root.name, root.bytes);
++                    }
++                    Access::Address { result, base, constant, terms } => {
++                        let mut offset = offsets[base].clone();
++                        offset.constant += constant;
++                        for (ty, value, stride) in terms {
++                            let mut term = value.clone();
++                            if ty != "i64" {
++                                term = fresh.define(&mut out, &format!("sext {ty} {term} to i64"));
++                            }
++                            if *stride != 1 {
++                                term = fresh.define(&mut out, &format!("mul i64 {term}, {stride}"));
++                            }
++                            offset.computed = Some(match offset.computed {
++                                Some(sum) => fresh.define(&mut out, &format!("add i64 {sum}, {term}")),
++                                None => term,
++                            });
++                        }
++                        let bytes = offset.spell(&mut out, &mut fresh, 0);
++                        let _ = writeln!(out, "  {result} = {}", address(root, &bytes));
++                        offsets.insert(result.clone(), offset);
++                    }
++                    Access::Load { result, ty, text, pointer } => {
++                        self.load(&mut out, &mut fresh, root, &offsets[pointer], result, ty, text);
++                    }
++                    Access::Store { value, ty, text, pointer } => {
++                        self.store(&mut out, &mut fresh, root, &offsets[pointer], value, ty, text);
++                    }
++                    Access::Lifetime => {}
++                    Access::Call { arguments, .. } => {
++                        // two arguments may come from two objects: edit the line as it stands
++                        let line = replaced.remove(at).unwrap_or_else(|| format!("{}\n", self.lines[*at]));
++                        let mut line = line;
++                        for (_, pointer) in arguments {
++                            let bytes = offsets[pointer].spell(&mut out, &mut fresh, 0);
++                            let byte = fresh.define(&mut out, &address(root, &bytes));
++                            line = replace_token(&line, pointer, &byte);
++                        }
++                        before.entry(*at).or_default().push_str(&out);
++                        out = line;
++                    }
++                }
++                replaced.insert(*at, out);
++            }
++        }
++        let mut out = String::with_capacity(self.lines.len() * 64);
++        for (at, line) in self.lines.iter().enumerate() {
++            if let Some(text) = before.get(&at) {
++                out.push_str(text);
++            }
++            match replaced.get(&at) {
++                Some(text) => out.push_str(text),
++                None => {
++                    out.push_str(line);
++                    out.push('\n');
++                }
++            }
++        }
++        if !trailing_newline {
++            out.pop();
++        }
++        out
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn load(
++        &self,
++        out: &mut String,
++        fresh: &mut Fresh,
++        root: &Root,
++        offset: &Offset,
++        result: &str,
++        ty: &LlType,
++        text: &str,
++    ) {
++        let (lanes, lane) = self.lanes(ty).expect("checked when the access was parsed");
++        let bytes = self.size_align(&lane).expect("a plain scalar").0;
++        let vector = matches!(ty, LlType::Vector(_, _));
++        let mut whole = "undef".to_string();
++        for at in 0..lanes {
++            let mut lane_bytes = Vec::new();
++            for byte in 0..bytes {
++                let place = offset.spell(out, fresh, u64::from(at) * bytes + byte);
++                let pointer = fresh.define(out, &address(root, &place));
++                lane_bytes.push(fresh.define(out, &format!("load i8, ptr {pointer}, align 1")));
++            }
++            let last = format!("{result} = ");
++            let value = if bytes == 1 {
++                // `add 0` is the plainest way to give a byte the load's own name
++                if !vector {
++                    let _ = writeln!(out, "  {last}add i8 {}, 0", lane_bytes[0]);
++                    return;
++                }
++                lane_bytes.remove(0)
++            } else {
++                let wide = if bytes == 8 { "i64" } else { "i32" };
++                let mut sum = String::new();
++                for (byte, value) in lane_bytes.iter().enumerate() {
++                    let mut part = fresh.define(out, &format!("zext i8 {value} to {wide}"));
++                    if byte != 0 {
++                        part = fresh.define(out, &format!("shl {wide} {part}, {}", 8 * byte));
++                        part = fresh.define(out, &format!("or {wide} {sum}, {part}"));
++                    }
++                    sum = part;
++                }
++                if bytes == 2 {
++                    sum = fresh.define(out, &format!("trunc i32 {sum} to i16"));
++                }
++                match lane {
++                    LlType::Int(_) if vector => sum,
++                    LlType::Int(_) => {
++                        let _ = writeln!(out, "  {last}add i{} {sum}, 0", 8 * bytes);
++                        return;
++                    }
++                    _ => {
++                        let cast = format!("bitcast i{} {sum} to {}", 8 * bytes, scalar_text(&lane));
++                        if !vector {
++                            let _ = writeln!(out, "  {last}{cast}");
++                            return;
++                        }
++                        fresh.define(out, &cast)
++                    }
++                }
++            };
++            let insert = format!("insertelement {text} {whole}, {} {value}, i32 {at}", scalar_text(&lane));
++            if at + 1 == lanes {
++                let _ = writeln!(out, "  {last}{insert}");
++            } else {
++                whole = fresh.define(out, &insert);
++            }
++        }
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn store(
++        &self,
++        out: &mut String,
++        fresh: &mut Fresh,
++        root: &Root,
++        offset: &Offset,
++        value: &str,
++        ty: &LlType,
++        text: &str,
++    ) {
++        let (lanes, lane) = self.lanes(ty).expect("checked when the access was parsed");
++        let bytes = self.size_align(&lane).expect("a plain scalar").0;
++        let bits = 8 * bytes;
++        for at in 0..lanes {
++            let mut part = value.to_string();
++            if matches!(ty, LlType::Vector(_, _)) {
++                part = fresh.define(out, &format!("extractelement {text} {part}, i32 {at}"));
++            }
++            if !matches!(lane, LlType::Int(_)) {
++                part = fresh.define(out, &format!("bitcast {} {part} to i{bits}", scalar_text(&lane)));
++            }
++            for byte in 0..bytes {
++                let mut piece = part.clone();
++                if byte != 0 {
++                    piece = fresh.define(out, &format!("lshr i{bits} {piece}, {}", 8 * byte));
++                }
++                if bytes != 1 {
++                    piece = fresh.define(out, &format!("trunc i{bits} {piece} to i8"));
++                }
++                let place = offset.spell(out, fresh, u64::from(at) * bytes + byte);
++                let pointer = fresh.define(out, &address(root, &place));
++                let _ = writeln!(out, "  store i8 {piece}, ptr {pointer}, align 1");
++            }
++        }
++    }
++
++    fn unused_prefix(&self) -> String {
++        let mut prefix = "%byte.view".to_string();
++        while self.lines.iter().any(|line| line.contains(&prefix)) {
++            prefix.push_str(".n");
++        }
++        prefix
++    }
++}
++
++#[derive(Clone, Default)]
++struct Offset {
++    constant: i64,
++    computed: Option<String>,
++}
++
++impl Offset {
++    fn spell(&self, out: &mut String, fresh: &mut Fresh, extra: u64) -> String {
++        let constant = self.constant + extra as i64;
++        match &self.computed {
++            None => constant.to_string(),
++            Some(value) if constant == 0 => value.clone(),
++            Some(value) => fresh.define(out, &format!("add i64 {value}, {constant}")),
++        }
++    }
++}
++
++struct Fresh {
++    next: usize,
++    prefix: String,
++}
++
++impl Fresh {
++    fn define(&mut self, out: &mut String, body: &str) -> String {
++        self.next += 1;
++        let name = format!("{}.{}", self.prefix, self.next);
++        let _ = writeln!(out, "  {name} = {body}");
++        name
++    }
++}
++
++fn address(root: &Root, bytes: &str) -> String {
++    if root.bytes == 0 {
++        format!("getelementptr inbounds i8, ptr {}, i64 {bytes}", root.name)
++    } else {
++        format!("getelementptr inbounds [{} x i8], ptr {}, i64 0, i64 {bytes}", root.bytes, root.name)
++    }
++}
++
++fn scalar_text(ty: &LlType) -> String {
++    match ty {
++        LlType::Int(bits) => format!("i{bits}"),
++        LlType::Half => "half".to_string(),
++        LlType::BFloat => "bfloat".to_string(),
++        _ => "float".to_string(),
++    }
++}
++
++fn parse_alloca(line: &str) -> Option<(String, LlType)> {
++    let (name, rest) = line.trim().split_once(" = alloca ")?;
++    let parts = split_top_level(instruction_without_attachments(rest), ',');
++    // an element count makes it an array of objects
++    if parts.iter().skip(1).any(|part| !part.starts_with("align ")) {
++        return None;
++    }
++    Some((name.to_string(), parse_type(parts.first()?).ok()?))
++}
++
++/// `@name` and the entries of the parenthesised list behind it, in a definition or a call.
++fn parse_symbol_and_list(line: &str) -> Option<(String, Vec<&str>)> {
++    let at = line.find('@')?;
++    let open = at + line[at..].find('(')?;
++    let close = super::lex::matching_paren(line, open)?;
++    let name = line[at + 1..open].trim();
++    let list = line[open + 1..close].trim();
++    let entries = if list.is_empty() { Vec::new() } else { split_top_level(list, ',') };
++    Some((name.to_string(), entries))
++}
++
++fn split_type_and_value(text: &str) -> Option<(&str, &str)> {
++    let text = text.trim();
++    let mut depth = 0i32;
++    for (at, c) in text.char_indices() {
++        match c {
++            '<' | '[' | '{' | '(' => depth += 1,
++            '>' | ']' | '}' | ')' => depth -= 1,
++            ' ' if depth == 0 => return Some((&text[..at], text[at + 1..].trim())),
++            _ => {}
++        }
++    }
++    None
++}
++
++fn last_token(text: &str) -> &str {
++    text.split_whitespace().next_back().unwrap_or("")
++}
++
++fn is_name_char(c: char) -> bool {
++    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '$')
++}
++
++/// The names behind `sigil` in a line, sigil included.
++fn names(line: &str, sigil: char) -> impl Iterator<Item = &str> {
++    line.match_indices(sigil).map(move |(at, _)| {
++        let rest = &line[at + 1..];
++        let len = rest.find(|c| !is_name_char(c)).unwrap_or(rest.len());
++        &line[at..at + 1 + len]
++    })
++}
++
++fn tokens(line: &str) -> impl Iterator<Item = &str> {
++    names(line, '%')
++}
++
++fn symbols(line: &str) -> impl Iterator<Item = &str> {
++    names(line, '@')
++}
++
++fn replace_token(line: &str, from: &str, to: &str) -> String {
++    let mut out = String::with_capacity(line.len() + to.len());
++    let mut rest = line;
++    while let Some(at) = rest.find(from) {
++        let end = at + from.len();
++        out.push_str(&rest[..at]);
++        let whole = !rest[end..].starts_with(is_name_char);
++        out.push_str(if whole { to } else { from });
++        rest = &rest[end..];
++    }
++    out.push_str(rest);
++    out
++}
+diff -ruN a/translator/src/native/mod.rs b/translator/src/native/mod.rs
+--- a/translator/src/native/mod.rs	2026-12-16 16:02:55.534842063 +0900
++++ b/translator/src/native/mod.rs	2026-12-16 16:02:55.573690966 +0900
+@@ -5,6 +5,7 @@
+ mod cfg_testkit;
+ mod constfold;
+ mod atomicrmw_text;
++mod byte_viewed_objects;
+ mod diagnostics;
+ mod dynamic_memcpy;
+ mod emitter;
+@@ -229,6 +230,11 @@
+     inline::inline_and_forward_object_fields(san_ll)
+ }
+ 
++/// See byte_viewed_objects: the retry form of a module whose local object is also read by byte.
++pub(crate) fn lower_byte_viewed_objects(san_ll: &str) -> Option<String> {
++    byte_viewed_objects::lower_byte_viewed_objects(san_ll)
++}
++
+ /// See stencil_export: a fragment stencil export lowered to a per-bit discard the driver replays.
+ pub(crate) fn lower_stencil_export_module(module: &mut crate::spirv_module::Module) -> bool {
+     stencil_export::lower_stencil_export(module)
+diff -ruN a/translator/tests/byte_viewed_local_union.rs b/translator/tests/byte_viewed_local_union.rs
+--- a/translator/tests/byte_viewed_local_union.rs	1970-01-01 09:00:00.000000000 +0900
++++ b/translator/tests/byte_viewed_local_union.rs	2026-12-16 16:16:44.534017866 +0900
+@@ -0,0 +1,198 @@
++//! A local union of one `<4 x i32>` read as bytes at computed offsets, as `ulong` and as `ushort4`, in the kernel and in a
++//! helper that takes its address: the shape of the iOS Simulator's ASTC decoder (`astc`, MTLSimDriver's default.metallib).
++use metal2vulkan::passes::Stage;
++use metal2vulkan::passes::TransformOptions;
++use metal2vulkan::{lower_byte_viewed_objects, translate_native_no_retry_constructed_with_options};
++
++fn kernel(body: &str, rest: &str) -> String {
++    format!(
++        r#"target triple = "air64-apple-ios13.0.0-simulator"
++%union.Everything = type {{ <4 x i32> }}
++define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %tid) {{
++  %u = alloca %union.Everything, align 16
++  %t = zext i32 %tid to i64
++  %src = getelementptr inbounds <4 x i32>, ptr addrspace(1) %in, i64 %t
++  %raw = bitcast ptr %u to ptr
++  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %raw) #1
++  %block = load <4 x i32>, ptr addrspace(1) %src, align 16
++  %whole = getelementptr inbounds %union.Everything, ptr %u, i64 0, i32 0
++  store <4 x i32> %block, ptr %whole, align 16, !tbaa !9
++  %at = and i64 %t, 7
++{body}
++  %dst = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %t
++  store i32 %r, ptr addrspace(1) %dst, align 4
++  ret void
++}}
++{rest}declare void @llvm.lifetime.start.p0(i64, ptr)
++!air.kernel = !{{!0}}
++!0 = !{{ptr @k, !1, !2}}
++!1 = !{{}}
++!2 = !{{!3, !4, !5}}
++!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"in"}}
++!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}}
++!5 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
++!9 = !{{!10, !10, i64 0}}
++!10 = !{{!"omnipotent char"}}
++"#
++    )
++}
++
++const BYTE: &str = "  %p = getelementptr inbounds i8, ptr %raw, i64 %at
++  %b = load i8, ptr %p, align 1, !tbaa !9
++  %q = getelementptr inbounds i8, ptr %p, i64 1
++  %c = load i8, ptr %q, align 1
++  %bw = zext i8 %b to i32
++  %cw = zext i8 %c to i32
++  %cs = shl i32 %cw, 8
++  %r = or i32 %bw, %cs";
++
++const HELPER: &str = "define internal fastcc i32 @pick(ptr nocapture readonly %0, i32 %1) unnamed_addr #0 {
++  %3 = zext i32 %1 to i64
++  %4 = getelementptr inbounds i8, ptr %0, i64 %3
++  %5 = load i8, ptr %4, align 1
++  %6 = zext i8 %5 to i32
++  ret i32 %6
++}
++";
++
++/// The call the plug-in's library makes; it needs no external validator.
++fn translate(ll: &str) -> Result<Vec<u8>, String> {
++    translate_native_no_retry_constructed_with_options(ll, Stage::Kernel, TransformOptions::default())
++}
++
++fn translates(ll: &str) {
++    let spv = translate(ll).expect("translate");
++    assert_eq!(spv[..4], 0x0723_0203u32.to_le_bytes());
++}
++
++#[test]
++fn bytes_at_a_computed_offset_of_a_local_vector_union() {
++    let ll = kernel(BYTE, "");
++    let lowered = lower_byte_viewed_objects(&ll).expect("the union is read by byte");
++    assert!(lowered.contains("%u = alloca [16 x i8], align 16"), "{lowered}");
++    assert!(!lowered.contains("store <4 x i32>"), "the whole store is split into bytes:\n{lowered}");
++    assert_eq!(lowered.matches("store i8 ").count(), 16, "{lowered}");
++    // the second byte is addressed from the object, not from the first byte's address
++    assert!(lowered.contains("add i64 %at, 1"), "{lowered}");
++    translates(&lowered);
++}
++
++#[test]
++fn the_union_as_ulong_and_ushort4() {
++    let ll = kernel(
++        &format!(
++            "{}\n{}",
++            BYTE.replace("%r =", "%r0 ="),
++            "  %w = load i64, ptr %raw, align 8
++  %wt = trunc i64 %w to i32
++  %half = getelementptr inbounds %union.Everything, ptr %u, i64 0, i32 0, i64 2
++  %hp = bitcast ptr %half to ptr
++  %h = load <4 x i16>, ptr %hp, align 8
++  %h3 = extractelement <4 x i16> %h, i32 3
++  %hw = zext i16 %h3 to i32
++  %r1 = add i32 %r0, %wt
++  %r = add i32 %r1, %hw"
++        ),
++        "",
++    );
++    let lowered = lower_byte_viewed_objects(&ll).expect("the union is read by byte");
++    // the last of the four shorts ends at byte 15
++    assert!(lowered.contains("i64 0, i64 15"), "{lowered}");
++    assert!(lowered.contains("%h = insertelement <4 x i16>"), "{lowered}");
++    translates(&lowered);
++}
++
++#[test]
++fn a_helper_gets_the_address_of_the_union() {
++    let ll = kernel(
++        &format!(
++            "{}\n  %h = call fastcc i32 @pick(ptr nonnull %raw, i32 %tid) #8\n  %r = add i32 %r0, %h",
++            BYTE.replace("%r =", "%r0 =")
++        ),
++        HELPER,
++    );
++    let lowered = lower_byte_viewed_objects(&ll).expect("the helper reads by byte too");
++    assert!(lowered.contains("getelementptr inbounds i8, ptr %0, i64 %3"), "{lowered}");
++    translates(&lowered);
++}
++
++#[test]
++fn a_helper_some_other_caller_uses_for_something_else_is_left_alone() {
++    let body = format!(
++        "  %o = alloca [2 x i32], align 4
++  %o0 = getelementptr inbounds [2 x i32], ptr %o, i64 0, i64 0
++  store i32 %tid, ptr %o0, align 4
++  %g = call fastcc i32 @pick(ptr nonnull %o0, i32 0) #8
++{}
++  %h = call fastcc i32 @pick(ptr nonnull %raw, i32 %tid) #8
++  %r1 = add i32 %r0, %g
++  %r = add i32 %r1, %h",
++        BYTE.replace("%r =", "%r0 =")
++    );
++    // %o is an object of words that the helper reads by byte as well: both callers pass one, so both change
++    let both = lower_byte_viewed_objects(&kernel(&body, HELPER)).expect("two objects");
++    assert!(both.contains("%o = alloca [8 x i8]"), "{both}");
++    // the address of %o escapes here: the helper cannot change for one caller only
++    let escapes = body.replace("  store i32 %tid, ptr %o0, align 4", "  %e = ptrtoint ptr %o0 to i64\n  store i32 %tid, ptr %o0, align 4");
++    assert!(lower_byte_viewed_objects(&kernel(&escapes, HELPER)).is_none());
++}
++
++#[test]
++fn an_unknown_use_or_no_byte_view_changes_nothing() {
++    let selected = BYTE.replace("i8, ptr %raw", "i8, ptr %s").replacen(
++        "  %p =",
++        "  %z = icmp eq i64 %t, 0\n  %s = select i1 %z, ptr %raw, ptr %whole\n  %p =",
++        1,
++    );
++    assert!(lower_byte_viewed_objects(&kernel(&selected, "")).is_none(), "a selected address is not followed");
++    let words = "  %lane = getelementptr inbounds %union.Everything, ptr %u, i64 0, i32 0, i64 %at\n  %r = load i32, ptr %lane, align 4";
++    assert!(lower_byte_viewed_objects(&kernel(words, "")).is_none(), "nothing reads a byte");
++}
++
++#[test]
++fn floats_keep_their_bits() {
++    let ll = kernel(
++        "  %fp = bitcast ptr %u to ptr
++  store <2 x float> <float 1.000000e+00, float 2.000000e+00>, ptr %fp, align 8
++  %p = getelementptr inbounds i8, ptr %raw, i64 %at
++  %b = load i8, ptr %p, align 1
++  %bw = zext i8 %b to i32
++  %f = load float, ptr %fp, align 4
++  %fi = bitcast float %f to i32
++  %r = add i32 %bw, %fi",
++        "",
++    );
++    let lowered = lower_byte_viewed_objects(&ll).expect("the union is read by byte");
++    assert!(lowered.contains("%f = bitcast i32 "), "{lowered}");
++    translates(&lowered);
++}
++
++#[test]
++fn the_shape_that_is_refused_as_written() {
++    // uchar[16] through a helper's parameter, indexed by a computed value
++    let helper = HELPER.replace("getelementptr inbounds i8, ptr %0, i64 %3", "getelementptr inbounds [16 x i8], ptr %0, i64 0, i64 %3");
++    let ll = kernel("  %r = call fastcc i32 @pick(ptr nonnull %u, i32 %tid) #8", &helper);
++    let refused = translate(&ll).expect_err("accepted as written: the retry is no longer needed");
++    assert!(refused.contains("a struct member index must be an OpConstant"), "{refused}");
++    translates(&lower_byte_viewed_objects(&ll).expect("the union is read by byte"));
++}
++
++#[test]
++fn a_helper_that_also_gets_a_plain_byte_array() {
++    // the ASTC decoder hands its helper the block once and a reversed copy, a uchar[16], twice
++    let body = format!(
++        "  %o = alloca [16 x i8], align 1
++  %o4 = getelementptr inbounds [16 x i8], ptr %o, i64 0, i64 4
++  store i8 7, ptr %o4, align 1
++  %g = call fastcc i32 @pick(ptr nonnull %o4, i32 0) #8
++{}
++  %h = call fastcc i32 @pick(ptr nonnull %raw, i32 %tid) #8
++  %r1 = add i32 %r0, %g
++  %r = add i32 %r1, %h",
++        BYTE.replace("%r =", "%r0 =")
++    );
++    let ll = kernel(&body, HELPER);
++    let lowered = lower_byte_viewed_objects(&ll).expect("bytes either way");
++    assert!(lowered.contains("%g = call fastcc i32 @pick(ptr nonnull %o4, i32 0)"), "{lowered}");
++    translates(&lowered);
++}
+diff -ruN a/wrapper/src/lib.rs b/wrapper/src/lib.rs
+--- a/wrapper/src/lib.rs	2026-12-16 16:02:55.546006404 +0900
++++ b/wrapper/src/lib.rs	2026-12-16 16:02:55.573993155 +0900
+@@ -115,6 +115,16 @@
+             translate(&inlined)
+                 .map_err(|retry| format!("{e}; retry with immutable local pointer fields forwarded: {retry}"))
+         }
++        // A local union of words read as bytes at a computed offset (the iOS Simulator's ASTC decoder): the byte address has
++        // no spelling on the object as declared, so it gets one retry with the object as an array of bytes. Only a failure
++        // gets here, so a module that translates as written never changes.
++        Err(e) if e.contains("a struct member index must be an OpConstant") => {
++            let Some(bytes) = metal2vulkan::lower_byte_viewed_objects(ll) else { return Err(e) };
++            if let Some(path) = std::env::var_os("NVMTL_DUMP_RETRY_LL") {
++                let _ = std::fs::write(path, &bytes);
++            }
++            translate(&bytes).map_err(|retry| format!("{e}; retry with local objects as bytes: {retry}"))
++        }
+         // A module whose pointers (a sampler's address in an argument buffer, a threadgroup array's address) reach their use
+         // only through a local object's fields gets one retry with its helpers inlined and those fields forwarded, and
+         // samplers in argument buffers read from the sampler heap. Only a failure gets here, so a module that translates as

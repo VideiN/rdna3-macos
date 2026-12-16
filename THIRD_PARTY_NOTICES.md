@@ -180,6 +180,9 @@ them is copied or distributed.
 manifest of the 418 source files, and an MIT `build.sh`. The library is built from that source and only `dlopen`ed
 (by `rdna3_msl_test` and the Metal plugin), never linked or committed; it can be rebuilt and replaced.
 
+`kext/RDNA3Graphics/tools/rdna3_astc_test.mm` (MIT) includes Mesa's `src/util/texcompress_astc.cpp` (MIT, Philip Taylor and
+AMD) from a Mesa tree at build time as its reference decoder. That file is not copied here.
+
 ## Video decoder `libphxdec_hevc.dylib`, `PhxVideoDecoder.bundle` (MIT)
 
 `userland/video-decoder/` is adapted from Vermilion `src/video-decoder` (https://github.com/leolivm/vermilion.git, commit
@@ -200,7 +203,7 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 
 `userland/metal-plugin/` points at Vermilion `src/metal-plugin` (same commit): NullMoth Systems' NVIDIA Metal plugin
 with Vermilion's changes, PolyForm-Noncommercial-1.0.0 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`,
-`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0012` are
+`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0013` are
 rdna3-macos changes to that source (`NVMTL_RUNTIME_DIR`, a bundle-relative `libvulkan_radeon.dylib`, an RDNA3Graphics
 GPU selects RADV, the system GPUCompiler `libLLVM.dylib` as the in-memory bitcode reader, GPU copy-out of unaligned
 IOSurfaces, whole framebuffer-fetch draws in Safari's GPU process, no framebuffer fetch where the compiled shader
