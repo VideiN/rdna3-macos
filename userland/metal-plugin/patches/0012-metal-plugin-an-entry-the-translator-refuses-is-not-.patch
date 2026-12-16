@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000012 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Wed, 16 Dec 2026 15:40:00 +0900
+Subject: [PATCH] metal-plugin: an entry the translator refuses is not translated again
+
+The iOS Simulator's renderer (SimMetalHost) asks for the kernel "astc" of
+MTLSimDriver's default.metallib again and again, each time from a new library
+made of the same bytes. The translator refuses that kernel, and only successes
+were remembered: every request cost 0.3 s or more of CPU, and the simulator
+waited for it (task 053). The reason is now kept on the entry's bitcode, as the
+SPIR-V of an accepted entry already is, so later requests fail at once with the
+same error. Nothing is written to disk.
+
+License: PolyForm-Noncommercial-1.0.0, like the file it changes.
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+
+---
+
+--- a/NVMTLLibraryLoad.m
++++ b/NVMTLLibraryLoad.m
+@@ -920,9 +920,26 @@
+     }
+ }
+ 
++// An entry the translator refuses stays refused: the result depends on the text and the stage alone, as the SPIR-V cache
++// assumes. The reason is kept on the bitcode (the library index hands every library made from the same file the same
++// objects), because the iOS Simulator asks for its ASTC kernel again and again, 0.3 s of CPU each time (task 053).
++static char gEntryRefusedKey;
++static NSString *nvmtl_entry_refused(NSData *air, NSString *stage) {
++    @synchronized(air) { return ((NSDictionary *)objc_getAssociatedObject(air, &gEntryRefusedKey))[stage]; }
++}
++static void nvmtl_entry_refuse(NSData *air, NSString *stage, NSString *why) {
++    @synchronized(air) {
++        NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:objc_getAssociatedObject(air, &gEntryRefusedKey) ?: @{}];
++        d[stage] = why; objc_setAssociatedObject(air, &gEntryRefusedKey, [d copy], OBJC_ASSOCIATION_RETAIN);
++    }
++}
++
+ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, NSString *name, NSString **error) {
+     if (!air || !ll || !stage || !nvmtl_xlate_ready()) { if(error)*error=@"missing entry or translator"; return nil; }
+     if (air.length >= 20 && *(const uint32_t *)air.bytes == 0x07230203u) return air;
++        { NSString *refused = nvmtl_entry_refused(air, stage);
++          if (refused) { static int said; if (!said++) nvlog("library: %s (%s) was refused before, not translated again (said once)", name.UTF8String, stage.UTF8String);
++                         if (error) *error = refused; return nil; } }
+         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+         NSString *spvp = nvmtl_spvcache_path(air, stage);
+         NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil : [NSData dataWithContentsOfFile:spvp];
+@@ -932,7 +949,9 @@
+         else {
+             gSpvMiss++;
+             if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
+-                nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err); if (error) *error = @(err); return nil;
++                nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err);
++                NSString *why = @(err) ?: @"entry translation failed"; nvmtl_entry_refuse(air, stage, why);
++                if (error) *error = why; return nil;
+             }
+             spvData = [NSData dataWithBytes:spv length:spvn];
+             { NSError *werr = nil;

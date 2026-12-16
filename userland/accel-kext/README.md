@@ -197,6 +197,10 @@ installs `~/rdna3-staging/NVMTLDriver-041` (sha256 `843d5e4b…`) and `libvulkan
 
 - **Run:** `sudo sh ~/rdna3-staging/install_051.sh`, then restart.
 - **Roll back:** `sudo ROLLBACK=1 sh install_051.sh`, then restart.
+
+**Metal plugin, task 053 (metal-plugin 0012: a refused shader is not translated again):**
+[`install_053.sh`](install_053.sh) (MIT) installs `~/rdna3-staging/NVMTLDriver-053` (sha256 `bdd97f37…`) over 051's; the
+rest stays. Backup `NVMTLDriver.bundle-NVMTLDriver.pre-053`. Run and roll back as for 051, with `install_053.sh`.
 - **Tested** against a copy: install, re-run, rollback, reinstall, a wrong staged file.
 
 **Metal plugin, task 050 (metal-plugin 0009, 0010: app icons):** [`install_050.sh`](install_050.sh) (MIT) installs
