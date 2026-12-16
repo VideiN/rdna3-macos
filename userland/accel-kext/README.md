@@ -44,6 +44,7 @@ above. The rest of this directory (`build.sh`, `SOURCE.sha256`, this README) is 
 | `0012-accel-NMX_FB-PhxAMDFB-serves-the-monitor-s-EDID-from.patch` | task 028: `loadEdid` serves `rdna3-fb-edid` (RDNA3Graphics 0.12.0+, the monitor's EDID over DP AUX) when `phxedid::check` accepts it (128 / 256 bytes, header, block checksums): `phx-edid-live` true. Otherwise 0007's "RDNA3 Virtual" EDID, `phx-edid-live` false |
 | `0013-accel-NMX_FB-proxies-RDNA3Graphics-N48N-client-for-s.patch` | task 032: under `NMX_FB` the accelerator's `'N48N'` proxy is back (0005 still refuses it in the headless build): `newNativeProxy` matches `RDNA3Graphics` instead of `PhxBringup`, waits at most 100 ms, and forwards every call, BO_CREATE / BO_IMPORT_HOST also as 15 / 16. Sandboxed processes that may open only `IOAccelerator` (WebKit's GPU process) reach RDNA3Graphics through it; Mesa 0021 (`RADV_DARWIN_PROXY`) falls back to it |
 | `0014-accel-NMX_FB-PhxAMDFB-locks-head-0-s-VBL-and-flips-t.patch` | task 032: `PhxAMDFB` (still no BAR5) asks RDNA3Graphics 0.15.1+ through `rdna3_fb_abi.h` (MIT, a verbatim copy of `kext/RDNA3Graphics/amd/rdna3_fb_abi.h`). `rdna3-dcn-vbl-info`: head 0's VBL tick moves to OTG0's vblank start within a quarter frame of the free-running deadline (`debug.phxfb_vbl_locked`, default 1; `debug.phxfb_vbl_locked_ticks`, `debug.phxfb_vbl_info_fail`; not live = free-running as before). `rdna3-dcn-flip`: `debug.phxfb_flip=1` (default 0) double-buffers between A (slice start) and B (slice + 16 MiB), both in RDNA3Graphics' slice, B mapped write-combined and filled from A once; `stop` flips back to A. `debug.phxfb_flip_test` answers `ENOTSUP` (`rdna3_fb_read --flip-test` covers it) |
+| `0015-accel-NMX_HEADLESS-surface-memory-need-not-be-contig.patch` | task 052: `NMXHeadlessVram` backs surfaces with ordinary wired pages. It asked for one physically contiguous run per surface (14.7 MB at 2560×1440); on fragmented memory that failed after about 0.7 s, WindowServer's swap was refused and the screen froze. `NVVidMemory::getPhysicalSegment` now answers run by run (new `accel/nmx_segment.h`, MIT; host test `tests/run.sh`). Applies to the headless build too |
 
 Without `NMX_FB`, 0006–0014 change nothing that is compiled: the headless bundle, signature included, is byte-identical
 to task 021's (`f1bb7712…`, checked in task 022).
@@ -128,6 +129,19 @@ Afterwards, `debug.phxfb_vbl_locked_ticks` advances, and `RADV_DARWIN_PROXY=1 ~/
 (one stderr line says so). The A/B flip stays off until `sudo sysctl debug.phxfb_flip=1`. Roll back both with
 `sudo ROLLBACK=1 sh install_v3_accel.sh`, then Allow + restart. The installer was exercised end to end against copies
 in `/tmp`: install, idempotent re-run, rollback, and a tampered stage refused.
+
+## Task 052: v4 (surface memory need not be contiguous), staged
+
+`NMX_FB=1 build.sh` with patch 0015 gives v4 (`ecfb20ae…`; KC gates as v3: fieldcheck 21 / 21 with its negative control
+failing, vtlayout 20 / 0, linkgate 980 / 980, vtcheck 68 / 68). 574 of its 577 functions are v3's; without 0015 the same
+build.sh reproduces v3 byte for byte. Staged as `~/rdna3-staging/VermilionAccel-v4.kext` with
+[`install_052.sh`](install_052.sh) (MIT), which replaces the kext only:
+1. `sudo sh ~/rdna3-staging/install_052.sh` (backup `VermilionAccel-v3-backup.kext`; the replaced kext is moved to the
+   staging folder, nothing is deleted);
+2. System Settings > Privacy & Security > Allow, then restart. `sysctl debug.nvaccel_vm_refused` should stay 0.
+
+Roll back: `sudo ROLLBACK=1 sh install_052.sh`, then Allow + restart. Tested on copies: install, re-run, rollback, a
+tampered stage, an unknown installed kext and a missing backup refused.
 
 **RADV only (task 035, Mesa 0022):** [`install_radv_035.sh`](install_radv_035.sh) (MIT) replaces the three installed
 copies of `libvulkan_radeon.dylib` (NVMTLDriver bundle, `PhxGPU/nvmtl`, `~/vk`) with the staged

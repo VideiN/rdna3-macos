@@ -222,7 +222,7 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 NullMoth Systems' `IOGraphicsAccelerator2` subclass with Vermilion's AMD changes, PolyForm-Noncommercial-1.0.0
 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`, `userland/accel-kext/LICENSE.PolyForm-NC`). Noncommercial use only. It
 also includes four MIT headers of Vermilion `src/vermilion-boot` (`PhxDdc.h`, `PhxEdid.h`, `PhxGamma.h`,
-`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0009`, `0011`..`0014` are rdna3-macos changes
+`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0009`, `0011`..`0015` are rdna3-macos changes
 to that source (`0010` was withdrawn in task 028):
 - the headless `Info.plist`;
 - no `PhxDisplay` nub;
@@ -237,13 +237,15 @@ to that source (`0010` was withdrawn in task 028):
 - under `NMX_FB`, task 032 (0013, 0014): the `'N48N'` proxy again, now of RDNA3Graphics (100 ms wait); `PhxAMDFB`'s
   head-0 VBL tick locked to OTG0 and an opt-in A/B flip, both through RDNA3Graphics' `rdna3-dcn-vbl-info` /
   `rdna3-dcn-flip` platform functions. 0014 adds `accel/rdna3_fb_abi.h`, a verbatim copy of our MIT
-  `kext/RDNA3Graphics/amd/rdna3_fb_abi.h`; it stays MIT inside the patch.
+  `kext/RDNA3Graphics/amd/rdna3_fb_abi.h`; it stays MIT inside the patch;
+- task 052 (0015): `NMXHeadlessVram` no longer asks for physically contiguous memory. 0015 adds `accel/nmx_segment.h`,
+  ours and MIT, which `userland/accel-kext/tests/` (MIT) tests on the host.
 
 They are distributed under the same PolyForm Noncommercial license with the Required Notice. Built against
 MacKernelSDK (acidanthera, `3f750085caa17ec3a7880f11c11bf4f48cd6a164`, BSD-3-Clause / APSL headers, not copied). The
 built kext is not committed. `userland/accel-kext/install_qhd120_accel.sh` (task 028, MIT) and `install_v3_accel.sh` (task 032, MIT) only copy a
 built bundle into `/Library/Extensions` (and, for v3, the built RADV dylib over its installed copies) and run `kmutil` /
-`codesign`; they contain none of that code. `install_radv_035.sh` (task 035, MIT) likewise only copies the built RADV
+`codesign`; they contain none of that code. `install_052.sh` (task 052, MIT) only copies the built v4 kext in. `install_radv_035.sh` (task 035, MIT) likewise only copies the built RADV
 dylib over its installed copies and re-signs the NVMTLDriver bundle. `install_nvmtl_036.sh` (task 036, MIT) only copies the built
 NVMTLDriver executable into the installed bundle and re-signs it; so does `install_nvmtl_037.sh` (task 037, MIT).
 

@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Wed, 16 Dec 2026 15:10:00 +0900
+Subject: [PATCH 15/15] accel: NMX_HEADLESS surface memory need not be
+ contiguous
+
+rdna3-macos task 052. NMXHeadlessVram backed every surface with physically
+contiguous memory, 14.7 MB for a 2560x1440 one. Once the machine's memory was
+fragmented that allocation searched for 0.7 s and failed, the family refused
+WindowServer's swap, and the screen stood still (screensaver to login, a
+restarted WindowServer).
+
+The memory is now ordinary wired pages. NVVidMemory::getPhysicalSegment, which
+assumed one run, asks the descriptor (new accel/nmx_segment.h). The aperture
+descriptor, off unless debug.nvaccelfb=4, refuses memory that is not one run.
+A scan-out is still one run and takes the same path as before.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 (accel/nmx_segment.h, added here, is MIT)
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+---
+--- a/accel/nmx_headless.h
++++ b/accel/nmx_headless.h
+@@ -4,7 +4,7 @@
+ // NMXAccel asks its framebuffer (fFB, PhxAMDFB) for "VRAM" and GPU addresses through callPlatformFunction
+ // (nvAllocVram / nvFreeVram / nvRmHandles / nvGpuVaAlloc / nvGpuVaMap / nvGpuVaFree). In the headless configuration no
+ // framebuffer starts, so this small service answers those six calls the way PhxAMDFB does (accel/phxfb.cpp vramAlloc /
+-// vramFree / rmCall): physically contiguous system memory, and GPU addresses from a 1 TiB range at 0x1000_0000_0000 that
++// vramFree / rmCall): wired system memory, and GPU addresses from a 1 TiB range at 0x1000_0000_0000 that
+ // never enter a page table. Only the family's bookkeeping objects live there: real GPU memory and command submission go
+ // from RADV to the GPU's own kernel driver (RDNA3Graphics, user client 'N48N'). Every display call (nvScanoutInfo,
+ // phxFlipBack, phxFlipCommit, phxScanForeign, ...) answers kIOReturnUnsupported.
+@@ -53,12 +53,15 @@
+             if (fLogged++ < 16) IOLog("NMXAccel: headless VRAM: %llu bytes refused (cap %llu)\n", bytes, kVramCap);
+             return kIOReturnNoMemory;
+         }
+-        IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-            kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x0000FFFFFFFFF000ull);
++        // Ordinary wired pages. WAS physically contiguous: 14.7 MB in one run per 2560x1440 surface. Once memory was
++        // fragmented the kernel searched for 0.7 s and failed, WindowServer's swap was refused, and the screen stood still
++        // (rdna3-macos task 052). Nothing needs one run: NVVidMemory::getPhysicalSegment answers run by run. No physical
++        // mask either: with one, the allocation leaves the kernel's ordinary path.
++        IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, PAGE_SIZE);
+         if (b && b->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(b);
+         if (!b) {
+             OSAddAtomic64(-(SInt64)bytes, &fVramBytes);
+-            if (fLogged++ < 16) IOLog("NMXAccel: headless VRAM: no contiguous %llu bytes\n", bytes);
++            if (fLogged++ < 16) IOLog("NMXAccel: headless VRAM: no memory for %llu bytes\n", bytes);
+             return kIOReturnNoMemory;
+         }
+         bzero(b->getBytesNoCopy(), bytes);
+--- /dev/null
++++ b/accel/nmx_segment.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 rdna3-macos contributors
++// rdna3-macos task 052: the physical address of one offset in memory that need not be one contiguous run.
++//
++// nmxSegment walks nothing itself: a memory descriptor (IOMemoryDescriptor, or the host test's model of one) answers where
++// the byte at `off` lives and how many bytes follow it there. This clamps that run to `total`, the length the accelerator
++// family knows, and answers 0 / 0 for an offset outside it, so a caller that steps by the returned length ends exactly at
++// `total`. Host test: userland/accel-kext/tests/test_segment.cpp.
++#pragma once
++#include <stdint.h>
++
++// seg(off, &len) -> physical address, 0 when there is none
++template <class Seg>
++static inline uint64_t nmxSegment(Seg seg, uint64_t total, uint64_t off, uint64_t *len)
++{
++    if (len) *len = 0;
++    if (off >= total) return 0;
++    uint64_t run = 0;
++    const uint64_t phys = seg(off, &run);
++    if (!phys || !run) return 0;
++    if (len) *len = run < total - off ? run : total - off;
++    return phys;
++}
++
++// one physically contiguous run from 0 to total? (only then may a single base address stand for all of it)
++template <class Seg>
++static inline bool nmxIsOneRun(Seg seg, uint64_t total)
++{
++    uint64_t next = 0;
++    for (uint64_t off = 0; off < total;) {
++        uint64_t len = 0;
++        const uint64_t phys = nmxSegment(seg, total, off, &len);
++        if (!phys || (off && phys != next)) return false;
++        next = phys + len;
++        off += len;
++    }
++    return total != 0;
++}
+--- a/accel/nvaccel_stubs.h
++++ b/accel/nvaccel_stubs.h
+@@ -67,6 +67,18 @@
+ public:
+ };
+ OSDefineMetaClassAndStructors(NVSysMemory, IOAccelSysMemory)
++#ifdef NMX_HEADLESS
++#include "nmx_segment.h"
++struct NMXSeg {   // where a byte of an allocation lives, and how many bytes follow it there
++    IOBufferMemoryDescriptor *b;
++    uint64_t operator()(uint64_t off, uint64_t *len) const {
++        IOByteCount n = 0;
++        const uint64_t phys = b->getPhysicalSegment((IOByteCount)off, &n, kIOMemoryMapperNone);
++        *len = n;
++        return phys;
++    }
++};
++#endif
+ class NVVidMemory : public IOAccelVidMemory {
+     OSDeclareDefaultStructors(NVVidMemory)
+     NM_TAHOE_FWD(NVVidMemory)
+@@ -84,6 +96,9 @@
+     void releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie);
+     void releaseParked();
+ 
++#ifdef NMX_HEADLESS
++    IOBufferMemoryDescriptor *backing() const { return fScanout ? nullptr : OSDynamicCast(IOBufferMemoryDescriptor, (OSObject *)fRmHandle); }
++#endif
+     bool allocPhysical() APPLE_KEXT_OVERRIDE;
+     void deallocPhysical() APPLE_KEXT_OVERRIDE;
+     void free() APPLE_KEXT_OVERRIDE;
+@@ -91,6 +106,14 @@
+     uint64_t getPhysicalSegment(unsigned long long a0, unsigned long long* a1) APPLE_KEXT_OVERRIDE {
+         const unsigned long long total = *(const volatile unsigned long long *)((const unsigned char *)this + 0x40);
+         if (!fPhys || a0 >= total) { if (a1) *a1 = 0; return 0; }
++#ifdef NMX_HEADLESS   // rdna3-macos task 052: NMXHeadlessVram's memory is wired but not one run (a scan-out is: no handle)
++        if (IOBufferMemoryDescriptor *b = backing()) {
++            uint64_t len = 0;
++            const uint64_t phys = nmxSegment(NMXSeg{b}, total, a0, &len);
++            if (a1) *a1 = len;
++            return phys;
++        }
++#endif
+         if (a1) *a1 = total - a0;
+         return fPhys + a0;
+     }
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -1028,6 +1028,12 @@
+             ALOG("NVResource::getApertureMemoryDescriptor: no BAR1-backed vidmem at +0x88 (mem %p)", m); }
+         return nullptr;
+     }
++#ifdef NMX_HEADLESS
++    if (IOBufferMemoryDescriptor *b = m->backing()) if (!nmxIsOneRun(NMXSeg{b}, m->fBytes)) {   // one range cannot stand for it
++        if (fApLogged < 8) { fApLogged++; ALOG("NVResource::getApertureMemoryDescriptor: %llu bytes are not one physical run -- refusing", m->fBytes); }
++        return nullptr;
++    }
++#endif
+     IODeviceMemory *d = IODeviceMemory::withRange((IOPhysicalAddress)m->fPhys, (IOPhysicalLength)m->fBytes);
+     if (!d) { ALOG("NVResource::getApertureMemoryDescriptor: IODeviceMemory::withRange(0x%llx, %llu) FAILED",
+                    m->fPhys, m->fBytes); return nullptr; }
+-- 
+2.53.0
