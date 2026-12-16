@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000015 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Thu, 17 Dec 2026 04:30:00 +0900
+Subject: [PATCH] metal-plugin: a pass that reads its own wide colour target as a texture carries no DCC
+
+RenderBox blends in the shader: a draw reads the render target it draws to, as a
+texture, behind a render-target barrier. The barrier orders draws. It does not
+cover one draw, and two triangles that meet share DCC blocks along the seam: the
+second reads a block whose compression the first is just changing. On Navi 31
+that left wrong pixels on the diagonal of full-screen quads, at random, in
+targets of 64 bits a pixel or more (specks in Icon Composer 2's previews and
+exports, task 055). With 32 bits a pixel none were seen.
+
+Vulkan asks for the feedback-loop layout there, where RADV keeps no DCC. The
+encoder resumes such a pass, loading what was drawn, with the pass shape that
+framebuffer fetch already uses (NVMTL_RP_FEEDBACK). Only when the bound fragment
+function really reads the target, and only for those formats; a pass that counts
+visibility is left as it was. WindowServer runs without framebuffer fetch and is
+not changed. NVMTL_NO_FEEDBACK_PASS=1 turns it off.
+
+License: PolyForm-Noncommercial-1.0.0, like the files it changes.
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+
+---
+
+--- a/NVMTLObjects.h
++++ b/NVMTLObjects.h
+@@ -301,7 +301,7 @@
+ @interface NVMTLIndirectCommand () - (void)nvmtlCopyFrom:(NVMTLIndirectCommand *)o; @end
+ NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn);
+ @interface NVMTLRenderCommandEncoder () { @public NSString *_label; } @end
+-@interface NVMTLRenderCommandEncoder () { @public uint32_t _vstride[NVMTL_NVIN]; uint32_t _vstrideSet; uint32_t _selfTex; } @end
++@interface NVMTLRenderCommandEncoder () { @public uint32_t _vstride[NVMTL_NVIN]; uint32_t _vstrideSet; uint32_t _selfTex, _feedTex; } @end
+ @interface NVMTLComputeCommandEncoder () { @public NSString *_label; } @end
+ @interface NVMTLBlitCommandEncoder () { @public NSString *_label; } @end
+ @interface NVMTLAccelerationStructureCommandEncoder () { @public NSString *_label; } @end
+--- a/NVMTLObjects.m
++++ b/NVMTLObjects.m
+@@ -2991,8 +2991,30 @@
+     }
+     return selected;
+ }
++static uint32_t nvmtl_ps_ftex_mask(NVMTLRenderPipelineState *p);
++/* The bound pipeline reads this pass's own colour target as a texture: the pass resumes, loading what was drawn, with
++   attachments that carry no DCC (see nvmtl_vk_feedback_pass). Once per encoder at most. */
++- (BOOL)nvmtlFeedbackPass {
++    if (!(_feedTex & nvmtl_ps_ftex_mask(_ps))) return YES;
++    if (_visActive) {   // a query may not span two passes; the draw is recorded as it always was
++        static int said; if (!said++) nvlog("encoder: a pass that reads its own target counts visibility too - it is not resumed without DCC");
++        return YES;
++    }
++    nvmtl_vk_cmd_end_render(&_cb->_c);
++    if (![self nvmtlBeginPassLoad:NVMTL_LOAD_ALL | NVMTL_RP_FEEDBACK]) {
++        _begun = NO; nvlog("encoder: render pass could not RESUME for a draw that reads its target - the rest of this encoder is not drawn"); return NO; }
++    _passFetch = YES;
++    nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
++    if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
++    if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
++    [self nvmtlApplyDepthStencil];
++    static _Atomic unsigned long long n; const unsigned long long k = atomic_fetch_add(&n, 1);
++    if (k % 4096 == 0) nvlog("encoder: %llu pass(es) resumed without DCC for draws that read their own target", k + 1);
++    return YES;
++}
+ - (BOOL)nvmtlBindSamplerPipeline {
+     if (!_ps) return NO;
++    if (_feedTex && _begun && !_passFetch && ![self nvmtlFeedbackPass]) return NO;
+     NVMTLRenderPipelineState *selected=_ps;
+     if (_vertexSamplers.count || _fragmentSamplers.count) {
+         if (_pixelSamplerKey && _ps == _sampLastPs && _pixelSamplerKey == _sampLastKey) selected=_sampLastSel;
+@@ -3374,6 +3396,10 @@
+         NVMTLTexture *rt = nt->_parent ? nt->_parent : nt, *tt = _target ? (_target->_parent ? _target->_parent : _target) : nil;
+         const BOOL self_ = tt && (rt == tt || (rt->_surf && rt->_surf == tt->_surf));
+         if (self_) _selfTex |= 1u << i; else _selfTex &= ~(1u << i);
++        BOOL feeds = NO;   // ... or any of its colour targets that must not stay compressed while it is read
++        for (uint32_t k = 0; k < NVMTL_NCOL && !feeds; k++)
++            feeds = _pass.col[k] && _pass.col[k]->img == [nt nvi]->img && nvmtl_vk_feedback_pass(_pass.col[k]);
++        if (feeds) _feedTex |= 1u << i; else _feedTex &= ~(1u << i);
+     }
+     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
+     else {
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -3404,6 +3404,22 @@
+     if (every < 0) { const char *e = getenv("NVMTL_FBFETCH_EVERYPASS"); every = e && e[0] == '1'; }
+     return nvmtl_fbfetch_on() && (every || p->fetch_mask || p->samples > 1);
+ }
++/* A draw that reads its own colour target as a texture (RenderBox blends in the shader that way behind a barrier before each
++   draw; Metal allows it where the pixels do not overlap). No barrier covers what happens inside one draw: two triangles that
++   meet share DCC blocks along the seam, and the second reads a block whose compression the first is just changing. On Navi 31
++   that left wrong pixels on the diagonal of full-screen quads, in targets of 64 bits a pixel or more; with 32 bits none were
++   seen (rdna3_iconcomposer_test). Vulkan wants the feedback-loop layout for such a pass, which has no DCC: the same pass
++   shape framebuffer fetch uses, so the encoder resumes as one. NVMTL_NO_FEEDBACK_PASS=1 turns it off. */
++int nvmtl_vk_feedback_pass(const nvk_image *target)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("NVMTL_NO_FEEDBACK_PASS");
++        on = !(e && e[0] == '1') && nvmtl_fbfetch_on();
++        if (!on) nvlog("vk: passes that read their own colour target keep it compressed");
++    }
++    return on && target && target->bpp >= 8 && target->samples <= 1;
++}
+ #define NVMTL_STENCIL_EMU_OFFSET 160u   /* the translator's native::stencil_export::STENCIL_EXPORT_PUSH_OFFSET */
+ /* the translator's stencil-export lowering: a push-constant block member at offset 160 (stencil emulation, see NVMTL_SEMU_DRAW) */
+ uint32_t nvmtl_spirv_stencil_emu(const void *code, size_t bytes)
+@@ -3953,7 +3969,7 @@
+     // framebuffer fetch: the colour attachments are input attachments of the same subpass, in GENERAL layout (the feedback
+     // loop Vulkan allows), and every pass declares them so every pipeline of the pass stays compatible
+     VkAttachmentReference iref[NVMTL_NCOL];
+-    const int fetch = nvmtl_rp_fetch(p) && ncol;
++    const int fetch = (nvmtl_rp_fetch(p) || (load & NVMTL_RP_FEEDBACK)) && ncol;
+     for (uint32_t i = 0; fetch && i < ncol; i++) {
+         if (cref[i].attachment != VK_ATTACHMENT_UNUSED) cref[i].layout = VK_IMAGE_LAYOUT_GENERAL;
+         iref[i] = (VkAttachmentReference){ cref[i].attachment, VK_IMAGE_LAYOUT_GENERAL };
+@@ -4358,8 +4374,8 @@
+ }
+ _Static_assert(sizeof(((nvk_pipeline *)0)->tess_vb) / sizeof(uint32_t) == NVMTL_TESS_NVB, "nvk_pipeline.tess_vb holds NVMTL_TESS_NVB slots");
+ _Static_assert(NVMTL_LOAD_ALL == (1u << (NVMTL_NCOL + 2)) - 1u, "NVMTL_LOAD_ALL must be every load bit: NVMTL_NCOL colour + depth + stencil");
+-_Static_assert((NVMTL_LOAD_ALL | NVMTL_RP_NARROW_EXIT | NVMTL_RP_NARROW_ENTRY) == (1u << (NVMTL_NCOL + 4)) - 1u, "the narrow bits must follow the load bits");
+-_Static_assert(NVMTL_RPX_MAX == (1u << (NVMTL_NCOL + 4)) - 4u, "NVMTL_RPX_MAX must be every nonzero load / narrow key minus the 3 that rpv[] holds");
++_Static_assert((NVMTL_LOAD_ALL | NVMTL_RP_NARROW_EXIT | NVMTL_RP_NARROW_ENTRY | NVMTL_RP_FEEDBACK) == (1u << (NVMTL_NCOL + 5)) - 1u, "the narrow and feedback bits must follow the load bits");
++_Static_assert(NVMTL_RPX_MAX == (1u << (NVMTL_NCOL + 5)) - 4u, "NVMTL_RPX_MAX must be every nonzero load / narrow / feedback key minus the 3 that rpv[] holds");
+ 
+ static void nvmtl_failed_pipeline(nvk_pipeline *pipeline)
+ {
+@@ -5148,7 +5164,7 @@
+     uint32_t cf[NVMTL_NCOL], rmask, ncol = nvmtl_rt_shape(p, cf, &rmask), keep = 0;
+     for (uint32_t i = 0; i < ncol; i++) if (cf[i]) keep |= NVMTL_LOAD_COLOUR(i);
+     if (p->has_depth) keep |= NVMTL_LOAD_DEPTH | (p->has_stencil ? NVMTL_LOAD_STENCIL : 0u);
+-    load &= keep | NVMTL_RP_NARROW_EXIT | NVMTL_RP_NARROW_ENTRY;
++    load &= keep | NVMTL_RP_NARROW_EXIT | NVMTL_RP_NARROW_ENTRY | NVMTL_RP_FEEDBACK;
+     {
+         static uint32_t seenmrt, seenany;
+         if (ncol >= 2 && !(__atomic_fetch_or(&seenmrt, 1u << ncol, __ATOMIC_RELAXED) & (1u << ncol)))
+@@ -5238,7 +5254,8 @@
+ }
+ static int nvmtl_narrow_exit(const nvk_pass *ps, const nvk_pipeline *p, int traits, uint32_t ncol)
+ {
+-    if (!(nvmtl_small_pass() & 1u) || traits < 0 || (traits & 1) || p->samples > 1 || p->fetch_mask || !ncol) return 0;
++    if (!(nvmtl_small_pass() & 1u) || traits < 0 || (traits & 1) || p->samples > 1 || p->fetch_mask || !ncol ||
++        (ps->load & NVMTL_RP_FEEDBACK)) return 0;
+     for (uint32_t i = 0; i < NVMTL_NCOL; i++) if (ps->col[i] && ps->col[i]->placed) return 0;
+     return !(ps->ds && ps->ds->placed);
+ }
+--- a/nvmtl_vk.h
++++ b/nvmtl_vk.h
+@@ -14,7 +14,7 @@
+ #define NVMTL_NVAR 16
+ #define NVMTL_NVAR_MAX 4096
+ #define NVMTL_NCOL 8
+-#define NVMTL_RPX_MAX  4092
++#define NVMTL_RPX_MAX  8188
+ #define NVMTL_RPX_GROW 4
+ #define NVMTL_LOAD_COLOUR(i) ((i) ? (1u << ((i) + 2)) : 1u)
+ #define NVMTL_LOAD_DEPTH 2u
+@@ -23,6 +23,8 @@
+ /* render pass variant bits next to the load bits: external dependencies that end / start at the fragment stages (task 043) */
+ #define NVMTL_RP_NARROW_EXIT  0x400u
+ #define NVMTL_RP_NARROW_ENTRY 0x800u
++/* and: the pass's colour attachments are also read as textures by its draws, so they carry no DCC (rdna3-macos task 055) */
++#define NVMTL_RP_FEEDBACK     0x1000u
+ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2];
+     void *rpv[4]; uint32_t cfmt;
+     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
+@@ -267,6 +269,7 @@
+ typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth, dfmt, samples; } nvk_rtsig;
+ int  nvmtl_vk_pipeline_create_rt(const void *vs, size_t vn, const void *fs, size_t fn, const nvk_rt *rt, const void *vin, uint32_t samples,
+                                  const nvk_tess_desc *td, void *out);
++int  nvmtl_vk_feedback_pass(const nvk_image *target);
+ int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
+ int  nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps);
+ int  nvmtl_vk_pass_kind(const nvk_pass *ps);

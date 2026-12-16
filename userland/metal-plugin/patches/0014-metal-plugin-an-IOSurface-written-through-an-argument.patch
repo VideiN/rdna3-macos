@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000014 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Thu, 17 Dec 2026 04:00:00 +0900
+Subject: [PATCH] metal-plugin: an IOSurface written through an argument buffer is copied out
+
+An IOSurface texture is normally an image over the surface's own pages. When the
+import of those pages is refused (RDNA3Graphics pins at most 1 GiB of them for
+all programs together) it is a private image, copied out to the surface when the
+command buffer is done.
+-setTexture:atIndex: marks a texture a kernel may write for that copy. A texture
+reached through an argument buffer was marked only when it needed a storage
+twin, so a direct write stayed in the private image and the surface kept its old
+contents.
+
+ImageIO's HDR converter (xdr::convert_image_to_image_reduce) writes its output
+that way. While imports were refused, an extended-range image was therefore saved
+as an empty or black file: Display P3 exports of Icon Composer 2 (task 055).
+NVMTL_NO_SURFACE_HOST=1 shows it at any time (rdna3_iconcomposer_test).
+
+License: PolyForm-Noncommercial-1.0.0, like the file it changes.
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+
+---
+
+--- a/NVMTLEmbedded.m
++++ b/NVMTLEmbedded.m
+@@ -347,6 +347,10 @@
+                 nvlog("embedded texture slot %u: bind FAILED", slot);
+             void *sv = nvmtl_storage_view_for(cb, t, plan->storage);
+             if (sv && !t->_stex) embSurf = YES;   // a twin is copied in and out per encoder: never skip this binding
++            // Written directly: an IOSurface texture may be a private image here, so the surface has to be copied out when the
++            // command buffer is done, as after -setTexture:. Without this ImageIO's HDR converter, which reaches its output
++            // through an argument buffer, saved extended-range images as empty ones.
++            if (sv && t->_stex && plan->storage) nvmtl_surf_dirty(cb, t);
+             nvmtl_vk_bind_storage_view(&cb->_c, set, slot, sv);
+         }
+     }

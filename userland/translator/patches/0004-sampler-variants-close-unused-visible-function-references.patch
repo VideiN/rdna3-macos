@@ -1,0 +1,36 @@
+From: rdna3-macos contributors
+SPDX-License-Identifier: LGPL-3.0-or-later
+Subject: [PATCH] close unused visible function references in the sampler variant too
+
+Metal's pixel-coordinate samplers have no Vulkan form, so a pipeline gets a variant translated for the samplers that are
+bound (nvmtl_translate_samplers). The ordinary path, nvmtl_translate_fc, first closes the module against an empty linkage, so
+that a visible function reference which only a constant-disabled path calls folds away. The variant path did not, and refused
+the same module: "unsupported Metal visible function reference". The plug-in then drops the draw.
+
+RenderBox's primitive_gradient_fragment and primitive_image_fragment are such modules. Whether their draws survived depended
+on what was bound earlier in the encoder: with RenderBox's scheduler on (the default), a draw that binds such a sampler comes
+before the background, and the gradient and image draws after it were dropped. Icon Composer 2 lost the icon's background in
+the Default and Dark appearances.
+
+A reference that a live path calls is refused as before, by name.
+
+Pixels: kext/RDNA3Graphics/tools/rdna3_iconcomposer_test.m.
+---
+diff -ruN a/wrapper/src/lib.rs b/wrapper/src/lib.rs
+--- a/wrapper/src/lib.rs	2026-12-17 03:37:21.657272374 +0900
++++ b/wrapper/src/lib.rs	2026-12-17 03:37:08.245092533 +0900
+@@ -801,7 +801,13 @@
+         let constants:std::collections::BTreeMap<u32,Vec<u8>>=serde_json::from_value(j["constants"].clone()).map_err(|e|e.to_string())?;
+         let values:Vec<_>=constants.into_iter().collect();
+         let specialized=metal2vulkan::specialize_air_function_constants(ll,&values)?;
+-        let ll=specialized.as_ref();
++        // As in nvmtl_translate_fc: a visible function reference that only a constant-disabled path calls must not refuse the
++        // variant. A pipeline built through that path got no variant, and its draws were dropped, as soon as a
++        // pixel-coordinate sampler was bound (RenderBox's gradient and image fragments). A live call is still refused.
++        let specialized=metal2vulkan::linked_functions::specialize_visible_function_references(
++            specialized.as_ref(),&metal2vulkan::linked_functions::LinkedFunctionLinkage::default(),
++        ).map_err(|e|format!("visible function reference: {e}"))?;
++        let ll=specialized.as_str();
+         let reflection=metal2vulkan::reflect_sanitized(ll,st,metal2vulkan::passes::TransformOptions::default())?;
+         let states:std::collections::BTreeMap<u32,metal2vulkan::reflect::RuntimeSamplerState>=serde_json::from_value(j["samplers"].clone()).map_err(|e|e.to_string())?;
+         let mut opts=formatless_options(ll,st,CAPS.load(Ordering::Relaxed)).unwrap_or_default();

@@ -223,6 +223,11 @@ $(BUILD)/rdna3_refused_entry_test: tools/rdna3_refused_entry_test.m tools/rdna3_
 	@mkdir -p $(BUILD)
 	xcrun metal -O2 -std=metal3.0 tools/rdna3_refused_entry_test.metal -o $@.metallib
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_refused_entry_test.m -framework Foundation -framework Metal -o $@
+# task 055: what Icon Composer 2 needs: dropped draws, empty HDR exports, specks in targets that read themselves
+$(BUILD)/rdna3_iconcomposer_test: tools/rdna3_iconcomposer_test.m
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_iconcomposer_test.m -framework Foundation -framework Metal \
+	    -framework IOSurface -framework ImageIO -framework CoreGraphics -o $@
 # task 054: the shader cache inside Safari's GPU process sandbox
 $(BUILD)/rdna3_sandbox_cache_test: tools/rdna3_sandbox_cache_test.m
 	@mkdir -p $(BUILD)
@@ -288,7 +293,7 @@ mtl_probe: $(BUILD)/rdna3_mtl_probe
 metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosurface_test $(BUILD)/rdna3_unaligned_surface_test \
     $(BUILD)/rdna3_fishbowl_bench $(BUILD)/rdna3_cgcanvas_bench $(BUILD)/rdna3_pass_hazard_test \
     $(BUILD)/rdna3_icon_test $(BUILD)/rdna3_dest_read_test $(BUILD)/rdna3_refused_entry_test \
-    $(BUILD)/rdna3_sandbox_cache_test
+    $(BUILD)/rdna3_sandbox_cache_test $(BUILD)/rdna3_iconcomposer_test
 .PHONY: msl_test mtl_probe metal_tests astc_test
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma $(BUILD)/test_cg \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover $(BUILD)/test_vcn $(BUILD)/test_link

@@ -1,0 +1,916 @@
+From: rdna3-macos contributors
+SPDX-License-Identifier: LGPL-3.0-or-later
+Subject: [PATCH] retry a module that calls a missing visible function, with its constants followed into its helpers
+
+RenderBox 27 (inside Icon Composer 2) calls the visible function `custom_blend` only when bit 30 of a function constant is
+set. It keeps the constant in a struct and passes the struct to its helpers by value, and the test is two helpers down. The
+translator folds one function at a time, so the call looked live, nobody supplied the function, and every pipeline with
+`primitive_color_fragment`, `primitive_image_fragment`, `primitive_gradient_fragment`, `filter_color_fragment` or
+`custom_effect_fragment` was refused: Icon Composer drew nothing.
+
+When a module fails with "is called on a live path but no linked function supplies it", it is tried once more with known
+integers followed through struct members and helper parameters, decided branches made plain, and unreachable blocks and
+helpers removed (native/constant_arguments.rs). A parameter counts as known only when every live call passes the same value.
+A call that is live after that is refused as before. A module that translates as written never gets there, so its SPIR-V does
+not change.
+
+Tests: translator/tests/constant_arguments.rs. Pixels: kext/RDNA3Graphics/tools/rdna3_iconcomposer_test.m.
+---
+diff -ruN a/translator/src/lib.rs b/translator/src/lib.rs
+--- a/translator/src/lib.rs	2026-12-17 03:04:12.201192625 +0900
++++ b/translator/src/lib.rs	2026-12-17 03:37:21.639568449 +0900
+@@ -1751,6 +1751,13 @@
+     native::inline_and_forward_object_fields(ll)
+ }
+ 
++/// The retry form of a specialized AIR module that still calls a visible function nobody supplies: function constants
++/// followed into the helpers they are passed to, and the code they switch off removed (see native::constant_arguments).
++/// None when that changes nothing.
++pub fn fold_constant_arguments(ll: &str) -> Option<String> {
++    native::fold_constant_arguments(ll)
++}
++
+ /// The retry form of an AIR module that failed because a local object of words is also read by byte: the object as an array
+ /// of bytes (see native::byte_viewed_objects). None when the module holds no such object or uses one in another way.
+ pub fn lower_byte_viewed_objects(ll: &str) -> Option<String> {
+diff -ruN a/translator/src/native/constant_arguments.rs b/translator/src/native/constant_arguments.rs
+--- a/translator/src/native/constant_arguments.rs	1970-01-01 09:00:00.000000000 +0900
++++ b/translator/src/native/constant_arguments.rs	2026-12-17 03:37:21.645030003 +0900
+@@ -0,0 +1,673 @@
++//! Function constants followed into helper functions, so that the paths they switch off are gone before translation.
++//!
++//! RenderBox 27 (shipped inside Icon Composer 2) keeps its function constant in a small struct and hands that struct to its
++//! helpers by value. One bit of it says whether a pipeline has a custom blend function; the call to that function stands
++//! behind a test of the bit in a helper:
++//!
++//! ```text
++//! entry:   %36 = load i32, ptr addrspace(2) @shader_state.1            ; from the constant, bit 30 clear
++//!          %40 = insertvalue %RenderState poison, i32 %36, 0
++//!          call @composite(..., %RenderState %40, ...)
++//! composite: %31 = extractvalue %RenderState %1, 0
++//!          %46 = and i32 %31, 1073741824
++//!          br i1 (%46 == 0), label %builtin, label %custom             ; %custom calls the missing function
++//! ```
++//!
++//! Metal specializes before it looks for missing functions. The translator folds a module one function at a time, saw a live
++//! call to a function nobody supplies, and refused the pipeline.
++//!
++//! This pass works on the text. An integer is known when it comes from a constant global, from known integers, or from a
++//! parameter that receives the same known value at every live call. Branches on known values become plain branches, and
++//! blocks and helpers that nothing reaches any more are removed. Nothing else changes. What it does not understand counts as
++//! unknown, which only keeps code. Only used to retry a module that failed as written.
++
++use super::lex::{matching_paren, split_top_level};
++use crate::fxhash::{HashMap, HashSet};
++use crate::meta::{static_init_foldable_global_values, StaticIntValue};
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum Known {
++    Int { width: u32, bits: u64 },
++    /// A struct built by insertvalue: the members that are known.
++    Struct(Vec<(usize, Known)>),
++}
++
++struct Block {
++    label: String,
++    /// The label's own line, when it has one.
++    label_line: Option<usize>,
++    /// Instructions before the terminator.
++    body: std::ops::Range<usize>,
++    /// The terminator's lines (a switch has several).
++    end: std::ops::Range<usize>,
++}
++
++struct Function {
++    name: String,
++    params: Vec<String>,
++    internal: bool,
++    initializer: bool,
++    header: usize,
++    close: usize,
++    blocks: Vec<Block>,
++}
++
++struct Solved {
++    live: HashSet<String>,
++    /// Blocks whose conditional terminator has one outcome.
++    taken: HashMap<String, String>,
++    calls: Vec<(usize, Vec<Option<Known>>)>,
++}
++
++struct Module<'a> {
++    lines: Vec<&'a str>,
++    globals: HashMap<String, (u32, u64)>,
++    functions: Vec<Function>,
++    by_name: HashMap<String, usize>,
++}
++
++pub(super) fn fold_constant_arguments(san_ll: &str) -> Option<String> {
++    let module = Module::parse(san_ll)?;
++    if module.globals.is_empty() {
++        return None;
++    }
++    let solved = module.solve()?;
++    let changed = module.functions.iter().zip(&solved).any(|(function, solved)| match solved {
++        Some(solved) => !solved.taken.is_empty() || solved.live.len() != function.blocks.len(),
++        None => true,
++    });
++    changed.then(|| module.render(&solved, san_ll.ends_with('\n')))
++}
++
++impl<'a> Module<'a> {
++    fn parse(san_ll: &'a str) -> Option<Self> {
++        let lines = san_ll.lines().collect::<Vec<_>>();
++        let mut functions = Vec::new();
++        let mut at = 0;
++        while at < lines.len() {
++            if lines[at].starts_with("define ") {
++                let close = (at + 1..lines.len()).find(|&j| lines[j].trim_end() == "}")?;
++                functions.push(parse_function(&lines, at, close)?);
++                at = close;
++            }
++            at += 1;
++        }
++        let by_name = functions.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
++        let mut module = Module { lines, globals: HashMap::default(), functions, by_name };
++        module.globals = module.constant_globals(san_ll);
++        Some(module)
++    }
++
++    /// Integers a static initializer computes from the supplied constants and that the shader itself only loads.
++    fn constant_globals(&self, san_ll: &str) -> HashMap<String, (u32, u64)> {
++        let mut globals = HashMap::default();
++        for (name, value) in static_init_foldable_global_values(san_ll) {
++            let StaticIntValue::Scalar(value) = value else { continue };
++            let definition = format!("{name} = ");
++            let Some(line) = self.lines.iter().find(|line| line.starts_with(&definition)) else { continue };
++            let Some(width) = [" global ", " constant "].iter().find_map(|kind| {
++                let (_, rest) = line.split_once(kind)?;
++                int_width(rest.split_whitespace().next()?)
++            }) else {
++                continue;
++            };
++            if width <= 32 {
++                globals.insert(name, (width, u64::from(value) & mask(width)));
++            }
++        }
++        for function in self.functions.iter().filter(|f| !f.initializer) {
++            for line in &self.lines[function.header..function.close] {
++                let code = code_of(line);
++                let load = code.split_once(" = ").is_some_and(|(_, rhs)| rhs.starts_with("load "));
++                if !load {
++                    for name in names(code, '@') {
++                        globals.remove(name);
++                    }
++                }
++            }
++        }
++        globals
++    }
++
++    /// Callers before callees, each function once. None for a helper that no live code calls.
++    fn solve(&self) -> Option<Vec<Option<Solved>>> {
++        // a helper whose address is used for anything but a call can be entered with any arguments; the static initializer
++        // runs without a call
++        let mut open = self.functions.iter().map(|f| !f.internal || f.initializer).collect::<Vec<_>>();
++        let mut callers = vec![HashSet::<usize>::default(); self.functions.len()];
++        let mut owner = HashMap::<usize, usize>::default();
++        for (index, function) in self.functions.iter().enumerate() {
++            owner.extend((function.header..=function.close).map(|line| (line, index)));
++        }
++        for (at, line) in self.lines.iter().enumerate() {
++            let within = owner.get(&at).copied();
++            let code = code_of(line);
++            let callee = within.and_then(|_| call_of(code)).map(|(name, _)| name);
++            for (position, name) in names(code, '@').enumerate() {
++                let Some(&target) = self.by_name.get(&name[1..]) else { continue };
++                if self.functions[target].header == at {
++                    continue;
++                }
++                match within {
++                    Some(caller) if position == 0 && callee == Some(&name[1..]) => {
++                        callers[target].insert(caller);
++                    }
++                    _ => open[target] = true,
++                }
++            }
++        }
++        let mut solved = self.functions.iter().map(|_| None).collect::<Vec<Option<Solved>>>();
++        let mut done = vec![false; self.functions.len()];
++        while let Some(index) =
++            (0..self.functions.len()).find(|&i| !done[i] && callers[i].iter().all(|&c| done[c]))
++        {
++            done[index] = true;
++            let function = &self.functions[index];
++            let sites = solved
++                .iter()
++                .flatten()
++                .flat_map(|s: &Solved| &s.calls)
++                .filter(|(callee, _)| *callee == index)
++                .map(|(_, arguments)| arguments)
++                .collect::<Vec<_>>();
++            if !open[index] && sites.is_empty() {
++                continue;
++            }
++            let mut values = HashMap::default();
++            if !open[index] {
++                for (position, param) in function.params.iter().enumerate() {
++                    let first = sites[0].get(position).cloned().flatten();
++                    if let Some(first) = first {
++                        if sites.iter().all(|site| site.get(position).is_some_and(|v| v.as_ref() == Some(&first))) {
++                            values.insert(param.clone(), first);
++                        }
++                    }
++                }
++            }
++            solved[index] = Some(self.solve_function(function, values));
++        }
++        // Metal has no recursion; with a cycle nothing is claimed
++        done.iter().all(|d| *d).then_some(solved)
++    }
++
++    /// Starts from "every edge can be taken" and only ever learns more, so every intermediate state is sound.
++    fn solve_function(&self, function: &Function, mut values: HashMap<String, Known>) -> Solved {
++        let mut taken = HashMap::<String, String>::default();
++        let mut live = self.reach(function, &taken);
++        loop {
++            let mut learned = false;
++            for block in function.blocks.iter().filter(|b| live.contains(&b.label)) {
++                for line in &self.lines[block.body.clone()] {
++                    let Some((name, rhs)) = code_of(line).split_once(" = ") else { continue };
++                    if values.contains_key(name) {
++                        continue;
++                    }
++                    let value = match rhs.strip_prefix("phi ") {
++                        Some(phi) => self.phi(function, phi, &block.label, &live, &taken, &values),
++                        None => self.evaluate(rhs, &values),
++                    };
++                    if let Some(value) = value {
++                        values.insert(name.to_string(), value);
++                        learned = true;
++                    }
++                }
++                if !taken.contains_key(&block.label) {
++                    if let Some(target) = self.outcome(block, &values) {
++                        taken.insert(block.label.clone(), target);
++                        learned = true;
++                    }
++                }
++            }
++            if !learned {
++                break;
++            }
++            live = self.reach(function, &taken);
++        }
++        taken.retain(|label, _| live.contains(label));
++        let mut calls = Vec::new();
++        for block in function.blocks.iter().filter(|b| live.contains(&b.label)) {
++            for line in &self.lines[block.body.clone()] {
++                let Some((callee, arguments)) = call_of(code_of(line)) else { continue };
++                let Some(&callee) = self.by_name.get(callee) else { continue };
++                calls.push((callee, arguments.iter().map(|a| self.argument(a, &values)).collect()));
++            }
++        }
++        Solved { live, taken, calls }
++    }
++
++    fn reach(&self, function: &Function, taken: &HashMap<String, String>) -> HashSet<String> {
++        let index = function.blocks.iter().map(|b| (b.label.as_str(), b)).collect::<HashMap<_, _>>();
++        let mut live = HashSet::default();
++        let mut pending = function.blocks.first().map(|b| b.label.clone()).into_iter().collect::<Vec<_>>();
++        while let Some(label) = pending.pop() {
++            if !live.insert(label.clone()) {
++                continue;
++            }
++            match (taken.get(&label), index.get(label.as_str())) {
++                (Some(target), _) => pending.push(target.clone()),
++                (None, Some(block)) => pending.extend(self.targets(block)),
++                (None, None) => {}
++            }
++        }
++        live
++    }
++
++    fn targets(&self, block: &Block) -> Vec<String> {
++        let mut targets = Vec::new();
++        for line in &self.lines[block.end.clone()] {
++            for part in code_of(line).split("label %").skip(1) {
++                targets.push(format!("%{}", name_at(part)));
++            }
++        }
++        targets
++    }
++
++    fn outcome(&self, block: &Block, values: &HashMap<String, Known>) -> Option<String> {
++        let first = code_of(self.lines.get(block.end.start)?);
++        if let Some(rest) = first.strip_prefix("br i1 ") {
++            let parts = split_top_level(rest, ',');
++            let Known::Int { bits, .. } = operand("i1", parts.first()?, values)? else { return None };
++            let target = parts.get(if bits != 0 { 1 } else { 2 })?.strip_prefix("label %")?;
++            return Some(format!("%{}", name_at(target)));
++        }
++        let rest = first.strip_prefix("switch ")?;
++        let (ty, rest) = rest.split_once(' ')?;
++        let (value, rest) = rest.split_once(',')?;
++        let Known::Int { width, bits } = operand(ty, value, values)? else { return None };
++        let mut target = rest.trim().strip_prefix("label %")?;
++        for line in &self.lines[block.end.start + 1..block.end.end] {
++            let Some((case, label)) = code_of(line).split_once(',') else { continue };
++            let Known::Int { bits: case, .. } = literal(width, case.split_whitespace().nth(1)?)? else { return None };
++            if case == bits {
++                target = label.trim().strip_prefix("label %")?;
++                break;
++            }
++        }
++        Some(format!("%{}", name_at(target)))
++    }
++
++    /// `[ value, %block ], ...` of a phi, without its type.
++    fn incoming<'t>(&self, phi: &'t str) -> Option<(&'t str, Vec<(&'t str, &'t str)>)> {
++        let open = phi.find("[ ")?;
++        // an array type opens with a bracket too, but never with one followed by a space
++        let ty = phi[..open].trim();
++        let mut pairs = Vec::new();
++        for part in split_top_level(&phi[open..], ',') {
++            let Some(inner) = part.strip_prefix('[').and_then(|p| p.strip_suffix(']')) else { break };
++            let (value, block) = inner.rsplit_once(',')?;
++            pairs.push((value.trim(), block.trim()));
++        }
++        Some((ty, pairs))
++    }
++
++    fn edge_is_live(
++        &self,
++        function: &Function,
++        from: &str,
++        to: &str,
++        live: &HashSet<String>,
++        taken: &HashMap<String, String>,
++    ) -> bool {
++        live.contains(from)
++            && match taken.get(from) {
++                Some(target) => target == to,
++                None => function.blocks.iter().any(|b| b.label == from && self.targets(b).iter().any(|t| t == to)),
++            }
++    }
++
++    fn phi(
++        &self,
++        function: &Function,
++        phi: &str,
++        label: &str,
++        live: &HashSet<String>,
++        taken: &HashMap<String, String>,
++        values: &HashMap<String, Known>,
++    ) -> Option<Known> {
++        let (ty, pairs) = self.incoming(phi)?;
++        int_width(ty)?;
++        let mut same = None;
++        for (value, from) in pairs {
++            if !self.edge_is_live(function, from, label, live, taken) {
++                continue;
++            }
++            let value = operand(ty, value, values)?;
++            if same.get_or_insert_with(|| value.clone()) != &value {
++                return None;
++            }
++        }
++        same
++    }
++
++    fn argument(&self, argument: &str, values: &HashMap<String, Known>) -> Option<Known> {
++        let value = argument.split_whitespace().next_back()?;
++        match int_width(argument.split_whitespace().next()?) {
++            Some(_) => operand(argument.split_whitespace().next()?, value, values),
++            None => values.get(value).cloned(),
++        }
++    }
++
++    fn evaluate(&self, rhs: &str, values: &HashMap<String, Known>) -> Option<Known> {
++        let (opcode, rest) = rhs.split_once(' ')?;
++        match opcode {
++            "load" => {
++                let parts = split_top_level(rest, ',');
++                let width = int_width(parts.first()?)?;
++                let name = parts.get(1)?.strip_prefix("ptr addrspace(2) ")?.trim();
++                let (stored, bits) = *self.globals.get(name)?;
++                (stored == width).then_some(Known::Int { width, bits })
++            }
++            "insertvalue" => {
++                let parts = split_top_level(rest, ',');
++                let [whole, member, index] = parts.as_slice() else { return None };
++                let index = index.parse::<usize>().ok()?;
++                let base = whole.split_whitespace().next_back()?;
++                let mut members = match values.get(base) {
++                    Some(Known::Struct(members)) => members.clone(),
++                    // poison, undef or something unknown: nothing to say about the other members
++                    _ => Vec::new(),
++                };
++                members.retain(|(at, _)| *at != index);
++                if let Some(value) = self.argument(member, values) {
++                    members.push((index, value));
++                    members.sort_by_key(|(at, _)| *at);
++                }
++                (!members.is_empty()).then_some(Known::Struct(members))
++            }
++            "extractvalue" => {
++                let parts = split_top_level(rest, ',');
++                let [whole, index] = parts.as_slice() else { return None };
++                let index = index.parse::<usize>().ok()?;
++                let Known::Struct(members) = values.get(whole.split_whitespace().next_back()?)? else { return None };
++                members.iter().find(|(at, _)| *at == index).map(|(_, value)| value.clone())
++            }
++            "trunc" | "zext" | "sext" => {
++                let (from, to) = rest.split_once(" to ")?;
++                let (ty, value) = from.trim().split_once(' ')?;
++                let to = int_width(to)?;
++                let Known::Int { width, bits } = operand(ty, value, values)? else { return None };
++                let bits = if opcode == "sext" { signed(width, bits) as u64 } else { bits };
++                Some(Known::Int { width: to, bits: bits & mask(to) })
++            }
++            "icmp" => {
++                let (predicate, rest) = rest.split_once(' ')?;
++                let (width, a, b) = pair(rest, values)?;
++                let (x, y) = (signed(width, a), signed(width, b));
++                let result = match predicate {
++                    "eq" => a == b,
++                    "ne" => a != b,
++                    "ugt" => a > b,
++                    "uge" => a >= b,
++                    "ult" => a < b,
++                    "ule" => a <= b,
++                    "sgt" => x > y,
++                    "sge" => x >= y,
++                    "slt" => x < y,
++                    "sle" => x <= y,
++                    _ => return None,
++                };
++                Some(Known::Int { width: 1, bits: u64::from(result) })
++            }
++            "select" => {
++                let parts = split_top_level(rest, ',');
++                let [condition, yes, no] = parts.as_slice() else { return None };
++                let condition = operand("i1", condition.strip_prefix("i1 ")?, values);
++                let (ty, yes) = yes.split_once(' ')?;
++                let (_, no) = no.split_once(' ')?;
++                int_width(ty)?;
++                match condition {
++                    Some(Known::Int { bits, .. }) => operand(ty, if bits != 0 { yes } else { no }, values),
++                    _ => {
++                        let yes = operand(ty, yes, values)?;
++                        (operand(ty, no, values)? == yes).then_some(yes)
++                    }
++                }
++            }
++            "and" | "or" | "xor" | "add" | "sub" | "mul" | "shl" | "lshr" | "ashr" => {
++                let rest = strip_flags(rest);
++                if opcode == "and" || opcode == "or" {
++                    if let Some(value) = absorbed(opcode, rest, values) {
++                        return Some(value);
++                    }
++                }
++                let (width, a, b) = pair(rest, values)?;
++                let bits = match opcode {
++                    "and" => a & b,
++                    "or" => a | b,
++                    "xor" => a ^ b,
++                    "add" => a.wrapping_add(b),
++                    "sub" => a.wrapping_sub(b),
++                    "mul" => a.wrapping_mul(b),
++                    // a shift by the width or more is poison
++                    _ if b >= u64::from(width) => return None,
++                    "shl" => a << b,
++                    "lshr" => a >> b,
++                    _ => (signed(width, a) >> b) as u64,
++                };
++                Some(Known::Int { width, bits: bits & mask(width) })
++            }
++            _ => None,
++        }
++    }
++
++    fn render(&self, solved: &[Option<Solved>], trailing_newline: bool) -> String {
++        let mut out = String::with_capacity(self.lines.len() * 64);
++        let mut push = |line: &str| {
++            out.push_str(line);
++            out.push('\n');
++        };
++        let mut next = 0;
++        for (function, solved) in self.functions.iter().zip(solved) {
++            for line in &self.lines[next..function.header] {
++                push(line);
++            }
++            next = function.close + 1;
++            let Some(solved) = solved else { continue };
++            push(self.lines[function.header]);
++            for block in function.blocks.iter().filter(|b| solved.live.contains(&b.label)) {
++                if block.label_line.is_some() {
++                    push(&format!("{}:", &block.label[1..]));
++                }
++                for line in &self.lines[block.body.clone()] {
++                    match self.remaining_phi(function, line, &block.label, solved) {
++                        Some(phi) => push(&phi),
++                        None => push(line),
++                    }
++                }
++                match solved.taken.get(&block.label) {
++                    Some(target) => push(&format!("  br label {target}")),
++                    None => self.lines[block.end.clone()].iter().for_each(|line| push(line)),
++                }
++            }
++            push(self.lines[function.close]);
++        }
++        for line in &self.lines[next..] {
++            push(line);
++        }
++        if !trailing_newline {
++            out.pop();
++        }
++        out
++    }
++
++    /// A phi without the edges that are gone; None when the line stays as it is.
++    fn remaining_phi(&self, function: &Function, line: &str, label: &str, solved: &Solved) -> Option<String> {
++        let code = code_of(line);
++        let (name, rhs) = code.split_once(" = ")?;
++        let (ty, pairs) = self.incoming(rhs.strip_prefix("phi ")?)?;
++        let mut folded = HashSet::default();
++        let kept = pairs
++            .iter()
++            .filter(|(_, from)| {
++                self.edge_is_live(function, from, label, &solved.live, &solved.taken)
++                    // a switch can reach a block by several cases, with an entry for each; the branch it became has one
++                    && (!solved.taken.contains_key(*from) || folded.insert(*from))
++            })
++            .collect::<Vec<_>>();
++        if kept.len() == pairs.len() || kept.is_empty() {
++            return None;
++        }
++        let kept = kept.iter().map(|(value, from)| format!("[ {value}, {from} ]")).collect::<Vec<_>>().join(", ");
++        Some(format!("  {name} = phi {ty} {kept}"))
++    }
++}
++
++fn parse_function(lines: &[&str], header: usize, close: usize) -> Option<Function> {
++    let line = lines[header];
++    let at = line.find('@')?;
++    let open = at + line[at..].find('(')?;
++    let list = line[open + 1..matching_paren(line, open)?].trim();
++    let params = if list.is_empty() { Vec::new() } else { split_top_level(list, ',') }
++        .iter()
++        .map(|p| p.split_whitespace().next_back().unwrap_or("").to_string())
++        .collect::<Vec<_>>();
++    let mut blocks = Vec::<Block>::new();
++    // an unnamed first block takes the number after the unnamed parameters
++    let unnamed = params.iter().filter(|p| p[1.min(p.len())..].parse::<usize>().is_ok()).count();
++    let (mut label, mut label_line, mut start) = (format!("%{unnamed}"), None, header + 1);
++    let mut at = header + 1;
++    while at < close {
++        let code = code_of(lines[at]);
++        if let Some(name) = label_of(lines[at]) {
++            if label_line.is_none() && blocks.is_empty() && (start..at).all(|j| code_of(lines[j]).is_empty()) {
++                // the first block has a name
++            } else if blocks.last().is_none_or(|b| b.end.end > at) {
++                return None;
++            }
++            (label, label_line, start) = (format!("%{name}"), Some(at), at + 1);
++        } else if ["br ", "switch ", "ret ", "unreachable", "indirectbr ", "invoke ", "callbr "]
++            .iter()
++            .any(|t| code.starts_with(t))
++        {
++            if !["br ", "switch ", "ret ", "unreachable"].iter().any(|t| code.starts_with(t)) {
++                return None;
++            }
++            let mut end = at + 1;
++            if code.starts_with("switch ") && !code.contains(']') {
++                while end < close && !code_of(lines[end]).starts_with(']') {
++                    end += 1;
++                }
++                end += 1;
++            }
++            if blocks.iter().any(|b| b.label == label) {
++                return None;
++            }
++            blocks.push(Block { label: label.clone(), label_line, body: start..at, end: at..end });
++            at = end;
++            continue;
++        }
++        at += 1;
++    }
++    let name = line[line.find('@')? + 1..open].to_string();
++    // a quoted name would not be recognised where it is called, and the helper would look unused
++    if name.is_empty() || !name.chars().all(is_name_char) {
++        return None;
++    }
++    Some(Function {
++        name,
++        params,
++        internal: line.starts_with("define internal ") || line.starts_with("define private "),
++        initializer: crate::air_static_init::define_line_declares_static_initializer(line.trim()),
++        header,
++        close,
++        blocks,
++    })
++}
++
++/// The instruction without indentation, comment or attachments that follow a comment sign.
++fn code_of(line: &str) -> &str {
++    super::lex::strip_comment(line).trim()
++}
++
++fn label_of(line: &str) -> Option<&str> {
++    if line.starts_with(char::is_whitespace) {
++        return None;
++    }
++    let name = code_of(line).strip_suffix(':')?;
++    (!name.is_empty() && name.chars().all(is_name_char)).then_some(name)
++}
++
++fn call_of(code: &str) -> Option<(&str, Vec<&str>)> {
++    let rhs = code.split_once(" = ").map_or(code, |(_, rhs)| rhs);
++    if !["call ", "tail call ", "musttail call ", "notail call "].iter().any(|c| rhs.starts_with(c)) {
++        return None;
++    }
++    let at = rhs.find('@')?;
++    let open = at + rhs[at..].find('(')?;
++    let list = rhs[open + 1..matching_paren(rhs, open)?].trim();
++    Some((&rhs[at + 1..open], if list.is_empty() { Vec::new() } else { split_top_level(list, ',') }))
++}
++
++fn int_width(ty: &str) -> Option<u32> {
++    ty.trim().strip_prefix('i')?.parse::<u32>().ok().filter(|w| (1..=64).contains(w))
++}
++
++fn mask(width: u32) -> u64 {
++    if width >= 64 { u64::MAX } else { (1 << width) - 1 }
++}
++
++fn signed(width: u32, bits: u64) -> i64 {
++    let shift = 64 - width;
++    ((bits << shift) as i64) >> shift
++}
++
++fn literal(width: u32, text: &str) -> Option<Known> {
++    let bits = match text.trim() {
++        "true" => 1,
++        "false" | "zeroinitializer" => 0,
++        number => number.parse::<i128>().ok()? as u64,
++    };
++    Some(Known::Int { width, bits: bits & mask(width) })
++}
++
++fn operand(ty: &str, text: &str, values: &HashMap<String, Known>) -> Option<Known> {
++    let (width, text) = (int_width(ty)?, text.trim());
++    if text.starts_with('%') {
++        let value = values.get(text)?;
++        return matches!(value, Known::Int { width: w, .. } if *w == width).then(|| value.clone());
++    }
++    literal(width, text)
++}
++
++fn strip_flags(mut text: &str) -> &str {
++    while let Some(rest) = ["nuw ", "nsw ", "exact ", "disjoint "].iter().find_map(|f| text.strip_prefix(f)) {
++        text = rest;
++    }
++    text
++}
++
++fn operands(text: &str) -> Option<(&str, &str, &str)> {
++    let parts = split_top_level(text, ',');
++    let (ty, a) = parts.first()?.split_once(' ')?;
++    Some((ty, a, parts.get(1)?))
++}
++
++fn pair(text: &str, values: &HashMap<String, Known>) -> Option<(u32, u64, u64)> {
++    let (ty, a, b) = operands(text)?;
++    match (operand(ty, a, values)?, operand(ty, b, values)?) {
++        (Known::Int { width, bits: a }, Known::Int { bits: b, .. }) => Some((width, a, b)),
++        _ => None,
++    }
++}
++
++/// `and` with zero and `or` with all ones, whatever the other operand is.
++fn absorbed(opcode: &str, text: &str, values: &HashMap<String, Known>) -> Option<Known> {
++    let (ty, a, b) = operands(text)?;
++    let width = int_width(ty)?;
++    let bits = if opcode == "and" { 0 } else { mask(width) };
++    let absorbing = Known::Int { width, bits };
++    [a, b].iter().any(|o| operand(ty, o, values).as_ref() == Some(&absorbing)).then_some(absorbing)
++}
++
++fn is_name_char(c: char) -> bool {
++    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '$')
++}
++
++fn name_at(text: &str) -> &str {
++    &text[..text.find(|c| !is_name_char(c)).unwrap_or(text.len())]
++}
++
++/// The names behind `sigil` in a line, sigil included.
++fn names(line: &str, sigil: char) -> impl Iterator<Item = &str> {
++    line.match_indices(sigil).map(move |(at, _)| &line[at..at + 1 + name_at(&line[at + 1..]).len()])
++}
+diff -ruN a/translator/src/native/mod.rs b/translator/src/native/mod.rs
+--- a/translator/src/native/mod.rs	2026-12-17 03:04:12.204670612 +0900
++++ b/translator/src/native/mod.rs	2026-12-17 03:37:21.642817032 +0900
+@@ -6,6 +6,7 @@
+ mod constfold;
+ mod atomicrmw_text;
+ mod byte_viewed_objects;
++mod constant_arguments;
+ mod diagnostics;
+ mod dynamic_memcpy;
+ mod emitter;
+@@ -230,6 +231,11 @@
+     inline::inline_and_forward_object_fields(san_ll)
+ }
+ 
++/// See constant_arguments: the retry form of a module whose function constants decide a branch in a helper.
++pub(crate) fn fold_constant_arguments(san_ll: &str) -> Option<String> {
++    constant_arguments::fold_constant_arguments(san_ll)
++}
++
+ /// See byte_viewed_objects: the retry form of a module whose local object is also read by byte.
+ pub(crate) fn lower_byte_viewed_objects(san_ll: &str) -> Option<String> {
+     byte_viewed_objects::lower_byte_viewed_objects(san_ll)
+diff -ruN a/translator/tests/constant_arguments.rs b/translator/tests/constant_arguments.rs
+--- a/translator/tests/constant_arguments.rs	1970-01-01 09:00:00.000000000 +0900
++++ b/translator/tests/constant_arguments.rs	2026-12-17 03:37:21.649570036 +0900
+@@ -0,0 +1,157 @@
++//! Function constants that decide a branch in a helper function (RenderBox 27 in Icon Composer 2).
++
++use metal2vulkan::fold_constant_arguments;
++
++const MISSING: &str = "@custom_blend.MTL_UNRESOLVED_VISIBLE_FN";
++
++/// A fragment whose helper's helper calls a missing visible function when bit 30 of the state is set.
++fn module(state: u32, second_call: &str) -> String {
++    format!(
++        r#"target datalayout = "e-p:64:64:64"
++target triple = "air64_v26-apple-macosx14.0.0"
++
++%State = type {{ i32 }}
++
++@state.init = internal addrspace(2) externally_initialized constant <4 x i32> <i32 7, i32 {state}, i32 0, i32 0>, section "air.fc_initializer", align 16
++@state.1 = internal unnamed_addr addrspace(2) global i32 0, align 4
++
++define internal void @_GLOBAL__sub_I_shader.metal() section "air.static_init" {{
++  %1 = load <4 x i32>, ptr addrspace(2) @state.init, align 16
++  %2 = extractelement <4 x i32> %1, i64 1
++  store i32 %2, ptr addrspace(2) @state.1, align 4
++  ret void
++}}
++
++define <4 x float> @shade(<4 x float> %0, i32 %1) {{
++  %3 = load i32, ptr addrspace(2) @state.1, align 4
++  %4 = insertvalue %State poison, i32 %3, 0
++  %5 = insertvalue %State poison, i32 %1, 0
++  %6 = tail call fastcc <4 x float> @composite(<4 x float> noundef %0, %State %4)
++  {second_call}
++  ret <4 x float> %6
++}}
++
++define internal fastcc <4 x float> @composite(<4 x float> noundef %0, %State %1) unnamed_addr {{
++  %3 = tail call fastcc <4 x float> @blend(%State %1, <4 x float> %0)
++  ret <4 x float> %3
++}}
++
++define internal fastcc <4 x float> @blend(%State %0, <4 x float> %1) unnamed_addr {{
++  %3 = extractvalue %State %0, 0
++  %4 = and i32 %3, 1073741824
++  %5 = icmp eq i32 %4, 0
++  br i1 %5, label %8, label %6
++
++6:                                                ; preds = %2
++  %7 = tail call <4 x float> {MISSING}(<4 x float> %1)
++  br label %10
++
++8:                                                ; preds = %2
++  %9 = fmul <4 x float> %1, %1
++  br label %10
++
++10:                                               ; preds = %8, %6
++  %11 = phi <4 x float> [ %7, %6 ], [ %9, %8 ]
++  ret <4 x float> %11
++}}
++
++declare <4 x float> {MISSING}(<4 x float>)
++"#
++    )
++}
++
++fn calls_missing(ll: &str) -> bool {
++    ll.lines().any(|line| line.contains("call ") && line.contains(MISSING))
++}
++
++#[test]
++fn a_call_switched_off_two_helpers_down_is_removed() {
++    let folded = fold_constant_arguments(&module(0x0002_4000, "")).expect("the constant decides the branch");
++    assert!(!calls_missing(&folded), "{folded}");
++    assert!(folded.contains("  br label %8\n"), "{folded}");
++    assert!(folded.contains("  %11 = phi <4 x float> [ %9, %8 ]\n"), "{folded}");
++    assert!(folded.contains("  %9 = fmul <4 x float> %1, %1\n"), "{folded}");
++}
++
++#[test]
++fn a_call_that_is_switched_on_stays() {
++    let folded = fold_constant_arguments(&module(0x4002_4000, "")).expect("the constant decides the branch");
++    assert!(calls_missing(&folded), "{folded}");
++    assert!(!folded.contains("fmul"), "{folded}");
++}
++
++#[test]
++fn another_call_with_an_unknown_state_keeps_both_paths() {
++    let second = "%7 = tail call fastcc <4 x float> @composite(<4 x float> noundef %0, %State %5)";
++    assert_eq!(fold_constant_arguments(&module(0x0002_4000, second)), None);
++}
++
++#[test]
++fn another_call_with_a_different_constant_keeps_both_paths() {
++    let second = "%7 = insertvalue %State poison, i32 1073741824, 0\n  \
++                  %8 = tail call fastcc <4 x float> @composite(<4 x float> noundef %0, %State %7)";
++    assert_eq!(fold_constant_arguments(&module(0x0002_4000, second)), None);
++}
++
++#[test]
++fn a_helper_whose_address_is_taken_keeps_both_paths() {
++    let ll = module(0x0002_4000, "") + "@table = internal constant [1 x ptr] [ptr @blend]\n";
++    assert_eq!(fold_constant_arguments(&ll), None);
++}
++
++#[test]
++fn a_global_the_shader_writes_is_not_a_constant() {
++    let ll = module(0x0002_4000, "store i32 %1, ptr addrspace(2) @state.1, align 4");
++    assert_eq!(fold_constant_arguments(&ll), None);
++}
++
++/// The state selects a case of a switch; the value below stays the same through the loop, the counter does not.
++fn looping(body: &str) -> String {
++    let (head, _) = module(0x0002_4000, "").split_once("define internal fastcc <4 x float> @blend").map(|(a, b)| (a.to_string(), b.to_string())).unwrap();
++    format!("{head}define internal fastcc <4 x float> @blend(%State %0, <4 x float> %1) unnamed_addr {{\n{body}}}\n")
++}
++
++#[test]
++fn a_switch_takes_its_case_and_a_merged_edge_is_listed_once() {
++    let folded = fold_constant_arguments(&looping(
++        "  %3 = extractvalue %State %0, 0
++  %4 = lshr i32 %3, 14
++  %5 = and i32 %4, 15
++  switch i32 %5, label %6 [
++    i32 8, label %7
++    i32 9, label %7
++    i32 -1, label %6
++  ]
++
++6:                                                ; preds = %2, %2
++  br label %7
++
++7:                                                ; preds = %6, %2, %2
++  %8 = phi <4 x float> [ %1, %2 ], [ %1, %2 ], [ zeroinitializer, %6 ]
++  ret <4 x float> %8
++",
++    ))
++    .expect("the constant decides the switch");
++    // 0x24000 >> 14 = 9
++    assert!(folded.contains("  br label %7\n\n7:\n") || folded.contains("  br label %7\n7:\n"), "{folded}");
++    assert!(folded.contains("  %8 = phi <4 x float> [ %1, %2 ]\n"), "{folded}");
++    assert!(!folded.contains("switch"), "{folded}");
++}
++
++#[test]
++fn a_value_that_changes_in_a_loop_is_not_a_constant() {
++    let ll = looping(
++        "  br label %3
++
++3:                                                ; preds = %3, %2
++  %4 = phi i32 [ 0, %2 ], [ %5, %3 ]
++  %5 = add nuw nsw i32 %4, 1
++  %6 = icmp eq i32 %4, 0
++  br i1 %6, label %3, label %7
++
++7:                                                ; preds = %3
++  ret <4 x float> %1
++",
++    );
++    assert_eq!(fold_constant_arguments(&ll), None);
++}
+diff -ruN a/wrapper/src/lib.rs b/wrapper/src/lib.rs
+--- a/wrapper/src/lib.rs	2026-12-17 03:04:12.211851683 +0900
++++ b/wrapper/src/lib.rs	2026-12-17 03:37:21.657272374 +0900
+@@ -125,6 +125,16 @@
+             }
+             translate(&bytes).map_err(|retry| format!("{e}; retry with local objects as bytes: {retry}"))
+         }
++        // A call to a visible function that nobody supplies, behind a function constant that reaches the test only as a
++        // helper's argument (RenderBox 27's has_custom_blend): Metal removes it when it specializes the function, so the
++        // module gets one retry with its constants followed into its helpers. A call that really is live still fails.
++        Err(e) if e.contains("is called on a live path but no linked function supplies it") => {
++            let Some(folded) = metal2vulkan::fold_constant_arguments(ll) else { return Err(e) };
++            if let Some(path) = std::env::var_os("NVMTL_DUMP_RETRY_LL") {
++                let _ = std::fs::write(path, &folded);
++            }
++            translate(&folded).map_err(|retry| format!("{e}; retry with constants followed into helpers: {retry}"))
++        }
+         // A module whose pointers (a sampler's address in an argument buffer, a threadgroup array's address) reach their use
+         // only through a local object's fields gets one retry with its helpers inlined and those fields forwarded, and
+         // samplers in argument buffers read from the sampler heap. Only a failure gets here, so a module that translates as
