@@ -20,6 +20,7 @@
 #include "amd/cp_layout.hpp"
 #include "amd/gfx11_cp.hpp"
 #include "amd/gpuvm.hpp"
+#include "amd/map_table.hpp"
 #include "amd/rdna3_surfmark_abi.h"
 #include "amd/n48n_abi.h"
 #include "amd/navi31_regs.hpp"
@@ -1517,6 +1518,128 @@ static void testSurfMark()
 	CHECK_EQ(RDNA3_SURFMARK_OFF, 0x80000002u);
 }
 
+// Task 048: the client's mapping table against the flat array it replaced (every lookup a walk), through every growth
+// step to 8192, with the overlap, unmap and IB-cover answers compared all along
+static void testMapTable()
+{
+	using gpuvm::Map;
+	using gpuvm::MapTable;
+	CHECK_EQ(MapTable::nextCap(0), 256u);
+	CHECK_EQ(MapTable::nextCap(256), 1024u);
+	CHECK_EQ(MapTable::nextCap(1024), 4096u);
+	CHECK_EQ(MapTable::nextCap(4096), 8192u);
+	CHECK_EQ(MapTable::nextCap(8192), 0u);
+	CHECK(gpuvm::kMaxMaps >= 2 * PHXN_MAX_BOS);
+	CHECK(MapTable::bytes(256) <= 16384);
+	CHECK(MapTable::bytes(8192) <= 512u << 10);
+
+	MapTable t;
+	std::vector<uint64_t> mem;   // exactly bytes(cap): the sanitizer sees a write past either part
+	auto grow = [&]() {
+		const uint32_t c = MapTable::nextCap(t.cap);
+		if (!c) return false;
+		std::vector<uint64_t> nm((MapTable::bytes(c) + 7) / 8, 0xCDCDCDCDCDCDCDCDull);
+		void *was = t.m;
+		CHECK(t.adopt(nm.data(), c) == was);
+		mem.swap(nm);
+		return true;
+	};
+	CHECK(!t.insert(Map{1, 0, 0x1000, 0x1000, 0, 0}));   // no memory yet
+	CHECK_EQ(t.find(0x1000), 0u);
+	CHECK(!t.overlaps(0, ~0ull));
+
+	std::vector<Map> ref;
+	uint64_t rnd = 0x048;
+	auto next = [&]() { rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17; return rnd; };
+	const uint64_t kHi = 0x800000000000ull;
+	auto randVa = [&]() { return ((next() & 1) ? kHi : 0x100000ull) + (next() % 65536) * 4096; };
+	uint32_t bad = 0, full = 0, high = 0;
+	auto same = [&]() {   // sorted, disjoint, a permutation of the slots, the same set as ref
+		std::vector<uint8_t> seen(t.cap, 0);
+		for (uint32_t i = 0; i < t.cap; i++)
+			if (t.ix[i] >= t.cap || seen[t.ix[i]]++) return false;
+		std::vector<Map> r = ref;
+		std::sort(r.begin(), r.end(), [](const Map &a, const Map &b) { return a.va < b.va; });
+		if (r.size() != t.n) return false;
+		for (uint32_t i = 0; i < t.n; i++)
+			if (t.at(i).va != r[i].va || t.at(i).size != r[i].size || t.at(i).handle != r[i].handle ||
+			    t.at(i).off != r[i].off || t.at(i).flags != r[i].flags || t.at(i).unmapSeq != r[i].unmapSeq)
+				return false;
+		return true;
+	};
+	uint32_t id = 0;
+	for (uint32_t step = 0; step < 120000; step++) {
+		// fill, shrink to a third, fill again: growth happens on the way up, reuse of freed slots on the second
+		const uint32_t phase = step / 40000;
+		const bool add = phase == 1 ? next() % 4 == 0 : next() % 16 != 0;
+		if (add) {
+			const Map e{++id, (uint32_t)next(), randVa(), (next() % 8 ? 1 : 1 + next() % 5) * 4096, next(), 0};
+			bool ov = false;
+			for (const Map &r : ref) ov |= e.va < r.va + r.size && r.va < e.va + e.size;
+			bad += t.overlaps(e.va, e.size) != ov;
+			if (!ov && t.n == t.cap && !grow()) {
+				full++;
+				bad += t.insert(e);
+				continue;
+			}
+			bad += t.insert(e) == ov;
+			if (!ov) ref.push_back(e);
+		} else if (!ref.empty()) {
+			const size_t k = next() % ref.size();
+			const uint32_t pos = t.find(ref[k].va + next() % ref[k].size);
+			if (pos >= t.n || t.at(pos).handle != ref[k].handle) { bad++; continue; }
+			if (!t.at(pos).unmapSeq && next() % 4 == 0) {   // deferred: still there
+				t.at(pos).unmapSeq = ref[k].unmapSeq = step + 1;
+			} else {
+				t.removeAt(pos);
+				ref[k] = ref.back();
+				ref.pop_back();
+			}
+		}
+		const uint64_t q = randVa() + next() % 4096;
+		uint32_t want = 0;
+		for (const Map &r : ref) if (q >= r.va && q < r.va + r.size) want = r.handle;
+		const uint32_t p = t.find(q);
+		bad += (p < t.n ? t.at(p).handle : 0u) != want;
+		high = std::max(high, t.n);
+		if (step % 1000 == 0) CHECK(same());
+	}
+	CHECK_EQ(bad, 0u);
+	CHECK(same());
+	CHECK_EQ(t.cap, 8192u);
+	CHECK_EQ(high, 8192u);
+	CHECK(full > 0);
+
+	// reap()'s walk: downwards, removing some on the way, visits every entry once
+	const uint32_t before = t.n;
+	uint32_t visited = 0, removed = 0;
+	for (uint32_t i = t.n; i-- > 0;) {
+		visited++;
+		if (t.at(i).handle % 3 == 0) { t.removeAt(i); removed++; }
+	}
+	CHECK_EQ(visited, before);
+	CHECK_EQ(t.n, before - removed);
+	for (uint32_t i = 0; i < t.n; i++) if (t.at(i).handle % 3 == 0) bad++;
+	CHECK_EQ(bad, 0u);
+
+	t.reset();
+	CHECK_EQ(t.find(kHi), 0u);
+	// neighbours: touching ranges do not overlap; the first and last byte belong to the range
+	CHECK(t.insert(Map{1, 0, 0x2000, 0x1000, 0, 0}));
+	CHECK(t.insert(Map{2, 0, 0x3000, 0x1000, 0, 0}));
+	CHECK(t.insert(Map{3, 0, 0x1000, 0x1000, 0, 0}));
+	CHECK(!t.insert(Map{4, 0, 0x1000, 0x3000, 0, 0}));
+	CHECK(!t.insert(Map{4, 0, 0, 0x1001, 0, 0}));
+	CHECK(!t.insert(Map{4, 0, 0x9000, 0, 0, 0}));
+	CHECK(!t.overlaps(0, 0x1000));
+	CHECK(!t.overlaps(0x4000, 0x1000));
+	CHECK_EQ(t.at(t.find(0x2FFF)).handle, 1u);
+	CHECK_EQ(t.at(t.find(0x3000)).handle, 2u);
+	CHECK_EQ(t.find(0xFFF), t.n);
+	CHECK_EQ(t.find(0x4000), t.n);
+	CHECK_EQ(t.n, 3u);
+}
+
 int main(int argc, char **argv)
 {
 	const char *hdr = argc > 1 ? argv[1] : nullptr;
@@ -1541,6 +1664,7 @@ int main(int argc, char **argv)
 	testHubEnable();
 	testAbi();
 	testSurfMark();
+	testMapTable();
 	testHostImport();
 	testFbSlice();
 	testRegs(hdr);

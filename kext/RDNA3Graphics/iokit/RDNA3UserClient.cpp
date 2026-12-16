@@ -26,7 +26,7 @@ OSDefineMetaClassAndStructors(IOAccelRDNA3NativeClient, IOUserClient)
 using namespace rdna3;
 
 namespace {
-constexpr uint32_t kKextBuild = 1601;   // 0.16.1
+constexpr uint32_t kKextBuild = 1602;   // 0.16.2
 constexpr uint64_t kRecoverGraceNs = 250000000ull;   // task 029: after a soft recovery, up to 250 ms more for the target
 constexpr uint32_t kWaitSpinUs = 20, kWaitStepUs = 50;
 // task 029 (d1): a waiter checks the stall clock this often while it waits, so the recovery fires near the 1 s
@@ -59,10 +59,8 @@ bool IOAccelRDNA3NativeClient::initWithTask(task_t owningTask, void *securityID,
 	lock_ = IOLockAlloc();
 	sleepLock_ = IOLockAlloc();
 	bos_ = static_cast<Bo *>(IOMalloc(sizeof(Bo) * PHXN_MAX_BOS));
-	maps_ = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
 	if (bos_) bzero(bos_, sizeof(Bo) * PHXN_MAX_BOS);
-	if (maps_) bzero(maps_, sizeof(Map) * kMaxMaps);
-	return lock_ && sleepLock_ && bos_ && maps_;
+	return lock_ && sleepLock_ && bos_ && growMaps();
 }
 
 bool IOAccelRDNA3NativeClient::start(IOService *provider)
@@ -98,13 +96,41 @@ void IOAccelRDNA3NativeClient::boRelease(Bo &b)
 		vramUsed_ -= b.size;
 	}
 	b = Bo{};
+	bosLive_--;
+}
+
+// The next size of the map table (the first one included). false: at kMaxMaps already, or no kernel memory.
+bool IOAccelRDNA3NativeClient::growMaps()
+{
+	const uint32_t was = maps_.cap, cap = gpuvm::MapTable::nextCap(was);
+	void *mem = cap ? IOMalloc(gpuvm::MapTable::bytes(cap)) : nullptr;
+	if (!mem)
+		return false;
+	if (void *old = maps_.adopt(mem, cap))
+		IOFree(old, gpuvm::MapTable::bytes(was));
+	return true;
+}
+
+uint32_t IOAccelRDNA3NativeClient::freeHandle()
+{
+	for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
+		if (!bos_[h].live)
+			return h;
+	owner_->uvmTableFull(false, bosLive_);
+	return 0;
+}
+
+void IOAccelRDNA3NativeClient::boInstall(uint32_t h, const Bo &b)
+{
+	bos_[h] = b;
+	owner_->uvmTableHigh(false, ++bosLive_);
 }
 
 void IOAccelRDNA3NativeClient::freeAll()
 {
 	if (!bos_)
 		return;
-	for (int i = 0; maps_ && i < kMaxMaps; i++) maps_[i] = Map{};
+	maps_.reset();
 	for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
 		if (bos_[h].live) boRelease(bos_[h]);
 	deferred_ = 0;
@@ -151,11 +177,11 @@ void IOAccelRDNA3NativeClient::free()
 		freeAll();
 	}
 	if (bos_) IOFree(bos_, sizeof(Bo) * PHXN_MAX_BOS);
-	if (maps_) IOFree(maps_, sizeof(Map) * kMaxMaps);
+	if (maps_.m) IOFree(maps_.m, gpuvm::MapTable::bytes(maps_.cap));
 	if (lock_) IOLockFree(lock_);
 	if (sleepLock_) IOLockFree(sleepLock_);
 	bos_ = nullptr;
-	maps_ = nullptr;
+	maps_ = gpuvm::MapTable{};
 	lock_ = sleepLock_ = nullptr;
 	IOUserClient::free();
 }
@@ -419,10 +445,8 @@ IOReturn IOAccelRDNA3NativeClient::doBoCreate(IOExternalMethodArguments *a)
 		return kIOReturnUnsupported;
 	if (f & (PHX_AMDGPU_GEM_CREATE_ENCRYPTED | PHX_AMDGPU_GEM_CREATE_CP_MQD_GFX9 | PHX_AMDGPU_GEM_CREATE_PREEMPTIBLE))
 		return kIOReturnUnsupported;
-	uint32_t h = 1;
-	while (h < PHXN_MAX_BOS && bos_[h].live)
-		h++;
-	if (h >= PHXN_MAX_BOS)
+	const uint32_t h = freeHandle();
+	if (!h)
 		return kIOReturnNoResources;
 
 	Bo b{};
@@ -494,7 +518,7 @@ IOReturn IOAccelRDNA3NativeClient::doBoCreate(IOExternalMethodArguments *a)
 			owner_->uvmVisSpill();
 		gttUsed_ += size;
 	}
-	bos_[h] = b;
+	boInstall(h, b);
 	a->scalarOutput[0] = h;
 	a->scalarOutput[1] = b.vram ? size : b.size;
 	a->scalarOutput[2] = b.domain;
@@ -517,9 +541,8 @@ IOReturn IOAccelRDNA3NativeClient::doBoImportHost(IOExternalMethodArguments *a)
 	case gpuvm::kHostNoResources: return kIOReturnNoResources;
 	default: return kIOReturnBadArgument;
 	}
-	uint32_t h = 1;
-	while (h < PHXN_MAX_BOS && bos_[h].live) h++;
-	if (h >= PHXN_MAX_BOS)
+	const uint32_t h = freeHandle();
+	if (!h)
 		return kIOReturnNoResources;
 	if (!owner_->uvmHostReserve(size))   // global cap, reserved atomically against other clients
 		return kIOReturnNoResources;
@@ -543,7 +566,7 @@ IOReturn IOAccelRDNA3NativeClient::doBoImportHost(IOExternalMethodArguments *a)
 	b.domain = PHX_AMDGPU_GEM_DOMAIN_GTT;
 	b.bits = PHXN_PLACED_HOST_IMPORT;
 	b.host = true;
-	bos_[h] = b;
+	boInstall(h, b);
 	hostUsed_ += size;
 	a->scalarOutput[0] = h;
 	a->scalarOutput[1] = size;
@@ -552,19 +575,22 @@ IOReturn IOAccelRDNA3NativeClient::doBoImportHost(IOExternalMethodArguments *a)
 	return kIOReturnSuccess;
 }
 
+bool IOAccelRDNA3NativeClient::dropMap(uint32_t pos)
+{
+	const gpuvm::Map e = maps_.at(pos);
+	if (e.unmapSeq)
+		deferred_--;
+	bos_[e.handle].maps--;
+	maps_.removeAt(pos);
+	return !vmCtx_ || owner_->uvmUnmap(vmCtx_, e.va, e.size) == kIOReturnSuccess;
+}
+
 void IOAccelRDNA3NativeClient::finishFree(uint32_t h)
 {
 	bool unmapped = true;
-	for (int i = 0; i < kMaxMaps; i++)
-		if (maps_[i].used && maps_[i].handle == h) {
-			if (maps_[i].unmapSeq) {
-				maps_[i].unmapSeq = 0;
-				deferred_--;
-			}
-			maps_[i].used = false;
-			if (vmCtx_ && owner_->uvmUnmap(vmCtx_, maps_[i].va, maps_[i].size) != kIOReturnSuccess)
-				unmapped = false;
-		}
+	for (uint32_t i = maps_.n; i-- > 0 && bos_[h].maps;)   // downwards: a removal moves only what was already seen
+		if (maps_.at(i).handle == h && !dropMap(i))
+			unmapped = false;
 	// order for host imports: unmap -> TLB flush (acknowledged) -> complete() -> release(). Without the TLB
 	// acknowledgement the caller's pages stay pinned (counted as a leak) rather than unpinned under a stale TLB.
 	if (bos_[h].host && !unmapped) {
@@ -573,6 +599,7 @@ void IOAccelRDNA3NativeClient::finishFree(uint32_t h)
 		bos_[h].freeSeq = 0;
 		bos_[h].md = nullptr;   // dropped from the table; the descriptor stays prepared (leaked on purpose)
 		bos_[h].live = false;
+		bosLive_--;
 		return;
 	}
 	if (bos_[h].hi && !unmapped) {   // the same for Hi-VRAM: never another process's memory under a stale TLB
@@ -580,6 +607,7 @@ void IOAccelRDNA3NativeClient::finishFree(uint32_t h)
 		owner_->uvmClientEvent(2);
 		vramUsed_ -= bos_[h].size;
 		bos_[h] = Bo{};
+		bosLive_--;
 		return;
 	}
 	boRelease(bos_[h]);
@@ -618,13 +646,9 @@ void IOAccelRDNA3NativeClient::reap()
 	if (r == reapedAt_)
 		return;
 	reapedAt_ = r;
-	for (int i = 0; i < kMaxMaps && deferred_; i++)
-		if (maps_[i].used && maps_[i].unmapSeq && maps_[i].unmapSeq <= r) {
-			maps_[i].unmapSeq = 0;
-			maps_[i].used = false;
-			deferred_--;
-			if (vmCtx_) owner_->uvmUnmap(vmCtx_, maps_[i].va, maps_[i].size);
-		}
+	for (uint32_t i = maps_.n; i-- > 0 && deferred_;)
+		if (maps_.at(i).unmapSeq && maps_.at(i).unmapSeq <= r)
+			(void)dropMap(i);
 	for (uint32_t h = 1; h < PHXN_MAX_BOS && deferred_; h++)
 		if (bos_[h].live && gpuvm::deferredReady(bos_[h].freeSeq, r)) {
 			deferred_--;
@@ -636,25 +660,24 @@ void IOAccelRDNA3NativeClient::reap()
 // A new map over a VA whose release still waits for the GPU: finish that release first.
 bool IOAccelRDNA3NativeClient::settleOverlaps(uint64_t va, uint64_t size)
 {
-	for (int i = 0; i < kMaxMaps; i++) {
-		Map &m = maps_[i];
-		if (!m.used || !(va < m.va + m.size && m.va < va + size))
+	for (uint32_t p = maps_.firstEndingAfter(va); p < maps_.n && maps_.at(p).va < va + size;) {
+		const uint32_t h = maps_.at(p).handle;
+		const bool unmapOnly = maps_.at(p).unmapSeq != 0;
+		const uint64_t s = unmapOnly ? maps_.at(p).unmapSeq : bos_[h].freeSeq;
+		if (!s) {
+			p++;   // a live map: the caller refuses the overlap
 			continue;
-		const uint64_t s = m.unmapSeq ? m.unmapSeq : bos_[m.handle].freeSeq;
-		if (!s)
-			continue;   // a live map: the caller refuses the overlap
+		}
 		if (!waitRetired(s))
 			return false;
-		if (m.unmapSeq) {
-			m.unmapSeq = 0;
-			m.used = false;
-			deferred_--;
-			if (vmCtx_) owner_->uvmUnmap(vmCtx_, m.va, m.size);
+		if (unmapOnly) {
+			(void)dropMap(p);
 		} else {
 			deferred_--;
-			bos_[m.handle].freeSeq = 0;
-			finishFree(m.handle);
+			bos_[h].freeSeq = 0;
+			finishFree(h);
 		}
+		p = maps_.firstEndingAfter(va);   // the BO may have had other maps anywhere
 	}
 	return true;
 }
@@ -700,37 +723,33 @@ IOReturn IOAccelRDNA3NativeClient::doGemVa(IOExternalMethodArguments *a)
 	if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
 		if (deferred_ && !settleOverlaps(va, v->map_size))
 			return kIOReturnTimeout;
-		int freei = -1;
-		for (int i = 0; i < kMaxMaps; i++) {
-			if (!maps_[i].used) {
-				if (freei < 0) freei = i;
-				continue;
-			}
-			if (va < maps_[i].va + maps_[i].size && maps_[i].va < va + v->map_size)
-				return kIOReturnBadArgument;   // overlaps a live map
-		}
-		if (freei < 0)
+		if (maps_.overlaps(va, v->map_size))
+			return kIOReturnBadArgument;   // overlaps a live map
+		if (maps_.n == maps_.cap && !growMaps()) {
+			owner_->uvmTableFull(true, maps_.n);
 			return kIOReturnNoMemory;
+		}
 		const IOReturn r = mapBo(*b, va, v->offset_in_bo, v->map_size, v->flags);
 		if (r != kIOReturnSuccess)
 			return r;
-		maps_[freei] = Map{true, v->handle, va, v->map_size, v->offset_in_bo, v->flags, 0};
+		(void)maps_.insert(gpuvm::Map{v->handle, v->flags, va, v->map_size, v->offset_in_bo, 0});   // checked above
+		b->maps++;
+		owner_->uvmTableHigh(true, maps_.n);
 		return kIOReturnSuccess;
 	}
-	for (int i = 0; i < kMaxMaps; i++) {
-		Map &m = maps_[i];
-		if (m.used && !m.unmapSeq && m.handle == v->handle && m.va == va && m.size == v->map_size) {
-			if (gpuvm::freeMustDefer(vmCtx_ != 0, owner_->uvmRetired(), lastSeq_)) {   // cleared by reap() once the GPU is past it
-				m.unmapSeq = lastSeq_;
-				deferred_++;
-				return kIOReturnSuccess;
-			}
-			m.used = false;
-			if (vmCtx_) owner_->uvmUnmap(vmCtx_, va, v->map_size);
-			return kIOReturnSuccess;
-		}
+	const uint32_t p = maps_.find(va);
+	if (p == maps_.n)
+		return kIOReturnBadArgument;
+	gpuvm::Map &m = maps_.at(p);
+	if (m.unmapSeq || m.handle != v->handle || m.va != va || m.size != v->map_size)
+		return kIOReturnBadArgument;
+	if (gpuvm::freeMustDefer(vmCtx_ != 0, owner_->uvmRetired(), lastSeq_)) {   // cleared by reap() once the GPU is past it
+		m.unmapSeq = lastSeq_;
+		deferred_++;
+		return kIOReturnSuccess;
 	}
-	return kIOReturnBadArgument;
+	(void)dropMap(p);
+	return kIOReturnSuccess;
 }
 
 IOReturn IOAccelRDNA3NativeClient::doCtx(IOExternalMethodArguments *a)
@@ -768,18 +787,13 @@ bool IOAccelRDNA3NativeClient::ibCovered(uint64_t vaCanon, uint64_t bytes)
 	uint64_t cur = vaCanon & gpuvm::kVaMask;
 	const uint64_t end = cur + bytes;
 	while (cur < end) {
-		bool ok = false;
-		for (int i = 0; i < kMaxMaps; i++) {
-			const Map &mp = maps_[i];
-			if (mp.used && !mp.unmapSeq && !bos_[mp.handle].freeSeq && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) &&
-			    cur >= mp.va && cur < mp.va + mp.size) {
-				cur = mp.va + mp.size < end ? mp.va + mp.size : end;
-				ok = true;
-				break;
-			}
-		}
-		if (!ok)
+		const uint32_t p = maps_.find(cur);
+		if (p == maps_.n)
 			return false;
+		const gpuvm::Map &mp = maps_.at(p);
+		if (mp.unmapSeq || bos_[mp.handle].freeSeq || !(mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE))
+			return false;
+		cur = mp.va + mp.size;
 	}
 	return true;
 }

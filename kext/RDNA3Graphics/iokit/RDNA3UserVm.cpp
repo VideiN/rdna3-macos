@@ -1593,6 +1593,27 @@ void RDNA3Graphics::uvmClientEvent(int what)
 	}
 }
 
+void RDNA3Graphics::uvmTableFull(bool maps, uint32_t live)
+{
+	const uint32_t n = (uint32_t)OSIncrementAtomic(maps ? &uvmMapsFull_ : &uvmBosFull_) + 1;
+	if (n & (n - 1))
+		return;
+	LOG("uc: a client's %s table is full (%u live): allocation refused, %u time(s) so far", maps ? "GPU mapping" : "BO",
+	    live, n);
+	uvmPublish(maps ? "map table full" : "BO table full");
+}
+
+void RDNA3Graphics::uvmTableHigh(bool maps, uint32_t live)
+{
+	volatile UInt32 *hw = maps ? &uvmMapsHigh_ : &uvmBosHigh_;
+	for (UInt32 was = *hw; live > was; was = *hw)
+		if (OSCompareAndSwap(was, live, hw)) {
+			if (live >= 1024 && !(live & (live - 1)))   // 1024, 2048, 4096: the ioreg copy is otherwise as old as the last close
+				uvmPublish(maps ? "maps high water" : "BOs high water");
+			break;
+		}
+}
+
 void RDNA3Graphics::uvmPublish(const char *when)
 {
 	if (!uvmOk_ || !gpuLock_)
@@ -1682,6 +1703,12 @@ void RDNA3Graphics::uvmPublish(const char *when)
 	dNum(d, "maps", uvmMaps_);
 	dNum(d, "unmaps", uvmUnmaps_);
 	dNum(d, "map_fails", uvmMapFails_);
+	dNum(d, "map_table_full", (uint32_t)uvmMapsFull_);   // task 048: refusals, all clients
+	dNum(d, "bo_table_full", (uint32_t)uvmBosFull_);
+	dNum(d, "maps_high_water", uvmMapsHigh_);            // the most live entries one client ever had
+	dNum(d, "maps_max", gpuvm::kMaxMaps);
+	dNum(d, "bos_high_water", uvmBosHigh_);
+	dNum(d, "bos_max", PHXN_MAX_BOS - 1);
 	dNum(d, "ring_space_waits", uvmSpaceWaits_);
 	dNum(d, "submit_fails", uvmSubmitFails_);
 	dNum(d, "pool_write_refused", uvmPoolRefused_);

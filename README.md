@@ -9,7 +9,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 - **Guest OS**: macOS Tahoe `26.7.3` (Darwin `25.6.0`, Build `25G342`, `x86_64`), OpenCore KVM/VFIO passthrough (`BAR0 = 1 GiB`)
 - **Host OS**: Ubuntu `26.04.1 LTS` (Linux `7.0.0-48-generic`, KVM/QEMU + `vfio-pci`)
 
-## Current Status (`RDNA3Graphics 0.16.1`, build 1601)
+## Current Status (`RDNA3Graphics 0.16.2`, build 1602)
 
 - **Kernel driver (`kext/RDNA3Graphics/`, 100% MIT / BSD-3-Clause)**:
   - PCI BAR0/2/5 bring-up, IP Discovery (`61/61` instances verified against Linux golden dump), RSMU/SMN access
@@ -17,6 +17,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
   - SDMA 6.0 (SDMA0 copy/trap/fill + SDMA1 empty-ring idle), RS64 CP + Doorbells + MES 11.0 + KCQ0/KGQ0
   - 4-level GFXHUB GPUVM (96 VM contexts over hardware `VMID 1..7` with LRU steals; visible-VRAM BOs spill to a 2 GiB GTT budget when the 832 MiB pool is full) + `N48N` `IOUserClient` (selectors `0..8, 21, 30, 99, 100`, root-only telemetry selector `97`; selector `30` forwards WindowServer's GPU completion marks to `NMXAccel`, so its swap copy waits for the frame it shows)
   - Hi-VRAM: the 22 GiB above the 1 GiB BAR0 (`[1, 23) GiB`; the top 1 GiB is never touched) for BOs the CPU never maps (`NO_CPU_ACCESS`: Vulkan `DEVICE_LOCAL`, Metal private storage), 256 KiB granules, zeroed by SDMA0 `CONST_FILL` before every hand-out; switched on only after a boot fill / read-back test (`RDNA3HiVram` in ioreg), `-rdna3-nohivram` turns it off. One process can map up to 24 GiB, and a closed context gives its page tables back
+  - Up to 8192 GPU mappings per process (1024 until `0.16.1`, which WindowServer reached: its new textures, app icons among them, stayed transparent), kept in address order so a submission looks its IBs up by binary search; `map_table_full`, `bo_table_full`, `maps_high_water` and `bos_high_water` in `RDNA3UserVm`
   - Submission path: user-queue ring / wptr writes go out write-combined with HDP flushes and no PCIe read-back (3 non-posted reads per submission instead of 524; `-rdna3-ringverify` restores the read-back), and fence polls read KCQ0 / KGQ0 fences straight through BAR0 without the GPU lock after a boot self-test (`fence_bar0_ok` in `RDNA3UserVmInit`; `-rdna3-nofencebar0` turns it off)
   - `gfx_v11_0` GFX clock gating + SMU UCLK/FCLK pin + Linux DCHUBBUB watermarks (`~68 W` pinned default) and opt-in `b15` low-power idle (`-rdna3-lowpower`: `DET0=9` + `DAL TABLE_WATERMARKS` + DRAM stutter + UCLK/FCLK unpin + `SetFclkSwitchAllow(1)` + 200 ms kernel underflow watchdog → **`18.2 W` @ 1080p60**, **`19.2 W` @ 2560×1440 120 Hz**, 0 RPM fan, 42°C hotspot, 0 underflows)
   - PCIe dead-link guard: the first all-ones read confirmed by `RCC_CONFIG_MEMSIZE` latches for the boot, after which no register, doorbell or VRAM access by the driver reaches the device (`RDNA3LinkDead` in ioreg); checked before every bring-up stage

@@ -8,7 +8,7 @@
 #   make clean
 NAME     = RDNA3Graphics
 BUNDLE   = com.rdna3macos.RDNA3Graphics
-VERSION  = 0.16.1
+VERSION  = 0.16.2
 BUILD    = build
 KEXT     = $(BUILD)/$(NAME).kext
 GOLDEN  ?= ../../golden-dump/ip_discovery_summary.txt
@@ -140,7 +140,7 @@ $(BUILD)/test_vcn: $(VCN_SRCS) amd/vcn4.hpp amd/mmhub3.hpp amd/gpuvm.hpp amd/cp_
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(VCN_SRCS) -o $@
 VM_SRCS = tools/test_vm.cpp amd/gpuvm.cpp amd/gfx11_cp.cpp
-$(BUILD)/test_vm: $(VM_SRCS) amd/gpuvm.hpp amd/vm_tables.hpp amd/n48n_abi.h amd/rdna3_surfmark_abi.h amd/vram_write.hpp $(CP_HDRS)
+$(BUILD)/test_vm: $(VM_SRCS) amd/map_table.hpp amd/gpuvm.hpp amd/vm_tables.hpp amd/n48n_abi.h amd/rdna3_surfmark_abi.h amd/vram_write.hpp $(CP_HDRS)
 	@mkdir -p $(BUILD)
 	$(HOSTCXX) $(HOSTFLAGS) $(VM_SRCS) -o $@
 # guest tool (macOS): N48N user-client end-to-end test, tests 1-5 of task 018
@@ -156,6 +156,13 @@ $(BUILD)/rdna3_hivram_test: tools/rdna3_hivram_test.c tools/fd3_shader.h amd/n48
 	    -framework CoreFoundation -o $@
 hivram_test: $(BUILD)/rdna3_hivram_test
 .PHONY: hivram_test
+# task 048: 2,500 live BOs and mappings on one connection (no root needed)
+$(BUILD)/rdna3_map_cap_test: tools/rdna3_map_cap_test.c tools/fd3_shader.h amd/n48n_abi.h
+	@mkdir -p $(BUILD)
+	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -I. tools/rdna3_map_cap_test.c -framework IOKit \
+	    -framework CoreFoundation -o $@
+map_cap_test: $(BUILD)/rdna3_map_cap_test
+.PHONY: map_cap_test
 # task 033: 24 N48N connections (VM contexts) through the 7 hardware VMIDs, WRITE_DATA waves, no root needed
 $(BUILD)/rdna3_ctx_stress: tools/rdna3_ctx_stress.c amd/n48n_abi.h
 	@mkdir -p $(BUILD)

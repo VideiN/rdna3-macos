@@ -127,6 +127,9 @@ public:
 	// smuLock_) + PCI PM / IOPM states + the Stage R pins + the scanout status; also logged (serial) once per call
 	IOReturn smuMetrics(struct rdna3_smu_sample *out);
 	void uvmClientEvent(int what);                            // 0 open, 1 close, 2 leak, 3 refused (stats)
+	// task 048: one client's tables (maps: GPU VA mappings, else BOs). Full: counted, logged and published at 1, 2, 4, ...
+	void uvmTableFull(bool maps, uint32_t live);
+	void uvmTableHigh(bool maps, uint32_t live);              // the most entries any client ever had
 	void uvmPublish(const char *when);
 	void uvmDiag(const char *why);   // read-only stall dump, once per boot
 	// task 029 (W4): the WAITSEQ timeout path. retiredSeen = the retired value the waiter saw last, stalledNs = how long
@@ -546,6 +549,8 @@ private:
 	bool fbOk_ = false;
 	volatile SInt64 fbReads_ = 0;
 	volatile SInt32 uvmClients_ = 0, uvmClientsOpened_ = 0, uvmClientsClosed_ = 0, uvmLeaks_ = 0, uvmRefused_ = 0;
+	volatile SInt32 uvmMapsFull_ = 0, uvmBosFull_ = 0;   // task 048
+	volatile UInt32 uvmMapsHigh_ = 0, uvmBosHigh_ = 0;
 	uint32_t uvmRegWrites_ = 0, uvmBootWrites_ = 0, uvmTlbFlushes_ = 0, uvmTlbTimeouts_ = 0, uvmTlbMaxUs_ = 0;
 	uint32_t uvmCtxHigh_ = 0, uvmCtxFull_ = 0;           // task 033: contexts in use at most / alloc refused
 	uint32_t uvmBinds_ = 0, uvmSteals_ = 0, uvmBindTimeouts_ = 0, uvmMaps_ = 0, uvmUnmaps_ = 0, uvmMapFails_ = 0;

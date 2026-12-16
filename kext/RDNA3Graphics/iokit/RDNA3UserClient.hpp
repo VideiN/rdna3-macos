@@ -13,6 +13,8 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
+#include "amd/map_table.hpp"
+
 class RDNA3Graphics;
 
 class IOAccelRDNA3NativeClient : public IOUserClient {
@@ -36,19 +38,12 @@ private:
 		uint8_t *kva;             // GTT only (kernel mapping)
 		uint64_t vramOff;         // VRAM only
 		uint64_t freeSeq;         // deferred BOFREE: released once this seqno retired
+		uint32_t maps;            // entries of maps_ with this handle (deferred unmaps included)
 		bool live;                // the handle is in use
 		bool vram;
 		bool hi;                  // task 044: vram above BAR0, GPU only
 		bool host;                // selector 21: caller pages pinned with withAddressRange + prepare()
 	};
-	struct Map {
-		bool used;
-		uint32_t handle;
-		uint64_t va, size, off;
-		uint32_t flags;
-		uint64_t unmapSeq;        // deferred UNMAP
-	};
-	static constexpr int kMaxMaps = 1024;
 
 	RDNA3Graphics *owner_ = nullptr;
 	IOLock *lock_ = nullptr;
@@ -58,7 +53,8 @@ private:
 	uint64_t lastSeq_ = 0, emitted_ = 0;
 	uint32_t lastVmid_ = 0;
 	Bo *bos_ = nullptr;             // PHXN_MAX_BOS, index = handle
-	Map *maps_ = nullptr;           // kMaxMaps
+	uint32_t bosLive_ = 0;
+	rdna3::gpuvm::MapTable maps_;   // task 048: in VA order, grows 256 -> 8192 (amd/map_table.hpp)
 	bool ctx_[65] = {};
 	uint32_t deferred_ = 0;
 	uint64_t reapedAt_ = ~0ull;
@@ -69,6 +65,10 @@ private:
 
 	bool ensureCtx();
 	Bo *findBo(uint32_t h);
+	uint32_t freeHandle();          // 0 = the BO table is full (counted)
+	void boInstall(uint32_t h, const Bo &b);
+	bool growMaps();
+	bool dropMap(uint32_t pos);     // entry, page tables, TLB; false = the TLB flush was not acknowledged
 	void boRelease(Bo &b);
 	void finishFree(uint32_t h);
 	void freeAll();
