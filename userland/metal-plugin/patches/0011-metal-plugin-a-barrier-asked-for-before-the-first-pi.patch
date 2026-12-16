@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000011 Mon Sep 17 00:00:00 2001
+From: imchaewan <imchaewan@local>
+Date: Wed, 16 Dec 2026 13:36:00 +0900
+Subject: [PATCH] metal-plugin: a barrier asked for before the first pipeline
+
+The Vulkan render pass, with its clears, begins with the encoder's first
+pipeline. A barrier the app asked for before that was recorded ahead of the
+pass, so nothing stood between the clear and the first draw: a draw that reads
+its own render target got what the (small) texture held before the clear.
+
+Core Animation draws like that while it compiles a specialised shader: its
+generic shader blends by reading the render target, and it asks for the barrier
+first and sets the pipeline afterwards. Shadows, masks and grouped layers showed
+parts of other layers until the specialised shaders were ready, which took
+seconds after a login with an empty shader cache.
+
+Such a barrier is now recorded again right after the pass has begun.
+
+Generated-by: LLM
+---
+--- a/NVMTLObjects.h
++++ b/NVMTLObjects.h
+@@ -202,7 +202,7 @@
+ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int *instance, uint32_t *instance_count, NSMutableSet *track);
+ #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
+ @interface NVMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
+-  @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
++  @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun, _owedBarrier;
+   NVMTLTexture *_resolve; uint32_t _passSamples; BOOL _passFetch;
+   int _cull; uint32_t _passFmt; int _passDepth;
+   uint32_t _load; BOOL _hasVP, _hasSC; float _vp[6]; uint32_t _sc[4];
+--- a/NVMTLObjects.m
++++ b/NVMTLObjects.m
+@@ -3230,6 +3230,7 @@
+             nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
+             if (_pass.sample_pattern.count) [self nvmtlSamplePositionError:@"sample positions: cannot begin requested render pass"];
+             return; }
++        if (_owedBarrier) { _owedBarrier = NO; nvmtl_vk_cmd_barrier(&_cb->_c); }
+         _begun = YES; [self nvmtlBeginVisibility]; _passFmt = p->_p.cfmt; _passDepth = p->_p.has_depth; _passSamples = p->_p.samples; nvmtl_vk_pipeline_sig(&p->_p, &_passSig);
+         _passFetch = nvmtl_vk_pipeline_fetch_pass(&p->_p) != 0;
+         if (_resolve) { NVMTLTexture *rs = _resolve->_parent ? _resolve->_parent : _resolve; if (rs->_surf) nvmtl_surf_dirty(_cb, rs); }
+@@ -3809,11 +3810,15 @@
+ - (void)useHeap:(id<MTLHeap>)h {}
+ - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st {}
+ - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
+-- (void)textureBarrier { nvmtl_vk_cmd_barrier(&_cb->_c); }
++/* The pass begins with the encoder's first pipeline (setRenderPipelineState), and its clears with it. A barrier the app
++   asks for before that must also stand between those clears and the first draw: Core Animation's generic shader reads the
++   render target it draws to, and Core Animation asks for the barrier before it sets the pipeline (rdna3-macos task 051). */
++- (void)nvmtlPassBarrier { nvmtl_vk_cmd_barrier(&_cb->_c); if (!_begun) _owedBarrier = YES; }
++- (void)textureBarrier { [self nvmtlPassBarrier]; }
+ - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
+ - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st { nvmtl_vk_cmd_barrier(&_cb->_c); }
+-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
+-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
++- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { [self nvmtlPassBarrier]; }
++- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { [self nvmtlPassBarrier]; }
+ - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
+     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
+     if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }
+-- 
+rdna3-macos

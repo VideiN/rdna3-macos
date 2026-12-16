@@ -213,6 +213,11 @@ $(BUILD)/rdna3_icon_test: tools/rdna3_icon_test.m
 	@mkdir -p $(BUILD)
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_icon_test.m -framework Cocoa -framework Metal \
 	    -framework CoreImage -framework QuartzCore -o $@
+# task 051: a draw that reads its own render target behind a barrier asked for before the first pipeline
+$(BUILD)/rdna3_dest_read_test: tools/rdna3_dest_read_test.m
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_dest_read_test.m -framework Foundation -framework Metal \
+	    -framework IOSurface -o $@
 # task 026 R-f: selector 97 telemetry (run with sudo)
 $(BUILD)/rdna3_telemetry: tools/rdna3_telemetry.c amd/n48n_abi.h
 	@mkdir -p $(BUILD)
@@ -262,7 +267,7 @@ msl_test: $(BUILD)/rdna3_msl_test
 mtl_probe: $(BUILD)/rdna3_mtl_probe
 metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosurface_test $(BUILD)/rdna3_unaligned_surface_test \
     $(BUILD)/rdna3_fishbowl_bench $(BUILD)/rdna3_cgcanvas_bench $(BUILD)/rdna3_pass_hazard_test \
-    $(BUILD)/rdna3_icon_test
+    $(BUILD)/rdna3_icon_test $(BUILD)/rdna3_dest_read_test
 .PHONY: msl_test mtl_probe metal_tests
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma $(BUILD)/test_cg \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover $(BUILD)/test_vcn $(BUILD)/test_link

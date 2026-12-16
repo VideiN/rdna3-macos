@@ -177,6 +177,14 @@ installs `~/rdna3-staging/NVMTLDriver-041` (sha256 `843d5e4b…`) and `libvulkan
 - **Tested** against copies: install, re-run, `rdna3_unaligned_surface_test` (9/0), `rdna3_fishbowl_bench --fish 2000
   --check` with and without `--fetch` (PASS), rollback to the original bytes.
 
+**Metal plugin, task 051 (metal-plugin 0011: garbled shadows, masks and groups after login):**
+[`install_051.sh`](install_051.sh) (MIT) installs `~/rdna3-staging/NVMTLDriver-051` (sha256 `ff18e444…`) over 050's; RADV
+045, translator 047 and the decoder stay. Backup `NVMTLDriver.bundle-NVMTLDriver.pre-051`. Shader caches stay valid.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_051.sh`, then restart.
+- **Roll back:** `sudo ROLLBACK=1 sh install_051.sh`, then restart.
+- **Tested** against a copy: install, re-run, rollback, reinstall, a wrong staged file.
+
 **Metal plugin, task 050 (metal-plugin 0009, 0010: app icons):** [`install_050.sh`](install_050.sh) (MIT) installs
 `~/rdna3-staging/NVMTLDriver-050` (sha256 `0dff321b…`) over 043's; RADV 045, translator 047 and the decoder stay. Backup
 `NVMTLDriver.bundle-NVMTLDriver.pre-050`.
