@@ -335,3 +335,239 @@ static void testDcnWatch()
 					CHECK(!W::readAllowed(W::goldenRegs(d, h), dw) && !W::writeBits(W::goldenRegs(d, h), dw), "golden %u/%u", d, h);
 	}
 }
+
+// ---- task 057: the re-train decision (re-plug, the sink's IRQ, the periodic lock check, rate limit, give-up) ----------
+namespace dpwtest {
+// one 500 ms tick as the kext runs it with the re-train on: sample, step, pick
+W::Act tick(WSim &s, W::Watch &w, uint64_t now)
+{
+	W::Raw x{};
+	W::sample(io(s), w, &x);
+	W::step(w, x, now);
+	return W::pick(w, now);
+}
+const uint8_t kLocked4[3] = {0x77, 0x77, 0x81}, kLost4[3] = {0x00, 0x00, 0x80};
+}  // namespace dpwtest
+
+static void testDcnRelinkWatch()
+{
+	using namespace dpwtest;
+	std::printf("dp re-train decision (task 057)\n");
+	// sinkLocked
+	{
+		const uint8_t one[3] = {0x77, 0x73, 0x81}, noAlign[3] = {0x77, 0x77, 0x80}, two[3] = {0x77, 0x00, 0x01};
+		CHECK(W::sinkLocked(kLocked4, 4) && !W::sinkLocked(one, 4) && !W::sinkLocked(noAlign, 4) &&
+		          W::sinkLocked(two, 2) && !W::sinkLocked(two, 4) && !W::sinkLocked(kLocked4, 3) &&
+		          !W::sinkLocked(kLost4, 4),
+		      "sinkLocked: every lane CR / EQ / symbol lock + interlane align");
+	}
+	// a monitor power cycle: unplug, plug, the re-train 1 s after the debounced plug, then the periodic check
+	{
+		WSim s;
+		W::Watch w;
+		W::init(&w, s.r, true, true);
+		uint64_t t = 1000;
+		bool early = false;
+		for (int i = 0; i < 10; i++, t += 500)
+			early |= tick(s, w, t) != W::kActNone;
+		CHECK(!early, "nothing in the first 5 s of a lit stream");
+		s.hpd(false);
+		bool any = false;
+		for (int i = 0; i < 20; i++, t += 500)
+			any |= tick(s, w, t) != W::kActNone;
+		CHECK(w.c.unplugs == 1 && !any && !w.relinkWant, "unplugged: counted, nothing asked while HPD is low");
+		s.hpd(true);
+		const uint64_t up = t;
+		uint64_t edge = 0, at = 0;
+		for (int i = 0; i < 10 && !at; i++, t += 500) {
+			const W::Act a = tick(s, w, t);
+			if (!edge && w.c.plugs == 1)
+				edge = t;
+			if (a == W::kActRelink)
+				at = t;
+		}
+		CHECK(w.c.plugs == 1 && edge == up + W::kHpdDebounceMs && at == edge + W::kRelinkSettleMs &&
+		          w.relinkCause == W::kCausePlug,
+		      "plug at +%llu ms after HPD rose, re-train at +%llu ms (want 1000 / 2000)",
+		      (unsigned long long)(edge - up), (unsigned long long)(at - up));
+		CHECK(tick(s, w, t) == W::kActRelink, "asked again until it is done");
+		W::relinkDone(w, t, W::kRelinkOk);
+		CHECK(w.c.relinkAttempts == 1 && w.c.relinkOk == 1 && !w.relinkWant, "done: ok");
+		const uint64_t done = t;
+		t += 500;
+		uint64_t chk = 0;
+		for (int i = 0; i < 30 && !chk; i++, t += 500)
+			if (tick(s, w, t) == W::kActCheck)
+				chk = t;
+		CHECK(chk >= done + W::kLockCheckMs && chk < done + W::kLockCheckMs + 1000, "the lock check 10 s later (+%llu)",
+		      (unsigned long long)(chk - done));
+		W::checkDone(w, chk, true, kLocked4, 4);
+		CHECK(!w.checkWant && !w.relinkWant && w.c.lockChecks == 1 && w.c.lockLost == 0, "locked: nothing");
+		CHECK(!s.writes, "the decision itself writes nothing (%u)", s.writes);
+	}
+	// a 500 ms HPD glitch is no plug: nothing asked
+	{
+		WSim s;
+		W::Watch w;
+		W::init(&w, s.r, true, true);
+		uint64_t t = 1000;
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		s.hpd(false);
+		tick(s, w, t); t += 500;
+		s.hpd(true);
+		bool any = false;
+		for (int i = 0; i < 8; i++, t += 500)
+			any |= tick(s, w, t) == W::kActRelink;
+		CHECK(!any && !w.c.plugs && !w.c.unplugs, "glitch ignored");
+	}
+	// the sink's IRQ (short pulse): a lock check now; a lost lock read twice 1 s apart -> a re-train (cause: lock)
+	{
+		WSim s;
+		W::Watch w;
+		W::init(&w, s.r, true, true);
+		uint64_t t = 1000;
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		s.v[s.r.hpd] |= W::kHpdRxInt;
+		CHECK(tick(s, w, t) == W::kActCheck && w.c.rxInts == 1, "RX_INT edge -> lock check");
+		W::checkDone(w, t, true, kLost4, 4);
+		CHECK(w.c.lockLost == 1 && !w.relinkWant && w.checkWant, "first lost read: confirm first");
+		t += 500;
+		CHECK(tick(s, w, t) == W::kActNone, "not before 1 s");
+		t += 500;
+		CHECK(tick(s, w, t) == W::kActCheck, "the confirming read at +1 s");
+		W::checkDone(w, t, true, kLost4, 4);
+		CHECK(w.relinkWant && w.relinkCause == W::kCauseLock, "lost twice -> re-train");
+		t += 500;
+		CHECK(tick(s, w, t) == W::kActRelink, "re-train asked");
+		W::relinkDone(w, t, W::kRelinkOk);
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		CHECK(w.c.rxInts == 1, "the sticky bit counts once (%u)", w.c.rxInts);
+		// a lost read followed by a locked one: nothing
+		WSim s2;
+		W::Watch w2;
+		W::init(&w2, s2.r, true, true);
+		t = 1000;
+		for (int i = 0; i < 4; i++, t += 500) tick(s2, w2, t);
+		s2.v[s2.r.hpd] |= W::kHpdRxInt;
+		tick(s2, w2, t);
+		W::checkDone(w2, t, true, kLost4, 4);
+		t += 1000;
+		CHECK(tick(s2, w2, t) == W::kActCheck, "confirm");
+		W::checkDone(w2, t, true, kLocked4, 4);
+		CHECK(!w2.relinkWant && !w2.checkWant && w2.lostSeen == 0, "a transient loss: nothing");
+		// an RX_INT already set when the watch starts is not an edge
+		WSim s3;
+		s3.v[s3.r.hpd] |= W::kHpdRxInt;
+		W::Watch w3;
+		W::init(&w3, s3.r, true, true);
+		t = 1000;
+		bool chk = false;
+		for (int i = 0; i < 8; i++, t += 500) chk |= tick(s3, w3, t) == W::kActCheck;
+		CHECK(!chk && !w3.c.rxInts, "a sticky RX_INT from before is not counted");
+	}
+	// AUX errors on the check: counted, nothing asked
+	{
+		WSim s;
+		W::Watch w;
+		W::init(&w, s.r, true, true);
+		uint64_t t = 1000;
+		W::Act a = W::kActNone;
+		for (int i = 0; i < 30 && a != W::kActCheck; i++, t += 500) a = tick(s, w, t);
+		CHECK(a == W::kActCheck, "periodic check");
+		W::checkDone(w, t, false, kLost4, 4);
+		CHECK(w.c.auxErrors == 1 && !w.relinkWant && !w.checkWant, "AUX error: nothing asked");
+	}
+	// failures: retried 10 s apart; three in a row stop the re-trains (and lock-lost ones) until the next plug
+	{
+		WSim s;
+		W::Watch w;
+		W::init(&w, s.r, true, true);
+		uint64_t t = 1000;
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		s.hpd(false);
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		s.hpd(true);
+		std::vector<uint64_t> at;
+		for (int i = 0; i < 200 && at.size() < 5; i++, t += 500)
+			if (tick(s, w, t) == W::kActRelink) {
+				at.push_back(t);
+				W::relinkDone(w, t, W::kRelinkFailed);
+			}
+		CHECK(at.size() == 3 && at[1] - at[0] == W::kCooldownMs && at[2] - at[1] == W::kCooldownMs && w.gaveUp &&
+		          w.c.relinkGaveUp == 1 && w.c.relinkFailed == 3,
+		      "3 tries 10 s apart, then none (%zu)", at.size());
+		// lost-lock checks still run but ask nothing
+		W::checkDone(w, t, true, kLost4, 4);
+		W::checkDone(w, t + 1000, true, kLost4, 4);
+		CHECK(!w.relinkWant && w.c.lockLost == 2, "gave up: a lost lock asks nothing");
+		// the next plug starts again
+		s.hpd(false);
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		s.hpd(true);
+		bool again = false;
+		for (int i = 0; i < 8 && !again; i++, t += 500) again = tick(s, w, t) == W::kActRelink;
+		CHECK(again && !w.gaveUp, "a new plug: re-train again");
+	}
+	// the window: at most 3 attempts per 60 s, a fourth is held back (deferred) until the oldest is 60 s old
+	{
+		WSim s;
+		W::Watch w;
+		W::init(&w, s.r, true, true);
+		uint64_t t = 1000;
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		std::vector<uint64_t> at;
+		for (int n = 0; n < 4; n++) {
+			s.hpd(false);
+			for (int i = 0; i < 3; i++, t += 500) tick(s, w, t);
+			s.hpd(true);
+			bool got = false;
+			for (int i = 0; i < 200 && !got; i++, t += 500)
+				if (tick(s, w, t) == W::kActRelink) {
+					got = true;
+					at.push_back(t);
+					W::relinkDone(w, t, W::kRelinkOk);
+				}
+		}
+		CHECK(at.size() == 4 && at[3] - at[0] >= W::kWindowMs && w.c.relinkDeferred > 0 && at[1] - at[0] >= W::kCooldownMs,
+		      "4th held back to %llu ms after the 1st (deferred %u)", (unsigned long long)(at[3] - at[0]),
+		      w.c.relinkDeferred);
+	}
+	// still locked: not an attempt; unplug cancels a pending one; relinkOn false: never anything
+	{
+		WSim s;
+		W::Watch w;
+		W::init(&w, s.r, true, true);
+		uint64_t t = 1000;
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		s.hpd(false);
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		s.hpd(true);
+		W::Act a = W::kActNone;
+		for (int i = 0; i < 8 && a != W::kActRelink; i++, t += 500) a = tick(s, w, t);
+		W::relinkDone(w, t, W::kRelinkLocked);
+		CHECK(w.c.relinkSkipped == 1 && w.c.relinkAttempts == 0 && !w.relinkWant && W::relinkRateOk(w, t),
+		      "still locked: skipped, no attempt");
+		s.hpd(false);
+		for (int i = 0; i < 4; i++, t += 500) tick(s, w, t);
+		s.hpd(true);
+		for (int i = 0; i < 3; i++, t += 500) tick(s, w, t);   // plug edge, settle not over
+		CHECK(w.relinkWant, "pending");
+		s.hpd(false);
+		bool any = false;
+		for (int i = 0; i < 6; i++, t += 500) any |= tick(s, w, t) != W::kActNone;
+		CHECK(!any && !w.relinkWant, "unplug before it ran: cancelled");
+
+		WSim s2;
+		W::Watch w2;
+		W::init(&w2, s2.r, true, false);
+		t = 1000;
+		for (int i = 0; i < 4; i++, t += 500) tick(s2, w2, t);
+		s2.hpd(false);
+		for (int i = 0; i < 4; i++, t += 500) tick(s2, w2, t);
+		s2.hpd(true);
+		s2.v[s2.r.hpd] |= W::kHpdRxInt;
+		bool any2 = false;
+		for (int i = 0; i < 60; i++, t += 500) any2 |= tick(s2, w2, t) != W::kActNone;
+		CHECK(!any2 && w2.c.plugs == 1, "re-train off: plugs counted, nothing asked");
+	}
+}

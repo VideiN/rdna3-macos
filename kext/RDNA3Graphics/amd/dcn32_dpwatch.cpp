@@ -69,11 +69,12 @@ uint32_t writeBits(const Regs &r, uint32_t dw)
 	return 0;
 }
 
-void init(Watch *w, const Regs &r, bool recoverOn)
+void init(Watch *w, const Regs &r, bool recoverOn, bool relinkOn)
 {
 	*w = Watch{};
 	w->r = r;
 	w->recoverOn = recoverOn;
+	w->relinkOn = relinkOn;
 }
 
 namespace {
@@ -154,6 +155,8 @@ bool step(Watch &w, const Raw &s, uint64_t now)
 		w.ferrSinceMs = now;
 		w.ferrCond = on && st && (s.fifo & kFifoError);
 		w.last = s;
+		w.rx = (s.hpd & kHpdRxInt) != 0;   // a sticky bit already set counts as seen
+		w.lastCheckMs = now;
 		return false;
 	}
 	if (raw != w.hpdRaw) {
@@ -163,11 +166,32 @@ bool step(Watch &w, const Raw &s, uint64_t now)
 	if (w.hpdRaw != w.hpd && now - w.hpdRawSinceMs >= kHpdDebounceMs) {   // a level change that held: an edge
 		w.hpd = w.hpdRaw;
 		w.hpdSinceMs = w.hpdRawSinceMs;
-		if (w.hpd)
+		if (w.hpd) {
 			w.c.plugs++;
-		else
+			// task 057: the sink came back: train the link again once it settled (a fresh start for the tries)
+			w.relinkWant = true;
+			w.relinkCause = kCausePlug;
+			w.relinkAtMs = now + kRelinkSettleMs;
+			w.relinkFails = 0;
+			w.gaveUp = false;
+			w.checkWant = false;
+			w.lostSeen = 0;
+		} else {
 			w.c.unplugs++;
+			w.relinkWant = w.checkWant = false;
+			w.lostSeen = 0;
+		}
 	}
+	// task 057: the sink's IRQ (short pulse) -> a lock check now; the periodic check while the stream is on
+	const bool rx = (s.hpd & kHpdRxInt) != 0;
+	if (rx && !w.rx && w.hpd) {
+		w.c.rxInts++;
+		if (!w.relinkWant) {
+			w.checkWant = true;
+			w.checkAtMs = now;
+		}
+	}
+	w.rx = rx;
 	// on: the debounced HPD high and the raw sample high, the back end on, trained, the stream enabled
 	const bool on = w.hpd && streamOn(s);
 	if (on && !w.on) {   // a stream (re)starts: STATUS gets its own 500 ms from here
@@ -209,7 +233,111 @@ bool step(Watch &w, const Raw &s, uint64_t now)
 	}
 	w.on = on;
 	w.last = s;
+	if (w.relinkOn && on && w.hpd && !w.relinkWant && !w.checkWant && now - w.lastCheckMs >= kLockCheckMs) {
+		w.checkWant = true;
+		w.checkAtMs = now;
+	}
 	return want;
+}
+
+// ---- task 057 ----
+const char *causeName(uint8_t c)
+{
+	return c == kCausePlug ? "re-plug" : c == kCauseLock ? "lock lost" : "-";
+}
+
+bool relinkRateOk(const Watch &w, uint64_t now)
+{
+	if (w.relN && now - w.lastRelinkMs < kCooldownMs)
+		return false;
+	if (w.relN >= kMaxPerWindow && now - w.relAt[w.relN % kMaxPerWindow] < kWindowMs)
+		return false;
+	return true;
+}
+
+Act pick(Watch &w, uint64_t now)
+{
+	if (!w.relinkOn || !w.hpd || !w.hpdRaw)
+		return kActNone;
+	if (w.relinkWant && now >= w.relinkAtMs) {
+		if (relinkRateOk(w, now))
+			return kActRelink;
+		w.c.relinkDeferred++;
+		return kActNone;
+	}
+	if (w.checkWant && now >= w.checkAtMs)
+		return kActCheck;
+	return kActNone;
+}
+
+bool sinkLocked(const uint8_t st[3], uint8_t lanes)
+{
+	if (!(lanes == 1 || lanes == 2 || lanes == 4))
+		return false;
+	for (uint8_t i = 0; i < lanes; i++)
+		if (((st[i / 2] >> (4 * (i & 1))) & 0x7) != 0x7)
+			return false;
+	return (st[2] & 1) != 0;
+}
+
+void checkDone(Watch &w, uint64_t now, bool auxOk, const uint8_t st[3], uint8_t lanes)
+{
+	w.checkWant = false;
+	w.lastCheckMs = now;
+	w.c.lockChecks++;
+	if (!auxOk) {
+		w.c.auxErrors++;
+		return;
+	}
+	if (sinkLocked(st, lanes)) {
+		w.lostSeen = 0;
+		return;
+	}
+	w.c.lockLost++;
+	if (++w.lostSeen < 2) {   // read again before acting on it
+		w.checkWant = true;
+		w.checkAtMs = now + kLockConfirmMs;
+		return;
+	}
+	w.lostSeen = 0;
+	if (w.gaveUp)   // three failed re-trains: only a plug starts them again
+		return;
+	w.relinkWant = true;
+	w.relinkCause = kCauseLock;
+	w.relinkAtMs = now;
+}
+
+void relinkDone(Watch &w, uint64_t now, int result)
+{
+	w.lastCheckMs = now;
+	w.checkWant = false;
+	w.lostSeen = 0;
+	if (result == kRelinkLocked) {
+		w.c.relinkSkipped++;
+		w.relinkWant = false;
+		w.relinkFails = 0;
+		return;
+	}
+	w.relAt[w.relN % kMaxPerWindow] = now;
+	w.relN++;
+	w.lastRelinkMs = now;
+	w.c.relinkAttempts++;
+	if (result == kRelinkOk) {
+		w.c.relinkOk++;
+		w.relinkWant = false;
+		w.relinkFails = 0;
+		w.lowSinceMs = now;   // the stream restarted: STATUS gets its own 500 ms
+		w.status = false;
+		return;
+	}
+	w.c.relinkFailed++;
+	if (++w.relinkFails >= kRelinkMaxTries) {
+		w.relinkWant = false;
+		w.gaveUp = true;
+		w.c.relinkGaveUp++;
+	} else {
+		w.relinkAtMs = now + kCooldownMs;
+	}
 }
 
 int recoverStream(const Io &io, Watch &w, uint64_t now, FixReport *out)

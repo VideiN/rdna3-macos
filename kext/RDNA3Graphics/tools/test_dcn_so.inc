@@ -1141,3 +1141,200 @@ static void testFbActive()
 	CHECK(static_cast<uint64_t>(an.pitch) * an.height <= kSliceBytes && !(an.pitch & 255) && !(ad.pitch & 255),
 	      "pitch 256-byte aligned, surface inside the slice");
 }
+
+// ---- task 057: relink() on a live pipe after the sink lost the link (monitor power cycle) ----------------------------
+static void testRelink()
+{
+	using namespace scanout;
+	using namespace dcn32;
+	std::printf("relink (task 057)\n");
+	Mode m{};
+	const char *why = nullptr;
+	CHECK(pickMode(kG93Edid, 256, &m, &why), "1080p60");
+	dplink::Sink sink{};
+	CHECK(dplink::parseSink(kG93Caps, kG93Ext, true, &sink), "G93 sink");
+	dplink::Conn k{};
+	{
+		const vbios::Connector c{1, vbios::kDP, 4, 4, 4, 0x94, 5, 0x3213, 0x2121};
+		CHECK(dplink::connFrom(c, &k) && k.dig == 4, "DP E");
+	}
+	constexpr uint64_t kOff = 0x3D000000ull;
+	// dword -> name, for "which registers did relink write"
+	std::map<uint32_t, std::string> name;
+	for (unsigned i = 0; i < kNumRegs; i++)
+		name[dw(static_cast<Reg>(i))] = kRegs[i].name;
+	auto sinkCaps = [](So &s) {
+		for (unsigned i = 0; i < 16; i++) {
+			s.lk.dpcd[i] = kG93Caps[i];
+			s.lk.dpcd[0x2200 + i] = kG93Ext[i];
+		}
+	};
+	auto powerCycle = [](So &s) {   // the sink's DPCD link settings reset; source registers unchanged
+		s.lk.dpcd[0x100] = 0;
+		s.lk.dpcd[0x101] = 0;
+		s.lk.dpcd[0x102] = 0;
+		s.lk.dpcd[0x600] = 1;
+	};
+	auto locked = [](So &s) {
+		uint8_t st[3] = {};
+		lkAuxRd(&s.lk, 0x202, st, 3);
+		return ((st[0] & 0x77) == 0x77) && ((st[1] & 0x77) == 0x77) && (st[2] & 1);
+	};
+	struct Live {
+		So s;
+		std::unique_ptr<Report> boot = std::make_unique<Report>();
+		std::unique_ptr<Report> rl = std::make_unique<Report>();
+		dplink::State st{};
+		Opts o{};
+	};
+	auto bringUpMode = [&](Live &L, const Mode &mm) {
+		soInit(L.s);
+		sinkCaps(L.s);
+		Pre p{};
+		readPre(soIo(L.s), gR, 4, kOff, &p);
+		L.o.nowUs = soNow;
+		L.o.clockCtx = &L.s;
+		return enable(soIo(L.s), gR, k, sink, mm, p, L.o, kD0, &L.st, L.boot.get());
+	};
+	auto bringUp = [&](Live &L) { return bringUpMode(L, m); };
+	auto run = [&](Live &L) { return relink(soIo(L.s), gR, k, L.boot->mode, L.boot->link, L.o, kD0, &L.st, L.rl.get()); };
+
+	// 1. the case of task 057: lit, the monitor power-cycles, relink brings the sink back
+	{
+		Live L;
+		CHECK(bringUp(L) == kOk && locked(L.s), "Stage E live and locked");
+		const uint32_t otg = soReg(L.s, OTG0_OTG_CONTROL), hubp = soReg(L.s, HUBP0_DCHUBP_CNTL),
+		               mpcc = soReg(L.s, MPCC0_MPCC_TOP_SEL), dto = soReg(L.s, DP_DTO0_PHASE);
+		powerCycle(L.s);
+		CHECK(!locked(L.s) && (soReg(L.s, DP4_DP_VID_STREAM_CNTL) & 0x10000) &&
+		          (lkR(&L.s.lk, dw(L.s.lk.g.linkCntl)) & dplink::kLinkTrained),
+		      "after the power cycle: the sink unlocked, the source still says trained + STATUS 1");
+		const size_t w0 = L.s.lk.writes.size(), c0 = L.s.lk.cmds.size();
+		const uint64_t t0 = L.s.lk.us;
+		const int rc = run(L);
+		CHECK(rc == kOk && !std::strcmp(L.rl->step, "live") && L.rl->rl.postOk && locked(L.s) && L.rl->train.kept,
+		      "relink: %s at %s (%s)", rcName(rc), L.rl->step, L.rl->why ? L.rl->why : "");
+		CHECK(L.rl->rl.preOk && !(L.rl->rl.pre[0] & 1) && (L.rl->rl.vidAfter & 0x10000) &&
+		          L.rl->train.crLoops >= 1 && L.rl->train.eqLoops >= 1,
+		      "pre 0x%02x, stream after 0x%x, CR %u EQ %u", L.rl->rl.pre[0], L.rl->rl.vidAfter, L.rl->train.crLoops,
+		      L.rl->train.eqLoops);
+		CHECK(soReg(L.s, OTG0_OTG_CONTROL) == otg && soReg(L.s, HUBP0_DCHUBP_CNTL) == hubp &&
+		          soReg(L.s, MPCC0_MPCC_TOP_SEL) == mpcc && soReg(L.s, DP_DTO0_PHASE) == dto,
+		      "OTG0 / HUBP0 / MPCC0 / DTO unchanged");
+		bool onlyLink = true;
+		std::string stray;
+		for (size_t i = w0; i < L.s.lk.writes.size(); i++) {
+			const std::string &n = name[L.s.lk.writes[i].first];
+			if (n.compare(0, 4, "DIG4") && n.compare(0, 3, "DP4")) {
+				onlyLink = false;
+				stray = n.empty() ? "?" : n;
+			}
+		}
+		CHECK(onlyLink && L.s.lk.writes.size() > w0, "only DIG4 / DP4 registers written (%zu writes; stray %s)",
+		      L.s.lk.writes.size() - w0, stray.c_str());
+		// DMUB: TRANSMITTER DISABLE first, then ENABLE, then the drive settings
+		std::vector<uint32_t> act;
+		for (size_t i = c0; i < L.s.lk.cmds.size(); i++)
+			if (L.s.lk.cmds[i][0] != dplink::kWaitHdr)
+				act.push_back((L.s.lk.cmds[i][1] >> 8) & 0xff);
+		CHECK(act.size() >= 3 && act[0] == dplink::kTxDisable && act[1] == dplink::kTxEnable &&
+		          act[2] == dplink::kTxVsemph,
+		      "DMUB order: DISABLE, ENABLE, VSEMPH (%zu commands)", act.size());
+		// the stream went off before the link and came back after it
+		size_t off = 0, on = 0;
+		for (size_t i = w0; i < L.s.lk.writes.size(); i++) {
+			if (L.s.lk.writes[i].first != dw(DP4_DP_VID_STREAM_CNTL))
+				continue;
+			if (!(L.s.lk.writes[i].second & 1) && !off)
+				off = i;
+			if (L.s.lk.writes[i].second & 1)
+				on = i;
+		}
+		CHECK(off && on > off, "stream off first, on last");
+		CHECK(L.s.lk.us - t0 < 500000, "relink took %llu us (simulated)", (unsigned long long)(L.s.lk.us - t0));
+		// 2. again right away: the sink is locked, nothing written
+		const size_t w1 = L.s.lk.writes.size(), c1 = L.s.lk.cmds.size();
+		CHECK(run(L) == kSkipLocked && L.s.lk.writes.size() == w1 && L.s.lk.cmds.size() == c1 &&
+		          !std::strcmp(L.rl->step, "locked"),
+		      "still locked: kSkipLocked, no write, no DMUB");
+	}
+	// 3. the sink's AUX not up yet: refused before any write
+	{
+		Live L;
+		bringUp(L);
+		powerCycle(L.s);
+		const size_t w0 = L.s.lk.writes.size();
+		L.s.lk.auxFailAt = L.s.lk.auxOps + 1;   // the lock read works, the caps read fails
+		CHECK(run(L) == kErrTrain && !std::strcmp(L.rl->step, "r-b-caps") && L.s.lk.writes.size() == w0,
+		      "caps unreadable: %s at %s, no write", rcName(L.rl->rc), L.rl->step);
+		L.s.lk.auxFailAt = -1;
+		CHECK(run(L) == kOk && locked(L.s), "the next try works");
+	}
+	// 4. another monitor that cannot carry the live link (2 lanes): refused before any write
+	{
+		Live L;
+		bringUp(L);
+		powerCycle(L.s);
+		L.s.lk.dpcd[0x002] = 0xc2;
+		L.s.lk.dpcd[0x2202] = 0xc2;
+		const size_t w0 = L.s.lk.writes.size();
+		CHECK(run(L) == kErrLink && L.s.lk.writes.size() == w0, "a 2-lane sink: %s, no write", rcName(L.rl->rc));
+	}
+	// 5. the training fails (CR never): kErrTrain, the link left off; the sink fixed, the next relink works
+	{
+		Live L;
+		bringUp(L);
+		powerCycle(L.s);
+		L.s.lk.crNever = true;
+		CHECK(run(L) == kErrTrain && !std::strcmp(L.rl->step, "r-e-train") && !locked(L.s) && !L.s.lk.phyOn,
+		      "CR never: %s at %s, PHY off", rcName(L.rl->rc), L.rl->step);
+		L.s.lk.crNever = false;
+		CHECK(run(L) == kOk && locked(L.s) && (soReg(L.s, DP4_DP_VID_STREAM_CNTL) & 0x10000), "retry: live again");
+	}
+	// 6. DMUB dead on TRANSMITTER DISABLE: kErrDmubDead, latched; the next relink refuses up front
+	{
+		Live L;
+		bringUp(L);
+		powerCycle(L.s);
+		L.s.lk.dmubDeadAt = static_cast<int>(L.s.lk.cmds.size());
+		CHECK(run(L) == kErrDmubDead && L.st.dmubDead, "DMUB dead: %s", rcName(L.rl->rc));
+		const size_t w0 = L.s.lk.writes.size();
+		CHECK(run(L) == kErrDmubDead && L.s.lk.writes.size() == w0, "latched: nothing more");
+	}
+	// 8. the live configuration of task 057: 2560x1440 @ 119.998 Hz, two pixels per clock, HBR2 x4
+	{
+		Mode nat{};
+		CHECK(pickWant(kWantNative, kG93Edid, 256, sink, &nat, &why) && nat.ppc == 2 && nat.pclkKhz == 497750, "native");
+		Live L;
+		CHECK(bringUpMode(L, nat) == kOk && locked(L.s) && L.boot->link.rate == dplink::kHbr2 && L.boot->link.lanes == 4,
+		      "native live on HBR2 x4 (%s at %s)", rcName(L.boot->rc), L.boot->step);
+		const Reg keep[] = {DP4_DP_PIXEL_FORMAT, DP4_DP_VID_M, DP4_DP_VID_N, DP4_DP_VID_TIMING, DIG4_DIG_FIFO_CTRL0,
+		                    DP4_DP_MSA_TIMING_PARAM1, DP4_DP_MSA_TIMING_PARAM4, OTG_PIXEL_RATE_DIV, DCHUBBUB_DET0_CTRL,
+		                    OTG0_OTG_CONTROL, HUBP0_DCHUBP_CNTL};
+		uint32_t before[sizeof keep / sizeof keep[0]];
+		for (size_t i = 0; i < sizeof keep / sizeof keep[0]; i++)
+			before[i] = soReg(L.s, keep[i]);
+		powerCycle(L.s);
+		CHECK(!locked(L.s), "unlocked");
+		CHECK(run(L) == kOk && locked(L.s) && (soReg(L.s, DP4_DP_VID_STREAM_CNTL) & 0x10000) &&
+		          L.s.lk.phyRate == dplink::kHbr2 && L.s.lk.phyLanes == 4,
+		      "native relink: %s at %s (%s)", rcName(L.rl->rc), L.rl->step, L.rl->why ? L.rl->why : "");
+		bool same = true;
+		for (size_t i = 0; i < sizeof keep / sizeof keep[0]; i++)
+			if (soReg(L.s, keep[i]) != before[i]) {
+				same = false;
+				std::printf("    %s 0x%08x -> 0x%08x\n", kRegs[keep[i]].name, before[i], soReg(L.s, keep[i]));
+			}
+		CHECK(same, "2 ppc stream settings, M / N, MSA, pixel divider, DET0, OTG0, HUBP0 as Stage E left them");
+	}
+	// 7. arguments
+	{
+		Live L;
+		bringUp(L);
+		dplink::Link bad = L.boot->link;
+		bad.lanes = 3;
+		CHECK(relink(soIo(L.s), gR, k, L.boot->mode, bad, L.o, kD0, &L.st, L.rl.get()) == kErrArg, "3 lanes");
+		CHECK(relink(soIo(L.s), gR, k, L.boot->mode, L.boot->link, L.o, nullptr, &L.st, L.rl.get()) == kErrArg, "no D0");
+		CHECK(relink(soIo(L.s), gR, k, L.boot->mode, L.boot->link, L.o, kD0, &L.st, nullptr) == kErrArg, "no report");
+	}
+}

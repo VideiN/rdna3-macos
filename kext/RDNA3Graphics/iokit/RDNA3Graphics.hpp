@@ -375,6 +375,14 @@ private:
 	rdna3::dpwatch::Counters dpwPub_{};
 	uint64_t dpwT0Ms_ = 0;
 	char dpwState_[48] = "not-run";
+	// task 057: the sink's lock check and the link re-train (amd/dcn32_dpwatch decides, scanout::relink runs) on a
+	// work loop of their own, under dpwLock_: AUX and DMUB waits stay off workLoop_; the watch timer is re-armed after
+	void dpwWork(IOTimerEventSource *);
+	IOWorkLoop *dpwWorkLoop_ = nullptr;
+	IOTimerEventSource *dpwWorkTimer_ = nullptr;
+	volatile int dpwAct_ = 0;
+	rdna3::scanout::Report *relinkRep_ = nullptr;   // relink's own report (not Stage E's)
+	char dpwLastRelink_[96] = "-";
 	// task 030: the b15 low-power recipe (amd/dcn32_lowpower), opt-in (-rdna3-lowpower[=stutter|uclk|full]), and its
 	// 200 ms underflow watchdog; lpStop() restores the pinned state before anything is torn down (dcnScanoutOff)
 	int lpLevel_ = 0;                       // lowpower::Level asked by the boot-args (read once in runDcn32)

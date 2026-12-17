@@ -22,6 +22,17 @@
 // Every register is checked against an allow-list built from the connector's eight dwords; the MMVM invalidation
 // semaphores (0x1A751..0x1A762) can never be read or written (static_assert over every DIG / HPD instance + the host
 // test). Freestanding (no IOKit): tools/test_dcn_watch.inc drives it.
+//
+// Task 057: the re-train decision. Stage E trains the link once, at boot; a sink that lost power (monitor off or deep
+// standby: HPD low, then high again) has lost its clock recovery and equalisation and shows nothing until the source
+// trains the link again, while every source-side register still reads "trained, stream on". This file only decides;
+// the kext runs the AUX reads and the re-train (scanout::relink) on a thread call under the watch lock:
+//   - a debounced plug (HPD high again for >= 1 s after a debounced unplug): a re-train 1 s later (kRelinkSettleMs);
+//   - the sink's IRQ (HPD short pulse: DC_HPD_RX_INT_STATUS 0 -> 1; sticky and never acked here, so only its first
+//     edge is seen) and, while the stream is on, every 10 s: a lock check (DPCD 0x202..0x204, reads only); a lost lock
+//     read twice, 1 s apart, asks for a re-train;
+//   - re-trains are rate-limited like the recovery (>= 10 s apart, at most 3 per 60 s); three failures in a row stop
+//     them until the next plug (the lock checks still count).
 #pragma once
 
 #include <stdint.h>
@@ -90,6 +101,7 @@ uint32_t writeBits(const Regs &r, uint32_t dw);
 
 // ---- fields (dcn_3_2_0_sh_mask.h) ----
 constexpr uint32_t kHpdSense = 0x00000002u;        // DC_HPD_SENSE
+constexpr uint32_t kHpdRxInt = 0x00000100u;        // DC_HPD_RX_INT_STATUS (sticky, never acked here: its edge only)
 constexpr uint32_t kBeEnable = 0x00000001u;        // DIG_BE_EN_CNTL.DIG_ENABLE
 constexpr uint32_t kLinkTrained = 0x00000010u;     // DP_LINK_CNTL.DP_LINK_TRAINING_COMPLETE
 constexpr uint32_t kVidEnable = 0x00000001u;       // DP_VID_STREAM_CNTL.DP_VID_STREAM_ENABLE
@@ -106,6 +118,11 @@ constexpr uint32_t kArmMs = 1000, kStuckMs = 500, kFifoErrMs = 500;
 constexpr uint32_t kHpdDebounceMs = 1000;   // an HPD level change counts once it held this long (a < 1 s glitch: ignored)
 constexpr uint32_t kCooldownMs = 10000, kWindowMs = 60000, kMaxPerWindow = 3;
 constexpr uint32_t kStatusOffMs = 102, kFeOnMs = 50, kDoneMs = 50, kStatusOnMs = 200;   // poll budgets (1 ms steps)
+// task 057
+constexpr uint32_t kRelinkSettleMs = 1000;   // after the debounced plug, before the re-train (the sink's AUX wakes up)
+constexpr uint32_t kLockCheckMs = 10000;     // the lock check period while the stream is on
+constexpr uint32_t kLockConfirmMs = 1000;    // a lost lock is read again this much later
+constexpr uint32_t kRelinkMaxTries = 3;      // failed re-trains in a row, then none until the next plug
 
 struct Io {
 	void *c;
@@ -123,6 +140,9 @@ struct Counters {
 	uint32_t recoverAttempts, recoverOk, recoverFailed, recoverDeferred;   // deferred: STUCK polls the rate limit held back
 	uint32_t writes, refusedReads, refusedWrites;
 	uint32_t lastRecoverWaitMs;
+	// task 057 (appended: the kext compares everything after `samples`)
+	uint32_t rxInts, lockChecks, lockLost, auxErrors;
+	uint32_t relinkAttempts, relinkOk, relinkFailed, relinkSkipped, relinkDeferred, relinkGaveUp;
 };
 
 struct Watch {
@@ -134,9 +154,18 @@ struct Watch {
 	uint32_t recN;                   // attempts ever (recAt[recN % 3] is the oldest of the last three)
 	Raw last;
 	Counters c;
+	// task 057
+	bool relinkOn;                              // false: the lock checks and re-trains never run
+	bool rx;                                    // the last RX_INT sample
+	bool relinkWant, checkWant, gaveUp;
+	uint8_t relinkCause;                        // kCause*
+	uint8_t lostSeen, relinkFails;
+	uint64_t relinkAtMs, checkAtMs, lastCheckMs, lastRelinkMs;
+	uint64_t relAt[kMaxPerWindow];
+	uint32_t relN;
 };
 
-void init(Watch *w, const Regs &r, bool recoverOn);
+void init(Watch *w, const Regs &r, bool recoverOn, bool relinkOn = false);
 // The seven watch reads (allow-listed; a refused read counts and reads 0).
 void sample(const Io &io, Watch &w, Raw *out);
 // One sample at `nowMs`; true = the stream is STUCK and the rate limit allows a recovery now.
@@ -154,6 +183,23 @@ struct FixReport {
 // The recovery: re-checks the STUCK state with fresh reads first (refused = nothing written), then the sequence.
 // Counts the attempt and its outcome in w.c and the rate limiter.
 int recoverStream(const Io &io, Watch &w, uint64_t nowMs, FixReport *out);
+
+// ---- task 057: re-train after a re-plug / a lost lock ----
+enum Act : int { kActNone = 0, kActCheck, kActRelink };
+enum Cause : uint8_t { kCauseNone = 0, kCausePlug, kCauseLock };
+enum RelinkResult : int { kRelinkOk = 0, kRelinkLocked, kRelinkFailed };
+const char *causeName(uint8_t c);
+// After step(): what the kext should run now (kActRelink only when the rate limit allows; a held-back one counts in
+// relinkDeferred). Nothing while HPD is low or relinkOn is false.
+Act pick(Watch &w, uint64_t nowMs);
+// Whether a re-train may start now (>= 10 s after the last, at most 3 per 60 s).
+bool relinkRateOk(const Watch &w, uint64_t nowMs);
+// DPCD 0x202 / 0x203 / 0x204: every lane CR + EQ + symbol lock, and interlane align.
+bool sinkLocked(const uint8_t st[3], uint8_t lanes);
+// The lock check's result: auxOk false = the read failed (counted, nothing asked).
+void checkDone(Watch &w, uint64_t nowMs, bool auxOk, const uint8_t st[3], uint8_t lanes);
+// The re-train's result (kRelinkLocked: the sink was still locked, nothing written; not an attempt).
+void relinkDone(Watch &w, uint64_t nowMs, int result);
 
 }  // namespace dpwatch
 }  // namespace rdna3

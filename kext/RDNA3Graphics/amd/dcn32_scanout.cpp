@@ -512,6 +512,7 @@ const char *rcName(int rc)
 	case kErrDmubDead: return "dmub-dead";
 	case kErrArg: return "arg";
 	case kErrBudget: return "write-budget";
+	case kSkipLocked: return "sink-still-locked";
 	default: return "?";
 	}
 }
@@ -1213,6 +1214,102 @@ int enable(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const dpl
 		rep->why = why;
 		return rep->rc = rc;
 	}
+	rep->step = "live";
+	return rep->rc = kOk;
+}
+
+// ---- task 057: the link again on a live pipe ------------------------------------------------------------------------
+namespace {
+bool lockedLanes(const uint8_t st[3], uint8_t lanes)
+{
+	for (uint8_t i = 0; i < lanes; i++)
+		if (((st[i / 2] >> (4 * (i & 1))) & 0x7) != 0x7)
+			return false;
+	return (st[2] & 1) != 0;
+}
+}  // namespace
+
+int relink(const dplink::Io &io, const Regs &r, const dplink::Conn &k, const Mode &m, dplink::Link l, const Opts &o,
+           const uint32_t d0[dplink::kTrainRegs], dplink::State *st, Report *rep)
+{
+	if (!rep)
+		return kErrArg;
+	*rep = Report{};
+	rep->mode = m;
+	rep->link = l;
+	rep->step = "r-a-lock";
+	dplink::State stDummy{};
+	dplink::State &sx = st ? *st : stDummy;
+	RelinkInfo &ri = rep->rl;
+	if (!io.valid() || !r.ok || !d0 || k.dig >= dplink::kNumDig || (m.ppc != 1 && m.ppc != 2) ||
+	    !(l.lanes == 1 || l.lanes == 2 || l.lanes == 4) || !l.rate) {
+		rep->why = "arguments";
+		return rep->rc = kErrArg;
+	}
+	if (sx.dmubDead) {
+		rep->why = "dmub dead";
+		return rep->rc = kErrDmubDead;
+	}
+	Ctx x{io, r, k, sx, *rep, kPipe[k.dig]};
+	x.opts = &o;
+	x.ppc = m.ppc;
+	const Pipe &g = x.g;
+	// r-a: still locked with the stream up? then this plug cost the sink nothing
+	ri.vidBefore = x.rd(g.vidStream);
+	ri.preOk = io.auxRd(io.ctx, 0x202, ri.pre, 3) == 0;
+	if (ri.preOk && lockedLanes(ri.pre, l.lanes) && (ri.vidBefore & kStreamStatus)) {
+		rep->step = "locked";
+		ri.vidAfter = ri.vidBefore;
+		return rep->rc = kSkipLocked;
+	}
+	// r-b: the sink's caps again; the live link must still fit them
+	rep->step = "r-b-caps";
+	uint8_t ext[16] = {};
+	if (io.auxRd(io.ctx, 0x0000, ri.caps, 16))
+		return fail(x, kErrTrain, "DPCD caps unreadable (the sink's AUX is not up yet)");
+	const bool extOk = io.auxRd(io.ctx, 0x2200, ext, 16) == 0;
+	if (!dplink::parseSink(ri.caps, ext, extOk, &ri.sink))
+		return fail(x, kErrLink, "DPCD caps unusable");
+	if (l.rate > ri.sink.maxRate || l.lanes > ri.sink.maxLanes)
+		return fail(x, kErrLink, "the sink no longer carries the live link (another monitor?)");
+	// r-c: the stream off (the teardown's steps 2 and 3)
+	rep->step = "r-c-stream-off";
+	rep->stage = kStageDig | kStageLink | kStageStream;
+	x.wr(g.vidStream, kStreamKeepout | kStreamDisDefer2 | kStreamEnable);
+	x.wr(g.vidStream, kStreamKeepout | kStreamDisDefer2);
+	ri.offLate = !x.poll(g.vidStream, kStreamStatus, 0, 50000);   // DIS_DEFER 2: off at the next vblank
+	x.wr(g.steer, kSteerTu | kSteerReset);
+	if (x.failed)
+		return fail(x, kErrRefused, "stream-off write refused");
+	// r-d: the link off (0x600 = D3, TRANSMITTER DISABLE, training registers to D0)
+	rep->step = "r-d-link-off";
+	ri.offRc = dplink::linkOff(io, r, k, d0, &sx, &rep->off);
+	if (sx.dmubDead)
+		return fail(x, kErrDmubDead, "TRANSMITTER DISABLE timed out (dmub_dead latched)");
+	if (ri.offRc == dplink::kErrRefused || ri.offRc == dplink::kErrArg)
+		return fail(x, kErrRefused, "link-off refused");
+	// r-e: E-d, the training, E-e: what Stage E does after its OTG step
+	int rc = stageDig(x, m);
+	if (!rc) {
+		rep->step = "r-e-train";
+		dplink::Opts lo = o.link;
+		lo.keepLive = true;
+		const int t = dplink::verifyLink(io, r, k, ri.sink, l, lo, d0, &sx, &rep->train);
+		if (sx.dmubDead)
+			rc = fail(x, kErrDmubDead, "a TRANSMITTER_CONTROL timed out (dmub_dead latched)");
+		else if (t != dplink::kOk || !rep->train.kept)
+			rc = fail(x, kErrTrain, dplink::rcName(t));
+	}
+	if (!rc)
+		rc = stageStream(x, m, l);
+	ri.vidAfter = x.rd(g.vidStream);
+	if (rc)
+		return rep->rc = rc;
+	// r-f: the sink's word
+	rep->step = "r-f-verify";
+	ri.postOk = io.auxRd(io.ctx, 0x202, ri.post, 3) == 0;
+	if (!ri.postOk || !lockedLanes(ri.post, l.lanes))
+		return fail(x, kErrVerify, ri.postOk ? "the sink reports no lock after the re-train" : "DPCD 0x202 unreadable");
 	rep->step = "live";
 	return rep->rc = kOk;
 }

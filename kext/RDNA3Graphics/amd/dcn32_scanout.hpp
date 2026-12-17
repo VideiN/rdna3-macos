@@ -183,7 +183,8 @@ struct Opts {
 	uint8_t det0Override = 0;
 };
 enum Rc : int { kOk = 0, kErrPre, kErrMode, kErrPolicy, kErrLink, kErrClock, kErrOtg, kErrTrain, kErrStream, kErrPlane,
-                kErrVerify, kErrRefused, kErrDmubDead, kErrArg, kErrBudget };
+                kErrVerify, kErrRefused, kErrDmubDead, kErrArg, kErrBudget,
+                kSkipLocked };   // task 057: relink() found the sink still locked and wrote nothing
 const char *rcName(int rc);
 // E-a: the reads Stage E's preconditions are judged on.
 struct Pre {
@@ -221,6 +222,15 @@ struct Wr {
 	uint16_t reg;
 	uint32_t v;
 };
+struct RelinkInfo {   // task 057: what relink() read
+	uint8_t pre[3], post[3];   // DPCD 0x202..0x204 before / after
+	bool preOk, postOk;        // ... read without an AUX error
+	uint8_t caps[16];          // DPCD 0x000..0x00F as read again
+	dplink::Sink sink;         // ... parsed (the re-train uses these caps)
+	uint32_t vidBefore, vidAfter;   // DP_VID_STREAM_CNTL
+	bool offLate;              // STATUS still 1 after 50 ms with the stream disabled (not fatal)
+	int offRc;                 // linkOff()'s result (dplink::Rc)
+};
 struct Report {
 	int rc;
 	const char *step;     // the E step that failed (or "live")
@@ -246,6 +256,7 @@ struct Report {
 	uint32_t downStage, downWrites, downBad;   // the last teardown: stages undone, writes, bits (1 stream, 2 OTG busy, 4 link)
 	Wr log[kMaxWrites];           // every MMIO write in order (reg = dcn32::Reg)
 	uint32_t logN;
+	RelinkInfo rl;                // task 057: relink() only
 };
 enum : uint32_t {
 	kStageArb = 1u << 0, kStageClk = 1u << 1, kStageOtg = 1u << 2, kStageDig = 1u << 3, kStageLink = 1u << 4,
@@ -259,6 +270,19 @@ int enable(const dplink::Io &io, const dcn32::Regs &r, const dplink::Conn &k, co
 // DTO off -> DPCD 0x600 = 2 -> TRANSMITTER DISABLE; only the stages rep->stage says were applied.
 int teardown(const dplink::Io &io, const dcn32::Regs &r, const dplink::Conn &k, const Pre &pre,
              const uint32_t d0[dplink::kTrainRegs], dplink::State *st, Report *rep);
+// Task 057: the link again on a live pipe, after the sink lost it (monitor power cycle / re-plug). OTG0, HUBP0, DPP,
+// MPCC, the clocks and DET are not touched; only the boot's own link steps run again, in the boot's order:
+//   r-a: DPCD 0x202..0x204: every lane locked + aligned and STATUS 1 -> kSkipLocked, nothing written;
+//   r-b: DPCD caps 0x000..0x00F (+ 0x2200) again; the live link (rate, lanes) must still fit them;
+//   r-c: the stream off as the teardown does it (DIS_DEFER 2, disable, STATUS 0, steer FIFO reset);
+//   r-d: dplink::linkOff (0x600 = D3, TRANSMITTER DISABLE, the training registers back to D0);
+//   r-e: E-d (stageDig), E-d-train (dplink::verifyLink keepLive: TRANSMITTER ENABLE, CR, EQ), E-e (stageStream);
+//   r-f: DPCD 0x202..0x204 again: locked.
+// The mode and link are the live ones (m, l from Stage E's report); a different sink (another monitor) is not handled:
+// kErrLink when the link no longer fits its caps. On a failure the pipe stays as it is (the stream may stay off: it
+// was dark anyway); nothing is torn down. rep: a Report of its own (not Stage E's: the write log starts empty).
+int relink(const dplink::Io &io, const dcn32::Regs &r, const dplink::Conn &k, const Mode &m, dplink::Link l,
+           const Opts &o, const uint32_t d0[dplink::kTrainRegs], dplink::State *st, Report *rep);
 
 }  // namespace scanout
 }  // namespace rdna3

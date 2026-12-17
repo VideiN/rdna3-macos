@@ -9,7 +9,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
 - **Guest OS**: macOS Tahoe `26.7.3` (Darwin `25.6.0`, Build `25G342`, `x86_64`), OpenCore KVM/VFIO passthrough (`BAR0 = 1 GiB`)
 - **Host OS**: Ubuntu `26.04.1 LTS` (Linux `7.0.0-48-generic`, KVM/QEMU + `vfio-pci`)
 
-## Current Status (`RDNA3Graphics 0.16.2`, build 1602)
+## Current Status (`RDNA3Graphics 0.16.3`, build 1603; staged, first boot pending)
 
 - **Kernel driver (`kext/RDNA3Graphics/`, 100% MIT / BSD-3-Clause)**:
   - PCI BAR0/2/5 bring-up, IP Discovery (`61/61` instances verified against Linux golden dump), RSMU/SMN access
@@ -25,7 +25,7 @@ Native macOS Tahoe (`x86_64`) kernel driver, Metal/Vulkan acceleration stack, an
   - Hardened DAL `0x09` stale hard-minimum release (`145 MHz` true DPM0 on idle/noscanout, `156 MHz` for `1080p60`, `521 MHz` for `1440p120`)
   - Per-VMID `SQ_CMD` soft GPU recovery (`VMID 1..7`, `CHECK_VMID`) recovering both latched VM faults and endless shaders in `~1.02 s` without crashing `WindowServer`
   - Opt-in **VCN 4.0** hardware video engine (`-rdna3-vcn`: `vcn_4_0_0.bin` `0x09118010`, PSP `LOAD_IP_FW` 13/49, SMU `PowerUpVcn`/`PowerDownVcn`, DPG unified decode/encode ring + **MMHUB 3.0** user VM `VMID 1..7` + `N48N` `ip_type 7` submission — coexists with `b15` low-power & QHD 120 Hz at **`19.2 W` idle**, 0 MMHUB faults)
-  - DCN 3.2 DMUB (`0x07002F00`), VBIOS board map, HPD/AUX/DDC live EDID (`256 B`) + DPCD discovery, native DP 8b/10b link training (`HBR ×4` and `HBR2 ×4`), live Pipe 0 (`OTG0/HUBP0/DPP0/MPC0/OPP0/DIG4`) physical scanout at `1920×1080 @ 60 Hz`, `2560×1440 @ 60 Hz`, and **`2560×1440 @ 120.0 Hz`** (`2-ppc`, `DET0=9`, `521 MHz`), plus active DP stream/HPD watchdog (`dcn32_dpwatch`)
+  - DCN 3.2 DMUB (`0x07002F00`), VBIOS board map, HPD/AUX/DDC live EDID (`256 B`) + DPCD discovery, native DP 8b/10b link training (`HBR ×4` and `HBR2 ×4`), live Pipe 0 (`OTG0/HUBP0/DPP0/MPC0/OPP0/DIG4`) physical scanout at `1920×1080 @ 60 Hz`, `2560×1440 @ 60 Hz`, and **`2560×1440 @ 120.0 Hz`** (`2-ppc`, `DET0=9`, `521 MHz`), plus active DP stream/HPD watchdog (`dcn32_dpwatch`); since `0.16.3` the link is trained again when the monitor comes back (HPD re-plug after a power-off, the sink's IRQ, or a lost lock seen by a 10 s DPCD check; OTG/HUBP keep running; `-rdna3-norelink` turns it off)
   - HUBP0 A/B flip (`rdna3-dcn-flip`, A = slice + 0, B = slice + 16 MiB, refused while pending, flip-home on teardown) and a read-only OTG0 VBL snapshot (`rdna3-dcn-vbl-info`) for `PhxAMDFB`; root-only selector `100` + `rdna3_fb_read --flip-test`
   - MIT `RDNA3FBSquatter` (`IOFramebuffer` category on `1002:744c`) + live `rdna3-fb-edid` / `rdna3-fb-active-*` / `rdna3-fb-native-*` properties + PCI `model = "AMD Radeon RX 7900 XTX"`
 - **Userland & Desktop Stack (`userland/`, `patches/mesa/`, `tools/autoboot/`)**:

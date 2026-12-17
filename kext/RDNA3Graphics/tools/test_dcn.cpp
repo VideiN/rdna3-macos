@@ -443,6 +443,8 @@ int main(int argc, char **argv)
 	testModelMap();
 	testFbActive();
 	testDcnWatch();
+	testDcnRelinkWatch();
+	testRelink();
 	testLowPower();
 	testFlip();
 	std::printf("test_dcn: %d passed, %d failed\n", gPass, gFail);

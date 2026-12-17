@@ -1333,6 +1333,19 @@ void RDNA3Graphics::dpwPublish(const char *state)
 		dNum(d, "last_dp_vid_stream_cntl", w.last.vid);
 		dNum(d, "last_dig_fifo_ctrl0", w.last.fifo);
 		dNum(d, "last_dp_link_cntl", w.last.link);
+		// task 057
+		dBool(d, "relink_enabled", w.relinkOn);
+		dNum(d, "rx_ints", w.c.rxInts);
+		dNum(d, "lock_checks", w.c.lockChecks);
+		dNum(d, "lock_lost", w.c.lockLost);
+		dNum(d, "aux_errors", w.c.auxErrors);
+		dNum(d, "relink_attempts", w.c.relinkAttempts);
+		dNum(d, "relink_ok", w.c.relinkOk);
+		dNum(d, "relink_failed", w.c.relinkFailed);
+		dNum(d, "relink_skipped_locked", w.c.relinkSkipped);
+		dNum(d, "relink_deferred", w.c.relinkDeferred);
+		dNum(d, "relink_gave_up", w.c.relinkGaveUp);
+		dStr(d, "last_relink", dpwLastRelink_);
 		dpwPub_ = w.c;
 	}
 	setProperty("RDNA3DcnWatch", d);
@@ -1375,8 +1388,31 @@ void RDNA3Graphics::dpwStart(OSDictionary *top)
 		dpwPublish(why);
 		return;
 	}
+	// task 057: the re-train on a re-plug / a lost lock (-rdna3-norelink: observe only, as 0.16.2)
+	const char *rl = "on";
+	if (bootArg("-rdna3-norelink")) {
+		rl = "off:-rdna3-norelink";
+	} else if (!scanRep_) {
+		rl = "off:no-stage-e-report";
+	} else {
+		if (!relinkRep_)
+			relinkRep_ = static_cast<scanout::Report *>(IOMalloc(sizeof(scanout::Report)));
+		if (!dpwWorkLoop_)
+			dpwWorkLoop_ = IOWorkLoop::workLoop();
+		if (dpwWorkLoop_ && !dpwWorkTimer_) {
+			dpwWorkTimer_ = IOTimerEventSource::timerEventSource(
+			    this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &RDNA3Graphics::dpwWork));
+			if (dpwWorkTimer_ && dpwWorkLoop_->addEventSource(dpwWorkTimer_) != kIOReturnSuccess) {
+				dpwWorkTimer_->release();
+				dpwWorkTimer_ = nullptr;
+			}
+		}
+		if (!relinkRep_ || !dpwWorkLoop_ || !dpwWorkTimer_)
+			rl = "off:allocation";
+	}
+	const bool relinkOn = !strcmp(rl, "on");
 	dpwStopping_ = false;
-	dpwatch::init(dpw_, r, true);
+	dpwatch::init(dpw_, r, true, relinkOn);
 	dpwT0Ms_ = monoUs(nullptr) / 1000u;
 	dStr(top, "dpwatch", "active");
 	dpwPublish("active");
@@ -1384,6 +1420,11 @@ void RDNA3Graphics::dpwStart(OSDictionary *top)
 	    "max %u / %u s, %u s cooldown)",
 	    scanConn_.dig, scanConn_.hpd, r.hpd, r.vid, dpwatch::kPeriodMs, dpwatch::kMaxPerWindow,
 	    dpwatch::kWindowMs / 1000u, dpwatch::kCooldownMs / 1000u);
+	LOG("dcn: DP re-train on re-plug: %s (link 0x%02x x%u, %u s after the plug; lock check every %u s and on the sink's "
+	    "IRQ; max %u / %u s, %u s apart; %u failures stop it until the next plug)",
+	    rl, scanRep_ ? scanRep_->link.rate : 0, scanRep_ ? scanRep_->link.lanes : 0, dpwatch::kRelinkSettleMs / 1000u,
+	    dpwatch::kLockCheckMs / 1000u, dpwatch::kMaxPerWindow, dpwatch::kWindowMs / 1000u, dpwatch::kCooldownMs / 1000u,
+	    dpwatch::kRelinkMaxTries);
 	dpwTimer_->setTimeoutMS(dpwatch::kPeriodMs);
 }
 
@@ -1415,6 +1456,8 @@ void RDNA3Graphics::dpwTick(IOTimerEventSource *)
 		    f.why ? f.why : "-", f.writes, f.waitMs, f.post, f.fifoPost, f.warnFeOff ? ", FE symclk off" : "",
 		    f.warnDone ? ", reset-done timeout" : "", w.c.recoverAttempts, w.c.recoverOk, w.c.recoverFailed);
 	}
+	if (w.c.rxInts != c0.rxInts)
+		LOG("dcn: DP watch: the sink's IRQ (HPD short pulse, HPD 0x%08x) -> lock check", x.hpd);
 	if (w.c.plugs != c0.plugs || w.c.unplugs != c0.unplugs || w.c.stuckEvents != c0.stuckEvents ||
 	    w.c.fifoErrEvents != c0.fifoErrEvents)
 		LOG("dcn: DP watch: plugs %u unplugs %u stuck %u fifo-err %u (HPD 0x%08x VID 0x%08x FIFO 0x%08x LINK 0x%08x, "
@@ -1424,7 +1467,73 @@ void RDNA3Graphics::dpwTick(IOTimerEventSource *)
 	const bool changed = memcmp(&w.c.plugs, &dpwPub_.plugs, sizeof(dpwatch::Counters) - sizeof(uint32_t)) != 0;
 	if (changed || w.c.samples % 20 == 0)
 		dpwPublish(nullptr);
-	dpwTimer_->setTimeoutMS(dpwatch::kPeriodMs);   // re-armed under the lock: dpwStop's second cancel catches it
+	// task 057: a lock check or a re-train: dpwWork runs it on its own work loop under this lock and re-arms after it
+	const dpwatch::Act act = dpwWorkTimer_ ? dpwatch::pick(w, now) : dpwatch::kActNone;
+	if (act != dpwatch::kActNone) {
+		dpwAct_ = act;
+		dpwWorkTimer_->setTimeoutUS(1);
+	} else {
+		dpwTimer_->setTimeoutMS(dpwatch::kPeriodMs);   // re-armed under the lock: dpwStop's second cancel catches it
+	}
+	IOLockUnlock(dpwLock_);
+}
+
+// task 057: one lock check (DPCD 0x202..0x204) or one re-train (scanout::relink), then the watch timer again
+void RDNA3Graphics::dpwWork(IOTimerEventSource *)
+{
+	if (!dpwLock_)
+		return;
+	IOLockLock(dpwLock_);
+	if (dpwStopping_ || !scanLive_ || !dpw_ || !dpwTimer_ || !scanRep_ || !relinkRep_ || !dcnRegs_ ||
+	    !pciLinkCheck()) {   // stopping, or the device is gone (task 046): not re-armed
+		IOLockUnlock(dpwLock_);
+		return;
+	}
+	dpwatch::Watch &w = *dpw_;
+	const dcn32::Regs &R = *dcnRegs_;
+	const RegIo io = makeIo();
+	ddc::Ctx c{io, R, scanTable_, scanTableN_, 0};
+	DlCtx x{io, &R, &c, scanAux_, dmub32::MemIo{this, ioVramWrite, ioVramRead}, {}, 0};
+	const dplink::Io dio{&x, dlRd, dlWr, dlDmub, dlAuxRd, dlAuxWr, dlDelay};
+	const dplink::Link l = scanRep_->link;
+	const uint64_t t0 = monoUs(nullptr);
+	if (dpwAct_ == dpwatch::kActCheck) {
+		uint8_t st[3] = {};
+		const bool ok = dlAuxRd(&x, 0x202, st, 3) == 0;
+		const uint32_t lost0 = w.c.lockLost;
+		dpwatch::checkDone(w, monoUs(nullptr) / 1000u, ok, st, l.lanes);
+		if (!ok && (w.c.auxErrors <= 3 || w.c.auxErrors % 100 == 0))
+			LOG("dcn: DP lock check: AUX read failed (%u so far)", w.c.auxErrors);
+		if (w.c.lockLost != lost0)
+			LOG("dcn: DP lock check: the sink lost its lock (DPCD 0x202..0x204 %02x %02x %02x) -> %s", st[0], st[1],
+			    st[2], w.relinkWant ? "re-train" : w.checkWant ? "read again in 1 s" : "no re-train (gave up until a re-plug)");
+	} else if (dpwAct_ == dpwatch::kActRelink) {
+		const uint8_t cause = w.relinkCause;
+		scanout::Opts o{};
+		o.nowUs = monoUs;
+		const int rc = scanout::relink(dio, R, scanConn_, scanRep_->mode, l, o, scanD0_, &scanState_, relinkRep_);
+		const int res = rc == scanout::kOk          ? dpwatch::kRelinkOk
+		                : rc == scanout::kSkipLocked ? dpwatch::kRelinkLocked
+		                                             : dpwatch::kRelinkFailed;
+		const uint64_t t1 = monoUs(nullptr);
+		dpwatch::relinkDone(w, t1 / 1000u, res);
+		const scanout::Report &q = *relinkRep_;
+		const scanout::RelinkInfo &ri = q.rl;
+		snprintf(dpwLastRelink_, sizeof(dpwLastRelink_), "%s: %s at %s (%s), %llu ms", dpwatch::causeName(cause),
+		         scanout::rcName(rc), q.step ? q.step : "?", q.why ? q.why : "-", (t1 - t0) / 1000u);
+		LOG("dcn: DP re-train (%s): %s at %s (%s) in %llu ms; link 0x%02x x%u, CR %u EQ %u loops, VS %u PE %u; DPCD "
+		    "0x202..0x204 %02x %02x %02x -> %02x %02x %02x; stream 0x%08x -> 0x%08x; %u writes, %u DMUB, AUX defers %u "
+		    "timeouts %u (attempts %u ok %u failed %u, skipped %u%s)",
+		    dpwatch::causeName(cause), scanout::rcName(rc), q.step ? q.step : "?", q.why ? q.why : "-",
+		    (t1 - t0) / 1000u, l.rate, l.lanes, q.train.crLoops, q.train.eqLoops, q.train.vs, q.train.pe, ri.pre[0],
+		    ri.pre[1], ri.pre[2], ri.post[0], ri.post[1], ri.post[2], ri.vidBefore, ri.vidAfter,
+		    q.writes + q.train.mmioWr + q.off.mmioWr, q.train.dmubSent + q.off.dmubSent, x.dg.retries, x.dg.timeouts,
+		    w.c.relinkAttempts, w.c.relinkOk, w.c.relinkFailed, w.c.relinkSkipped,
+		    w.gaveUp ? "; gave up until the next re-plug" : "");
+	}
+	dpwPublish(nullptr);
+	if (!dpwStopping_)
+		dpwTimer_->setTimeoutMS(dpwatch::kPeriodMs);
 	IOLockUnlock(dpwLock_);
 }
 
@@ -1435,9 +1544,22 @@ void RDNA3Graphics::dpwStop(const char *why)
 	dpwStopping_ = true;
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	dpwTimer_->cancelTimeout();
-	IOLockLock(dpwLock_);   // waits for a tick (and a recovery) in progress
+	if (dpwWorkTimer_)
+		dpwWorkTimer_->cancelTimeout();   // task 057: a check / re-train not started yet
+	IOLockLock(dpwLock_);   // waits for a tick (and a recovery, a check or a re-train) in progress
 	dpwTimer_->cancelTimeout();
+	if (dpwWorkTimer_)
+		dpwWorkTimer_->cancelTimeout();   // one a tick asked for in between: it would see dpwStopping_ anyway
 	IOLockUnlock(dpwLock_);
+	if (dpwWorkTimer_) {   // takes its work loop's gate: no check / re-train can still be running
+		dpwWorkLoop_->removeEventSource(dpwWorkTimer_);
+		dpwWorkTimer_->release();
+		dpwWorkTimer_ = nullptr;
+	}
+	if (dpwWorkLoop_) {
+		dpwWorkLoop_->release();
+		dpwWorkLoop_ = nullptr;
+	}
 	if (workLoop_)
 		workLoop_->removeEventSource(dpwTimer_);   // takes the work-loop gate: no tick can still be running
 	IOTimerEventSource *t = dpwTimer_;
@@ -1448,14 +1570,20 @@ void RDNA3Graphics::dpwStop(const char *why)
 	t->release();
 	if (dpw_)
 		LOG("dcn: DP watch stopped (%s) before the teardown: %u samples, plugs %u unplugs %u stuck %u fifo-err %u, "
-		    "recoveries %u (ok %u failed %u), %u writes",
+		    "recoveries %u (ok %u failed %u), %u writes; re-trains %u (ok %u failed %u, skipped %u), lock checks %u "
+		    "(lost %u, AUX errors %u), sink IRQs %u",
 		    why ? why : "?", dpw_->c.samples, dpw_->c.plugs, dpw_->c.unplugs, dpw_->c.stuckEvents, dpw_->c.fifoErrEvents,
-		    dpw_->c.recoverAttempts, dpw_->c.recoverOk, dpw_->c.recoverFailed, dpw_->c.writes);
+		    dpw_->c.recoverAttempts, dpw_->c.recoverOk, dpw_->c.recoverFailed, dpw_->c.writes, dpw_->c.relinkAttempts,
+		    dpw_->c.relinkOk, dpw_->c.relinkFailed, dpw_->c.relinkSkipped, dpw_->c.lockChecks, dpw_->c.lockLost,
+		    dpw_->c.auxErrors, dpw_->c.rxInts);
 	IOLockFree(dpwLock_);
 	dpwLock_ = nullptr;
 	if (dpw_)
 		IOFree(dpw_, sizeof(dpwatch::Watch));
 	dpw_ = nullptr;
+	if (relinkRep_)
+		IOFree(relinkRep_, sizeof(scanout::Report));
+	relinkRep_ = nullptr;
 }
 
 // ---- task 029 (H7): a hard minimum left by an earlier boot (QMP quit + VFIO bus reset keep it in the PMFW) ----------
