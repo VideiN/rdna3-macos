@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Thu, 17 Dec 2026 16:00:00 +0900
+Subject: [PATCH 16/16] accel: a mode change is sent in IOGraphics' lock order
+
+rdna3-macos task 056. After one boot the display stayed dark: the boot arm
+(debug.nvaccelfb=3) and WindowServer waited on each other in the kernel for
+good. deliverModeChange called IOAccelLegacyDisplayMachine::
+display_mode_did_change, which takes the accelerator's recursive lock and then,
+through each pipe's displayModeDidChange and IOFramebuffer::getAttributeExt,
+the framebuffer controller's work-loop gate. WindowServer had come in the other
+way: IOFramebuffer::extSetAttribute closes the system and controller gates,
+then the pipe's display_change_handler takes the accelerator lock.
+
+deliverModeChange and wireFramebufferVBL now run inside the system gate and
+then the controller gate of head 0's framebuffer (new accel/nmx_gate_order.h,
+MIT; host test tests/run.sh), so every lock after them comes in IOGraphics'
+order. Both gates are recursive. found_framebuffer stays outside them, as
+before. Without a framebuffer (the headless build) nothing changes.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 (accel/nmx_gate_order.h, added here, is MIT)
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+---
+--- /dev/null
++++ b/accel/nmx_gate_order.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 rdna3-macos contributors
++// rdna3-macos task 056: run accelerator display work in IOGraphics' lock order.
++//
++// IOGraphics takes its system work-loop gate, then the framebuffer controller's work-loop gate, and only then calls the
++// accelerator (IOFramebuffer::extSetAttribute -> _extEntry -> deliverFramebufferNotification -> the display pipe's
++// display_change_handler, which takes the accelerator's recursive lock). A mode change sent from outside IOGraphics went
++// the other way: the accelerator lock first (IOAccelLegacyDisplayMachine::display_mode_did_change), then the controller
++// gate (IOFramebuffer::getAttributeExt). Both at once was a deadlock: WindowServer and the boot arm waited on each
++// other for good, and the display stayed dark.
++//
++// nmxInFramebufferGates runs `fn` inside the system gate and then the controller gate, so every lock `fn` takes comes after
++// them, as it does inside IOGraphics. Both gates are recursive: a caller that is already inside them (IOGraphics itself,
++// or an outer nmxInFramebufferGates) may call it again. A gate that is NULL is skipped (no framebuffer: the headless
++// build); the same gate given twice is entered once.
++#ifndef NMX_GATE_ORDER_H
++#define NMX_GATE_ORDER_H
++
++// Gate: anything whose run(f) calls f with the gate closed. In the kernel that is IOWorkLoop::runAction, which closes
++// the gate with the work loop's own closeGate (IOGraphicsWorkLoop's for these two); in the host test, a model.
++template <class Gate, class Fn>
++static inline void nmxInFramebufferGates(Gate *system, Gate *controller, Fn &fn)
++{
++	if (controller == system) controller = nullptr;
++	auto inner = [&] {
++		if (controller) controller->run(fn);
++		else fn();
++	};
++	if (system) system->run(inner);
++	else inner();
++}
++
++#endif
+--- a/accel/nvrm-accel.cpp
++++ b/accel/nvrm-accel.cpp
+@@ -58,6 +58,7 @@
+ #include <sys/sysctl.h>
+ #include <libkern/OSAtomic.h>
+ #include "nmx_headless.h"   // rdna3-macos: NMX_HEADLESS VRAM / GPU-VA provider (no framebuffer)
++#include "nmx_gate_order.h"   // rdna3-macos task 056: display work in IOGraphics' lock order
+ extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
+ struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
+ int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
+@@ -421,8 +422,34 @@
+         }
+         if (me->fRegLock) IOLockUnlock(me->fRegLock);
+     }
++    // rdna3-macos task 056: work that reaches both the accelerator lock and the framebuffer's gates runs inside
++    // IOGraphics' system and controller gates (accel/nmx_gate_order.h). Without them the boot arm (debug.nvaccelfb=3)
++    // took the accelerator lock and then waited for the controller gate, while WindowServer held that gate and waited
++    // for the accelerator lock: a deadlock, and a dark display, whenever the two met. The gates are head 0's (fFB);
++    // PhxAMDFB's heads share its controller (a pipe whose framebuffer has another controller is logged).
++    static inline IOWorkLoop *fGateSystem = nullptr, *fGateController = nullptr;   // static: NMXAccel's layout stays v4's
++    template <class Fn> void inFramebufferGates(const char *why, Fn &fn) {
++        IOFramebuffer *fb = OSDynamicCast(IOFramebuffer, fFB);
++        IOWorkLoop *sys = fb ? fb->getGraphicsSystemWorkLoop() : nullptr, *ctl = fb ? fb->getControllerWorkLoop() : nullptr;
++        if (sys != fGateSystem || ctl != fGateController) {
++            ALOG("%s: framebuffer gates system %p controller %p (%s)%s", why, sys, ctl, fb ? fb->getName() : "no framebuffer",
++                 sys && ctl ? "" : " -- run WITHOUT them");
++            fGateSystem = sys; fGateController = ctl;
++        }
++        NMXWorkLoopGate gs{ sys }, gc{ ctl };
++        nmxInFramebufferGates(sys ? &gs : nullptr, ctl && ctl != sys ? &gc : nullptr, fn);
++    }
++    struct NMXWorkLoopGate {   // nmx_gate_order.h's Gate: IOWorkLoop::closeGate is protected, runAction is not
++        IOWorkLoop *wl;
++        template <class F> static IOReturn call(OSObject *, void *f, void *, void *, void *) { (*(F *)f)(); return kIOReturnSuccess; }
++        template <class F> void run(F &f) { wl->runAction(&call<F>, wl, &f); }
++    };
+     void deliverModeChange() {
+         if (!fDM) return;
++        auto body = [this] { deliverModeChangeInGates(); };
++        inFramebufferGates("deliverModeChange", body);
++    }
++    void deliverModeChangeInGates() {
+         uint8_t *dm = (uint8_t *)fDM;
+         ALOG("  delivering display_mode_will_change/did_change (nest %u, pipes %u)",
+              *(const volatile uint32_t *)(dm + 0x10c), *(const volatile uint32_t *)(dm + 0x108));
+@@ -440,8 +467,12 @@
+     // M7 S3a: once PER PIPE (bit i = pipe i wired), so a head registered later (debug.phxhead2, then debug.nvaccelfb=3)
+     // gets its 'vbl ' too; pipe 0 is driven exactly once, as with the single flag before.
+     uint32_t fVblWiredMask = 0;
+-    void wireFramebufferVBL(const char *why) {
++    void wireFramebufferVBL(const char *why) {   // task 056: in the framebuffer's gates, like deliverModeChange
+         if (!fDM) return;
++        auto body = [this, why] { wireFramebufferVBLInGates(why); };
++        inFramebufferGates("wireFramebufferVBL", body);
++    }
++    void wireFramebufferVBLInGates(const char *why) {
+         if (fVblWiredMask & 1u) {   // pipe 0 done: only a pipe that is not wired yet is worth a walk
+             const uint32_t n0 = *(const volatile uint32_t *)((uint8_t *)fDM + 0x108);
+             if (n0 <= 8 && (fVblWiredMask & ((1u << n0) - 1u)) == ((1u << n0) - 1u)) return;
+@@ -467,6 +498,9 @@
+                 ALOG("  pipe %u: after displayModeDidChange pipe+0xd8=%p fb=%s", i, *pd8,
+                      fbsvc ? fbsvc->getMetaClass()->getClassName() : "(null)");
+                 IOFramebuffer *fb = OSDynamicCast(IOFramebuffer, fbsvc);
++                if (fb && fb->getControllerWorkLoop() != fGateController)
++                    ALOG("  pipe %u: its framebuffer %s has controller %p, not head 0's %p -- its gate is not held here", i,
++                         fb->getName(), fb->getControllerWorkLoop(), fGateController);
+                 if (!*pd8 && fb) {
+                     void *iref = nullptr;
+                     IOReturn r = fb->registerForInterruptType(kIOFBVBLInterruptType,
+-- 
+2.53.0

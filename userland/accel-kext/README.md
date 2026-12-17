@@ -45,6 +45,7 @@ above. The rest of this directory (`build.sh`, `SOURCE.sha256`, this README) is 
 | `0013-accel-NMX_FB-proxies-RDNA3Graphics-N48N-client-for-s.patch` | task 032: under `NMX_FB` the accelerator's `'N48N'` proxy is back (0005 still refuses it in the headless build): `newNativeProxy` matches `RDNA3Graphics` instead of `PhxBringup`, waits at most 100 ms, and forwards every call, BO_CREATE / BO_IMPORT_HOST also as 15 / 16. Sandboxed processes that may open only `IOAccelerator` (WebKit's GPU process) reach RDNA3Graphics through it; Mesa 0021 (`RADV_DARWIN_PROXY`) falls back to it |
 | `0014-accel-NMX_FB-PhxAMDFB-locks-head-0-s-VBL-and-flips-t.patch` | task 032: `PhxAMDFB` (still no BAR5) asks RDNA3Graphics 0.15.1+ through `rdna3_fb_abi.h` (MIT, a verbatim copy of `kext/RDNA3Graphics/amd/rdna3_fb_abi.h`). `rdna3-dcn-vbl-info`: head 0's VBL tick moves to OTG0's vblank start within a quarter frame of the free-running deadline (`debug.phxfb_vbl_locked`, default 1; `debug.phxfb_vbl_locked_ticks`, `debug.phxfb_vbl_info_fail`; not live = free-running as before). `rdna3-dcn-flip`: `debug.phxfb_flip=1` (default 0) double-buffers between A (slice start) and B (slice + 16 MiB), both in RDNA3Graphics' slice, B mapped write-combined and filled from A once; `stop` flips back to A. `debug.phxfb_flip_test` answers `ENOTSUP` (`rdna3_fb_read --flip-test` covers it) |
 | `0015-accel-NMX_HEADLESS-surface-memory-need-not-be-contig.patch` | task 052: `NMXHeadlessVram` backs surfaces with ordinary wired pages. It asked for one physically contiguous run per surface (14.7 MB at 2560×1440); on fragmented memory that failed after about 0.7 s, WindowServer's swap was refused and the screen froze. `NVVidMemory::getPhysicalSegment` now answers run by run (new `accel/nmx_segment.h`, MIT; host test `tests/run.sh`). Applies to the headless build too |
+| `0016-accel-a-mode-change-is-sent-in-IOGraphics-lock-order.patch` | task 056: `deliverModeChange` and `wireFramebufferVBL` run inside IOGraphics' system gate and then the framebuffer controller's gate (new `accel/nmx_gate_order.h`, MIT; host test `tests/run.sh`). Before, the boot arm (`debug.nvaccelfb=3`) took the accelerator's lock and then waited for the controller gate, while WindowServer held that gate and waited for the accelerator lock: a deadlock in the kernel and a dark display, when the two met. `found_framebuffer` stays outside the gates. Without a framebuffer nothing changes |
 
 Without `NMX_FB`, 0006–0014 change nothing that is compiled: the headless bundle, signature included, is byte-identical
 to task 021's (`f1bb7712…`, checked in task 022).
@@ -142,6 +143,22 @@ build.sh reproduces v3 byte for byte. Staged as `~/rdna3-staging/VermilionAccel-
 
 Roll back: `sudo ROLLBACK=1 sh install_052.sh`, then Allow + restart. Tested on copies: install, re-run, rollback, a
 tampered stage, an unknown installed kext and a missing backup refused.
+
+## Task 056b: v5 (no deadlock between the boot arm and WindowServer), staged
+
+`NMX_FB=1 build.sh` with patch 0016 gives v5 (`73e0f62d…`, UUID `9536794E-6C8F-3EF0-86E9-CE1DE9824281`). 572 of v4's 574
+functions are unchanged; `deliverModeChange` and `wireFramebufferVBL` changed, and six small functions were added (their
+bodies and the `runAction` callbacks). The `Info.plist` is v4's. Two new imports, `IOFramebuffer::getGraphicsSystemWorkLoop`
+and `getControllerWorkLoop`; the gates are entered with `IOWorkLoop::runAction` (vtable slot +0x1b0 of 25G342's
+`IOWorkLoop`, which IOGraphics' work loops inherit). KC gates: fieldcheck 21 / 21 with its negative control failing,
+vtlayout 20 / 0, linkgate 982 / 982, vtcheck 68 / 68. Without 0016 the same build.sh reproduces v4 byte for byte.
+Staged as `~/rdna3-staging/VermilionAccel-v5.kext` with [`install_056.sh`](install_056.sh) (MIT), which replaces the
+kext only, like `install_052.sh`:
+1. `sudo sh ~/rdna3-staging/install_056.sh` (backup `VermilionAccel-v4-backup.kext`; nothing is deleted);
+2. System Settings > Privacy & Security > Allow, then restart.
+
+Roll back: `sudo ROLLBACK=1 sh install_056.sh`, then Allow + restart. Tested on copies: install, re-run, rollback,
+reinstall, a tampered stage and non-root refused.
 
 **RADV only (task 035, Mesa 0022):** [`install_radv_035.sh`](install_radv_035.sh) (MIT) replaces the three installed
 copies of `libvulkan_radeon.dylib` (NVMTLDriver bundle, `PhxGPU/nvmtl`, `~/vk`) with the staged
