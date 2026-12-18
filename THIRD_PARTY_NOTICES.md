@@ -203,11 +203,11 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 
 `userland/metal-plugin/` points at Vermilion `src/metal-plugin` (same commit): NullMoth Systems' NVIDIA Metal plugin
 with Vermilion's changes, PolyForm-Noncommercial-1.0.0 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`,
-`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0015` are
+`userland/metal-plugin/LICENSE.PolyForm-NC`). Noncommercial use only. `userland/metal-plugin/patches/0001..0016` are
 rdna3-macos changes to that source (`NVMTL_RUNTIME_DIR`, a bundle-relative `libvulkan_radeon.dylib`, an RDNA3Graphics
 GPU selects RADV, the system GPUCompiler `libLLVM.dylib` as the in-memory bitcode reader, GPU copy-out of unaligned
 IOSurfaces, whole framebuffer-fetch draws in Safari's GPU process, no framebuffer fetch where the compiled shader
-reads none; `libLLVM.dylib` is loaded at run
+reads none, a command buffer that writes an IOSurface scheduled once its writes are in the pages; `libLLVM.dylib` is loaded at run
 time from the dyld shared cache and is not redistributed) and are distributed under the same PolyForm Noncommercial license with the Required Notice. The
 built bundle is not committed. `kext/RDNA3Graphics/tools/rdna3_msl_test.m` reproduces two of the plugin's conventions
 (the 12-word `metal2vulkan_dispatch_region` push constant and SpecId 0..2 for the threadgroup size; the negative-height

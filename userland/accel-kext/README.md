@@ -266,3 +266,13 @@ so the loop never ends and takes one virtual CPU. With 0 that monitor does not s
 - **Run:** `sudo sh ~/rdna3-staging/install_055.sh`, then reopen Icon Composer; restart when convenient.
 - **Roll back:** `sudo ROLLBACK=1 sh install_055.sh`, then restart (backups `*.pre-055` next to the bundle).
 - **Tested** against a copy: install, re-run, rollback, reinstall, a wrong staged file.
+
+**Metal plugin, task 058 (metal-plugin 0016: a canvas read right after drawImage):**
+[`install_058.sh`](install_058.sh) (MIT) installs `~/rdna3-staging/NVMTLDriver-058` (sha256 `f5316ad8…`) over 055's; the
+translator (055), RADV 045 and the decoder stay. A screenshot dropped into a web page (Gemini in Safari) had black bands in
+its thumbnail: CoreGraphics reads the canvas surface right after `waitUntilScheduled`, and nothing waited for the GPU.
+
+- **Run:** `sudo sh ~/rdna3-staging/install_058.sh`, then quit and reopen Safari; restart when convenient.
+- **Roll back:** `sudo ROLLBACK=1 sh install_058.sh`, then restart (backup `NVMTLDriver.bundle-NVMTLDriver.pre-058` next to the bundle).
+- **Turn off without rolling back:** `NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=0` in a process's environment, or the file `/private/tmp/nvmtl-schedule-at-submit`.
+- **Tested** against a copy: install, re-run, rollback to the original bytes, reinstall, a wrong staged file; `codesign --verify --deep --strict` OK.

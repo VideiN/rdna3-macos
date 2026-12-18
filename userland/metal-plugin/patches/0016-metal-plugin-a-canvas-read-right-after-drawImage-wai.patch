@@ -1,0 +1,92 @@
+From 89840feff459c31f0c5884e3ccd55bc081554a11 Mon Sep 17 00:00:00 2001
+From: rdna3-macos contributors <rdna3-macos@example.invalid>
+Date: Fri, 18 Dec 2026 05:00:00 +0900
+Subject: [PATCH] metal-plugin: a canvas read right after drawImage waits for
+ its pixels
+
+rdna3-macos (task 058): Apple's accelerated CoreGraphics (CGIOSurfaceContext,
+QuartzCore CA::CG::AccelQueue: WebKit's 2D canvas and page tiles) ends a flush
+with -[MTLCommandBuffer commit] + -waitUntilScheduled and then reads the
+IOSurface under IOSurfaceLock, which on Apple waits in the kernel for the GPU
+writer. Under NVMTL on AMD nothing made that lock wait (the accelerator's
+page-off wait covers only NMX VRAM resources; these surfaces are host imports
+or task 036 private copies), so getImageData / toDataURL / toBlob right after
+drawImage read rows of zeros or half-drawn rows: a screenshot dropped into a
+web page (Gemini) got black bands in its thumbnail, 113x113: every row zero.
+A command buffer that writes an IOSurface is now scheduled once its writes are
+in the surface's pages (the NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=1 path, until
+now opt-in), by default outside WindowServer, whose surfaces keep their own
+ordering. A command buffer that also waits for an event keeps scheduling at
+submit: an app may signal that event from the CPU only after
+waitUntilScheduled. Off: NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=0, or the file
+/private/tmp/nvmtl-schedule-at-submit (outside sandboxes).
+Test: rdna3_surface_lock_test.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+---
+ NVMTLEventSync.m | 35 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index 2cac8f3..d5cc096 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -342,6 +342,23 @@ static BOOL nvmtl_async_commit_on(void) {
+     return on;
+ }
+ static _Atomic unsigned long long gSkipEmpty;
++// rdna3-macos task 058: when a command buffer that writes an IOSurface becomes scheduled (see nvmtlSealPartWithSignal).
++// 0: at submit, as before. 1: once its writes are in the pages, always (NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=1, the old
++// opt-in). 2, the default outside WindowServer: the same, except for a command buffer that also waits for an event; an app
++// may signal that event from the CPU only after waitUntilScheduled has returned, and that wait would never end.
++// NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=0 or the file /private/tmp/nvmtl-schedule-at-submit (read once per process): 0.
++static int nvmtl_schedule_after_writes(void) {
++    static int mode = -1;
++    if (mode < 0) {
++        const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), *me = getprogname();
++        mode = e && e[0] == '1' ? 1 : e && e[0] == '0' ? 0 : (me && !strcmp(me, "WindowServer")) ? 0
++             : access("/private/tmp/nvmtl-schedule-at-submit", F_OK) == 0 ? 0 : 2;
++        nvlog("commit: a command buffer that writes an IOSurface is scheduled %s (task 058; NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=%s)",
++              mode == 1 ? "once its writes are in the pages" : mode == 2 ? "once its writes are in the pages, unless it waits for an event"
++              : "at submit", e ? e : "unset");
++    }
++    return mode;
++}
+ static int nvmtl_skip_empty_on(void) {
+     static int on = -1;
+     if (on < 0) { const char *e = getenv("NVMTL_SKIP_EMPTY"); on = !(e && e[0] == '0');
+@@ -396,7 +413,13 @@ static int nvmtl_skip_empty_on(void) {
+     part->gpuOut = gpuOut;
+     nvmtl_surf_hold_seal(part);
+     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
+-    static int after = -1; if (after < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
++    // rdna3-macos task 058: so may this one. Apple's accelerated CoreGraphics (CGIOSurfaceContext: WebKit's canvas and
++    // page tiles) ends a flush with commit + waitUntilScheduled and then reads the surface under IOSurfaceLock, which on
++    // Apple waits in the kernel for the GPU writer; here nothing makes it wait, and a canvas read right after drawImage
++    // (getImageData, toDataURL, toBlob) had rows of zeros. A command buffer that writes an IOSurface is therefore
++    // scheduled once its writes are in the surface's pages (nvmtlFinishExecution), by default outside WindowServer
++    // (whose surfaces follow its own ordering: kernel marks, capture waits). nvmtl_schedule_after_writes, NVMTL_SCHEDULE_AFTER_SURFACE_WRITES.
++    const int after = nvmtl_schedule_after_writes();
+     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
+     for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
+     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
+@@ -841,6 +864,16 @@ static void nvmtl_gsub_ahead_pass1(void) {
+         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
+         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
+         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
++        // task 058: by default a command buffer that waits for an event keeps scheduling at submit (nvmtl_schedule_after_writes)
++        if (_scheduleAfterPublish && nvmtl_schedule_after_writes() == 2)
++            for (NVMTLSubmissionPart *part in _parts)
++                if ([part isKindOfClass:[NVMTLSubmissionPart class]] && part->waitEvent) {
++                    _scheduleAfterPublish = NO;
++                    static _Atomic unsigned long kept;
++                    const unsigned long k = atomic_fetch_add(&kept, 1) + 1;
++                    if (!(k & (k - 1))) nvlog("commit: %lu command buffer(s) writing an IOSurface also wait for an event: scheduled at submit (task 058)", k);
++                    break;
++                }
+         if (nvmtl_ws_cdcopy_on()) nvmtl_ws_note_display(self, nvmtl_probe_waitcommit);
+         else if (nvmtl_probe_waitcommit) nvmtl_ws_note_shown(self);
+         nvmtl_e0_commit(self, nvmtl_probe_waitcommit);
+-- 
+2.53.0
+

@@ -228,6 +228,11 @@ $(BUILD)/rdna3_iconcomposer_test: tools/rdna3_iconcomposer_test.m
 	@mkdir -p $(BUILD)
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_iconcomposer_test.m -framework Foundation -framework Metal \
 	    -framework IOSurface -framework ImageIO -framework CoreGraphics -o $@
+# task 058: a CPU read of an IOSurface right after its GPU writer was scheduled (CoreGraphics canvas reads)
+$(BUILD)/rdna3_surface_lock_test: tools/rdna3_surface_lock_test.m
+	@mkdir -p $(BUILD)
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror tools/rdna3_surface_lock_test.m -framework Foundation -framework Metal \
+	    -framework IOSurface -framework CoreGraphics -o $@
 # task 054: the shader cache inside Safari's GPU process sandbox
 $(BUILD)/rdna3_sandbox_cache_test: tools/rdna3_sandbox_cache_test.m
 	@mkdir -p $(BUILD)
@@ -293,7 +298,7 @@ mtl_probe: $(BUILD)/rdna3_mtl_probe
 metal_tests: $(BUILD)/metaltest $(BUILD)/rdna3_metal3d_test $(BUILD)/rdna3_iosurface_test $(BUILD)/rdna3_unaligned_surface_test \
     $(BUILD)/rdna3_fishbowl_bench $(BUILD)/rdna3_cgcanvas_bench $(BUILD)/rdna3_pass_hazard_test \
     $(BUILD)/rdna3_icon_test $(BUILD)/rdna3_dest_read_test $(BUILD)/rdna3_refused_entry_test \
-    $(BUILD)/rdna3_sandbox_cache_test $(BUILD)/rdna3_iconcomposer_test
+    $(BUILD)/rdna3_sandbox_cache_test $(BUILD)/rdna3_iconcomposer_test $(BUILD)/rdna3_surface_lock_test
 .PHONY: msl_test mtl_probe metal_tests astc_test
 test: $(BUILD)/test_discovery $(BUILD)/test_psp $(BUILD)/test_gfx $(BUILD)/test_smu $(BUILD)/test_sdma $(BUILD)/test_cg \
       $(BUILD)/test_cp $(BUILD)/test_mes $(BUILD)/test_vm $(BUILD)/test_dcn $(BUILD)/test_recover $(BUILD)/test_vcn $(BUILD)/test_link
