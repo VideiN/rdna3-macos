@@ -46,6 +46,7 @@ above. The rest of this directory (`build.sh`, `SOURCE.sha256`, this README) is 
 | `0014-accel-NMX_FB-PhxAMDFB-locks-head-0-s-VBL-and-flips-t.patch` | task 032: `PhxAMDFB` (still no BAR5) asks RDNA3Graphics 0.15.1+ through `rdna3_fb_abi.h` (MIT, a verbatim copy of `kext/RDNA3Graphics/amd/rdna3_fb_abi.h`). `rdna3-dcn-vbl-info`: head 0's VBL tick moves to OTG0's vblank start within a quarter frame of the free-running deadline (`debug.phxfb_vbl_locked`, default 1; `debug.phxfb_vbl_locked_ticks`, `debug.phxfb_vbl_info_fail`; not live = free-running as before). `rdna3-dcn-flip`: `debug.phxfb_flip=1` (default 0) double-buffers between A (slice start) and B (slice + 16 MiB), both in RDNA3Graphics' slice, B mapped write-combined and filled from A once; `stop` flips back to A. `debug.phxfb_flip_test` answers `ENOTSUP` (`rdna3_fb_read --flip-test` covers it) |
 | `0015-accel-NMX_HEADLESS-surface-memory-need-not-be-contig.patch` | task 052: `NMXHeadlessVram` backs surfaces with ordinary wired pages. It asked for one physically contiguous run per surface (14.7 MB at 2560×1440); on fragmented memory that failed after about 0.7 s, WindowServer's swap was refused and the screen froze. `NVVidMemory::getPhysicalSegment` now answers run by run (new `accel/nmx_segment.h`, MIT; host test `tests/run.sh`). Applies to the headless build too |
 | `0016-accel-a-mode-change-is-sent-in-IOGraphics-lock-order.patch` | task 056: `deliverModeChange` and `wireFramebufferVBL` run inside IOGraphics' system gate and then the framebuffer controller's gate (new `accel/nmx_gate_order.h`, MIT; host test `tests/run.sh`). Before, the boot arm (`debug.nvaccelfb=3`) took the accelerator's lock and then waited for the controller gate, while WindowServer held that gate and waited for the accelerator lock: a deadlock in the kernel and a dark display, when the two met. `found_framebuffer` stays outside the gates. Without a framebuffer nothing changes |
+| `0017-accel-NMX_FB-PhxAMDFB-puts-A-back-after-a-flip-to-B.patch` | task 060: with `debug.phxfb_flip=1`, a flip to B that has not latched after three frames turned flipping off and asked RDNA3Graphics for A while the flip was still pending (refused), then took A for the front buffer. If B latched later, HUBP0 scanned B for good while the copies went to A: a frozen picture until `debug.phxfb_flip=0`. A is now owed (new `accel/nmx_flip_home.h`, MIT; host test `tests/run.sh`, `SAN=1` for AddressSanitizer + UBSan with fatal reports): the timeout, `flipHomeLocked` and a refused commit record it, and head 0's VBL tick (`IOLockTryLock` on `fFlipLock`, never blocking) asks for A once nothing is pending and clears it when the query shows A requested and latched. `fFrontB` stays true until A is accepted; flipping on again is refused (stays on the copy) while A is owed. State is file-scope (class layout as 0014); read-only `debug.phxfb_flip_home_owed` / `_home_tries` / `_home_done`. Lock order unchanged |
 
 Without `NMX_FB`, 0006–0014 change nothing that is compiled: the headless bundle, signature included, is byte-identical
 to task 021's (`f1bb7712…`, checked in task 022).
@@ -159,6 +160,23 @@ kext only, like `install_052.sh`:
 
 Roll back: `sudo ROLLBACK=1 sh install_056.sh`, then Allow + restart. Tested on copies: install, re-run, rollback,
 reinstall, a tampered stage and non-root refused.
+
+## Task 060: v6 (a flip that never latched no longer freezes the picture on B), staged
+
+`NMX_FB=1 build.sh` with patch 0017 gives v6 (`d9d1f0fd…`, UUID `282900EA-D4EF-3341-850D-D80D4D6FC017`, `Info.plist` v5's).
+Building 0001..0016 first reproduced v5 byte for byte. 574 of v5's 580 functions are unchanged: `PhxAMDFB::start`
+(one more sysctl set), `vblFire` (the owed-home call), `flipEnable`, `stop`, `flipHomeLocked` and `callPlatformFunction`
+(where `flipBack` / `flipCommit` / `flipWaitLocked` are inlined) changed, and `nmxflip::homeStep<HomeDev>` was added. No
+new imports. KC gates (`bridge/artifacts/060_kc_check.log`, `060_kc_check.sh`): fieldcheck 21 / 21 with its negative
+control failing, vtlayout 20 / 0, linkgate 982 / 982, vtcheck 68 / 68. Host tests: `sh tests/run.sh` and `SAN=1 sh tests/run.sh`
+(the old 0014 logic is reproduced freezing on B). Staged as `~/rdna3-staging/VermilionAccel-v6.kext` with
+[`install_060.sh`](install_060.sh) (MIT), which replaces the kext only (backup `VermilionAccel-v5-backup.kext`; nothing is
+deleted):
+1. `sudo sh ~/rdna3-staging/install_060.sh`;
+2. System Settings > Privacy & Security > Allow, then restart.
+
+Roll back: `sudo ROLLBACK=1 sh install_060.sh`, then Allow + restart. Tested on copies as the normal user: install,
+re-run, rollback, reinstall, a tampered stage and non-root refused. Nothing is installed.
 
 **RADV only (task 035, Mesa 0022):** [`install_radv_035.sh`](install_radv_035.sh) (MIT) replaces the three installed
 copies of `libvulkan_radeon.dylib` (NVMTLDriver bundle, `PhxGPU/nvmtl`, `~/vk`) with the staged

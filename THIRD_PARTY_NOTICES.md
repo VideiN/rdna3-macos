@@ -225,7 +225,7 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 NullMoth Systems' `IOGraphicsAccelerator2` subclass with Vermilion's AMD changes, PolyForm-Noncommercial-1.0.0
 (`LICENSES/PolyForm-Noncommercial-1.0.0.txt`, `userland/accel-kext/LICENSE.PolyForm-NC`). Noncommercial use only. It
 also includes four MIT headers of Vermilion `src/vermilion-boot` (`PhxDdc.h`, `PhxEdid.h`, `PhxGamma.h`,
-`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0009`, `0011`..`0016` are rdna3-macos changes
+`PhxSwitchABI.h`; MIT notice above). `userland/accel-kext/patches/0001..0009`, `0011`..`0017` are rdna3-macos changes
 to that source (`0010` was withdrawn in task 028):
 - the headless `Info.plist`;
 - no `PhxDisplay` nub;
@@ -244,7 +244,9 @@ to that source (`0010` was withdrawn in task 028):
 - task 052 (0015): `NMXHeadlessVram` no longer asks for physically contiguous memory. 0015 adds `accel/nmx_segment.h`,
   ours and MIT, which `userland/accel-kext/tests/` (MIT) tests on the host;
 - task 056 (0016): the mode change is sent inside IOGraphics' system and controller gates (no deadlock with
-  WindowServer). 0016 adds `accel/nmx_gate_order.h`, ours and MIT, tested on the host like `nmx_segment.h`.
+  WindowServer). 0016 adds `accel/nmx_gate_order.h`, ours and MIT, tested on the host like `nmx_segment.h`;
+- task 060 (0017): `PhxAMDFB` puts buffer A back on HUBP0 after a flip to B never latched (owed state finished by the head 0
+  VBL tick). 0017 adds `accel/nmx_flip_home.h`, ours and MIT, tested on the host like `nmx_segment.h`.
 
 They are distributed under the same PolyForm Noncommercial license with the Required Notice. Built against
 MacKernelSDK (acidanthera, `3f750085caa17ec3a7880f11c11bf4f48cd6a164`, BSD-3-Clause / APSL headers, not copied). The

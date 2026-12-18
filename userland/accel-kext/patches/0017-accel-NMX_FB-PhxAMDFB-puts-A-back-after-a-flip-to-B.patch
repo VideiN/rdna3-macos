@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rdna3-macos <rdna3-macos@localhost>
+Date: Sat, 19 Dec 2026 12:00:00 +0900
+Subject: [PATCH 17/17] accel: NMX_FB PhxAMDFB puts A back after a flip to B
+ never latched
+
+rdna3-macos task 060. flipWaitLocked gave a flip up after three frames, set
+the flipper off, asked RDNA3Graphics for A while the flip was still pending
+(refused: it takes no flip while one is pending) and set fFrontB = false
+anyway. If the request had been B and it latched later, HUBP0 scanned B for
+good while every copy went to A: a frozen picture until debug.phxfb_flip=0.
+flipHomeLocked did not look whether its flip to A was accepted or latched.
+
+A is now owed (new accel/nmx_flip_home.h, MIT; host test tests/run.sh): the
+timeout, flipHomeLocked and a refused commit record it and try at once;
+whatever is still owed is finished by head 0's VBL tick, which only tries
+fFlipLock and asks RDNA3Graphics for A once nothing is pending. It is cleared
+when the query shows A requested and latched. fFrontB stays true until A has
+been accepted. flipSetupLocked (flipping on again) refuses while A is owed.
+State and counters are file-scope (debug.phxfb_flip_home_owed / _tries /
+_done), not instance members: the class layout is 0014's. Lock order is
+unchanged: fFlipLock, then RDNA3Graphics' own lock through
+callPlatformFunction.
+
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 (accel/nmx_flip_home.h, added here, is MIT)
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+---
+--- /dev/null
++++ b/accel/nmx_flip_home.h
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 rdna3-macos contributors
++// rdna3-macos task 060: put buffer A back on HUBP0 after a flip to B did not latch (accel patch 0017).
++//
++// RDNA3Graphics refuses a flip while one is pending. When a flip to B has not latched after three frames the flipper turns
++// itself off, but B can still latch later: B is then scanned out while every copy goes to A. So A is owed: homeOwe records
++// it (and tries at once), homeStep is one non-blocking attempt, called again from the VBL tick until the query shows A
++// requested and latched. Dev is the framebuffer's side:
++//   bool query(Query *)  fills front / pending / request_mc / a_mc; false = RDNA3Graphics is not live
++//   bool writeA()        asks RDNA3Graphics for a flip to A; true = accepted (false = refused, still pending)
++// Host test: userland/accel-kext/tests/test_flip_home.cpp.
++#pragma once
++#include <stdint.h>
++
++namespace nmxflip {
++
++struct Query { uint32_t front, pending; uint64_t request_mc, a_mc; };
++struct Home { int owed; long long tries, done; };   // read by sysctls; owed is changed with fFlipLock held
++
++// A is not (or may not be) what the last request asks for: B was requested, or something else than A.
++inline bool needsHome(bool frontB, uint64_t req, uint64_t amc) { return frontB || (req && req != amc); }
++
++// One attempt, never waits. true = nothing is owed any more.
++template <class Dev> inline bool homeStep(Dev &d, Home &h, bool &frontB)
++{
++	if (!__atomic_load_n(&h.owed, __ATOMIC_ACQUIRE)) return true;
++	Query q = {};
++	if (!d.query(&q)) {   // RDNA3Graphics is gone: its teardown puts A back
++		frontB = false;
++		__atomic_store_n(&h.owed, 0, __ATOMIC_RELEASE);
++		return true;
++	}
++	if (q.pending) return false;   // refused while pending: the next call
++	if (q.front == 0 && q.request_mc == q.a_mc) {   // A is requested and latched
++		frontB = false;
++		h.done++;
++		__atomic_store_n(&h.owed, 0, __ATOMIC_RELEASE);
++		return true;
++	}
++	h.tries++;
++	if (d.writeA()) frontB = false;   // accepted: the request is A; owed until a later call sees it latched
++	return false;
++}
++
++// Called where the flipper gives up (flipping already off): owe A if B (or anything but A) was requested, and try now.
++template <class Dev> inline bool homeOwe(Dev &d, Home &h, bool &frontB, uint64_t req, uint64_t amc)
++{
++	if (!__atomic_load_n(&h.owed, __ATOMIC_ACQUIRE)) {
++		if (!needsHome(frontB, req, amc)) { frontB = false; return true; }
++		__atomic_store_n(&h.owed, 1, __ATOMIC_RELEASE);
++	}
++	return homeStep(d, h, frontB);
++}
++
++}   // namespace nmxflip
+--- a/accel/phxfb.cpp
++++ b/accel/phxfb.cpp
+@@ -31,6 +31,7 @@
+ #include "phxhp0.h"                     // hot-plug hp0: head 0 (the AOC on DP) offline / online on its HPD (host-tested)
+ #ifdef NMX_FB
+ #include "rdna3_fb_abi.h"               // rdna3-macos task 032: RDNA3Graphics' OTG0 VBL info + HUBP0 A/B flip (MIT)
++#include "nmx_flip_home.h"             // rdna3-macos task 060: A is put back after a flip to B did not latch (MIT, host-tested)
+ #endif
+ 
+ void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
+@@ -215,6 +216,15 @@
+             "head 0 VBL ticks placed on OTG0's vblank start");
+ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_info_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblInfoFail,
+             "head 0 ticks whose rdna3-dcn-vbl-info call failed (free-running for that tick)");
++// rdna3-macos task 060: the home to A that a flip which never latched leaves owed (accel/nmx_flip_home.h). File-scope, not
++// instance members: the class layout stays that of 0014.
++static nmxflip::Home gFlipHome[phxhead::kMaxHeads];
++SYSCTL_INT(_debug, OID_AUTO, phxfb_flip_home_owed, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipHome[0].owed, 0,
++           "1 = a flip to B never latched and A is not back on HUBP0 yet (the VBL tick puts it back)");
++SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_home_tries, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipHome[0].tries,
++            "flips back to A requested for an owed home");
++SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_home_done, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipHome[0].done,
++            "owed homes completed (A latched)");
+ #endif
+ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
+                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
+@@ -226,6 +236,8 @@
+ #ifdef NMX_FB
+                                               &sysctl__debug_phxfb_vbl_locked, &sysctl__debug_phxfb_vbl_locked_ticks,
+                                               &sysctl__debug_phxfb_vbl_info_fail,
++                                              &sysctl__debug_phxfb_flip_home_owed, &sysctl__debug_phxfb_flip_home_tries,
++                                              &sysctl__debug_phxfb_flip_home_done,
+ #endif
+                                               &sysctl__debug_phxfb1_w, &sysctl__debug_phxfb1_h, &sysctl__debug_phxfb1_force,
+                                               &sysctl__debug_phxfb1_state, &sysctl__debug_phxfb1_online,
+@@ -562,7 +574,7 @@
+         me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+         if (me->fHead != 0) me->lockToPipe(now);   // M7 S3b: head 1's tick on OTG1's vblank start
+ #ifdef NMX_FB
+-        else me->lockToOtg0(now);                  // rdna3-macos task 032: head 0's on OTG0's (RDNA3Graphics)
++        else { me->lockToOtg0(now); me->flipHomeTick(); }   // rdna3-macos task 032: head 0's on OTG0's (RDNA3Graphics); 060: an owed home
+ #endif
+         uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
+         thread_call_enter_delayed(me->fVblTimer, gVblStaged ? me->fVblNext - lead : me->fVblNext);
+@@ -759,10 +771,12 @@
+         while (flipPending()) {
+             if (mach_absolute_time() - t0 > limit) {
+                 OSAddAtomic64(1, &gFlipTimeouts[fHead]);
+-                PFBLOG("flip: 0x%llx never latched - flipping off (RDNA3Graphics puts A back at its teardown)", fReq);
++                PFBLOG("flip: 0x%llx never latched - flipping off, A is owed back (the VBL tick puts it back)", fReq);
+                 gFlipOn[fHead] = 0;
+-                if (fFrontB) flipWrite(fAmc, false);
+-                fFrontB = false;
++                // task 060: RDNA3Graphics refuses a flip while this one is pending, so A cannot be asked for yet; if the
++                // request was B and it latches later, B is on screen and A must still be flipped to. fFrontB stays true.
++                HomeDev d{this};
++                nmxflip::homeOwe(d, gFlipHome[fHead], fFrontB, fReq, fAmc);
+                 return false;
+             }
+             const uint64_t us = usToVblank();
+@@ -779,6 +793,10 @@
+     }
+     // Maps B (slice + 16 MiB) and fills it with A, once; only while RDNA3Graphics reports A latched.
+     bool flipSetupLocked() {
++        if (gFlipHome[fHead].owed) {   // task 060: A is not back yet: no new flipping, the copy goes to A
++            HomeDev d{this};
++            if (!nmxflip::homeStep(d, gFlipHome[fHead], fFrontB)) { PFBLOG("flip: A is not back on HUBP0 yet - staying on the copy"); return false; }
++        }
+         if (fFlipOk) return true;
+         if (!fRdna3 || !fSurfMap || !fRowBytes || !fHeight) return false;
+         const uint64_t size = (uint64_t)fRowBytes * fHeight;
+@@ -806,12 +824,36 @@
+         fFlipOk = true;
+         return true;
+     }
++    // task 060: A back on HUBP0 (nmx_flip_home.h). One step never waits: it asks RDNA3Graphics, flips to A once nothing is
++    // pending, and clears the owed state only when the query shows A requested and latched. flipHomeLocked waits up to
++    // 100 ms for that; what is still owed after it is finished by the head 0 VBL tick (flipHomeTick).
++    struct HomeDev {
++        PhxAMDFB *me;
++        bool query(nmxflip::Query *o) {
++            rdna3_flip_req q;
++            if (me->rdnaFlip(RDNA3_FLIP_QUERY, 0, &q) != kIOReturnSuccess) return false;   // not live: its teardown has A back
++            o->front = q.front; o->pending = q.pending; o->request_mc = q.request_mc; o->a_mc = q.buf_mc[0];
++            return true;
++        }
++        bool writeA() { return me->flipWrite(me->fAmc, false); }
++    };
+     void flipHomeLocked() {
+-        if (!fFlipOk || (!fFrontB && (!fReq || fReq == fAmc))) { fFrontB = false; return; }
+-        for (unsigned i = 0; i < 500 && flipPending(); i++) IODelay(100);   // RDNA3Graphics refuses while one is pending
+-        flipWrite(fAmc, false);
+-        for (unsigned i = 0; i < 500 && flipPending(); i++) IODelay(100);
+-        fFrontB = false;
++        if (!fFlipOk) { fFrontB = false; return; }
++        HomeDev d{this};
++        if (nmxflip::homeOwe(d, gFlipHome[fHead], fFrontB, fReq, fAmc)) return;
++        for (unsigned i = 0; i < 1000; i++) {
++            IODelay(100);
++            if (nmxflip::homeStep(d, gFlipHome[fHead], fFrontB)) return;
++        }
++        PFBLOG("flip: A is not back yet (request 0x%llx) - still owed", fReq);
++    }
++    // From the head 0 VBL tick (the thread call): never blocks, fFlipLock is only tried.
++    void flipHomeTick() {
++        if (!fFlipLock || !__atomic_load_n(&gFlipHome[fHead].owed, __ATOMIC_ACQUIRE)) return;
++        if (!IOLockTryLock(fFlipLock)) return;
++        HomeDev d{this};
++        if (nmxflip::homeStep(d, gFlipHome[fHead], fFrontB)) PFBLOG("flip: A is back on HUBP0 (home done)");
++        IOLockUnlock(fFlipLock);
+     }
+     // head 0's VBL tick on OTG0's next vblank start (RDNA3Graphics' OTG0 snapshot), within a quarter frame of the
+     // free-running deadline (phxhead::lockedNextUs, as head 1's lockToPipe)
+@@ -917,6 +959,8 @@
+                 ret = kIOReturnSuccess;
+             } else {   // task 032 (NMX_FB): RDNA3Graphics refused (Stage E gone): no more flips, copies go to A
+                 gFlipOn[fHead] = 0;
++                HomeDev d{this};   // task 060: and A is owed back if B is what is on screen
++                nmxflip::homeOwe(d, gFlipHome[fHead], fFrontB, fReq, fAmc);
+                 ret = kIOReturnNotReady;
+             }
+         }
+-- 
+2.53.0
+

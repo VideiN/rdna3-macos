@@ -11,7 +11,12 @@ take() {   # take <header> <patch number>
 }
 take nmx_segment.h 0015
 take nmx_gate_order.h 0016
-for t in test_segment test_gate_order; do
-	${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread -I"$T" "$H/$t.cpp" -o "$T/$t"
+take nmx_flip_home.h 0017
+# SAN=1 (task 060): AddressSanitizer + UndefinedBehaviorSanitizer with frame pointers, debug info, and any UB report fatal
+SANF=""
+[ "${SAN:-0}" = 1 ] && SANF="-g -fno-omit-frame-pointer -fno-sanitize-recover=all"
+for t in test_segment test_gate_order test_flip_home; do
+	# shellcheck disable=SC2086
+	${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined $SANF -pthread -I"$T" "$H/$t.cpp" -o "$T/$t"
 	"$T/$t"
 done
